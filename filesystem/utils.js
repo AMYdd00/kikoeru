@@ -105,8 +105,16 @@ async function scrapeWorkMemo(dir, oldMemo) {
     .map(async (fileDict) => {
       const fstat = fs.statSync(fileDict.fullPath);
       const newMTime = Math.round(fstat.mtime.getTime());
-      const oldMTime = oldMemoMtime[fileDict.shortPath];
-      const oldDuration = oldMemoDuration[fileDict.shortPath];
+      
+      // 兼容旧格式 key：优先用新格式 (path.relative)，找不到再试旧格式
+      const oldKeyUnix = fileDict.fullPath.replace(/^\//, '');            // 旧 UNIX 格式
+      const oldKeyWin = oldKeyUnix.replace(/\//g, '\\');                  // 旧 Windows 格式
+      const oldMTime = oldMemoMtime[fileDict.shortPath]
+        ?? oldMemoMtime[oldKeyUnix]
+        ?? oldMemoMtime[oldKeyWin];
+      const oldDuration = oldMemoDuration[fileDict.shortPath]
+        ?? oldMemoDuration[oldKeyUnix]
+        ?? oldMemoDuration[oldKeyWin];
       
       if (oldMTime === undefined // 音频文件是新增的
         || oldDuration === undefined // 此前没有更新过这个文件的duration
