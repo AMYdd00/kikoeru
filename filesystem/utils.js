@@ -179,8 +179,21 @@ const getTrackList = async function (id, dir, readMemo) {
     const durationMemo = readMemo.duration || { /* fallback */ };
     // add duration for each audio 
     const filesAddAudioDuration = await Promise.all(sortedHashedFiles.map(async (file) => {
-      if (supportedMediaExtList.includes(file.ext) && (undefined !== durationMemo[file.shortFilePath])) {
-        file.duration = durationMemo[file.shortFilePath];
+      if (supportedMediaExtList.includes(file.ext)) {
+        // 先尝试新的相对路径 key
+        let dur = durationMemo[file.shortFilePath];
+        if (dur === undefined) {
+          // 兼容旧格式：旧代码用 file.replace('/', '') 存的是去首字符的绝对路径
+          // 例如 "usr/src/kikoeru/VoiceWork/RJ123/sub/audio.mp3"
+          const oldKey = file.fullPath.replace(/^\//, '');
+          dur = durationMemo[oldKey];
+          if (dur === undefined) {
+            // 再试一次：旧代码可能在某些系统上用了反斜杠
+            const oldKeyBs = file.fullPath.replace(/^\//, '').replace(/\//g, '\\');
+            dur = durationMemo[oldKeyBs];
+          }
+        }
+        if (dur !== undefined) file.duration = dur;
       }
       // 移除fullPath信息
       delete file.fullPath;
