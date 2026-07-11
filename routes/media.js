@@ -54,8 +54,6 @@ router.get('/stream/:id/:index',
                 res.setHeader('Content-Type', `audio/flac`);
               }
 
-              // Offload from express, 302 redirect to a virtual directory in a reverse proxy like Nginx
-
               // Set Content-Type for proper iOS audio handling
               const contentTypeMap = {
                 '.mp3': 'audio/mpeg',
@@ -71,6 +69,9 @@ router.get('/stream/:id/:index',
               }
               res.setHeader('Accept-Ranges', 'bytes');
 
+              // Offload from express, 302 redirect to a virtual directory in a reverse proxy like Nginx
+              // Only redirect media files, not including text files and lrcs because we need charset detection
+              // so that the browser properly renders them
               if (config.offloadMedia && extName !== '.txt' && extName !== '.lrc') {
                 // Path controlled by config.offloadMedia and config.offloadStreamPath
                 // By default: /media/stream/VoiceWork/RJ123456/subdirs/track.mp3
@@ -141,7 +142,6 @@ router.get('/download/:id/:index',
           res.status(500).send({error: `鎵句笉鍒版枃浠跺す: "${work.root_folder}"锛岃灏濊瘯閲嶅惎鏈嶅姟鍣ㄦ垨閲嶆柊鎵弿.`});
         }
       });
-  }
 });
 
 router.get('/query-lrc/:id/:index',

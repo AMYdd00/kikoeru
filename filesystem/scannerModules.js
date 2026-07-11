@@ -346,6 +346,7 @@ async function getCoverImageForTranslated(code, types, skipFailed = false) {
 }
 
 // 获取作品番号对应的图像下载前缀，RJ、BJ作品的图像下载url有稍许不同
+// (保留作为 fallback，但优先使用 DLsite API 返回的实际 URL)
 function buildCoverUrl(code, type, id2Padding) {
   const idType = idConverter.getIdType(code);
   let key1, key2, key3;
@@ -369,6 +370,78 @@ function buildCoverUrl(code, type, id2Padding) {
 }
 
 /**
+ * 从 DLsite product.json API 获取作品封面图片的实际 URL
+ * 解决 buildCoverUrl 拼接 URL 经常 404 的问题
+ * @param {string} rjcode - e.g. "RJ319767"
+ * @returns {Object|null} - { main, sam, '240x240', '360x360' } 或 null
+ */
+async function scrapeCoverUrlsFromDLsiteAPI(rjcode) {
+  const result = {
+    main: null,
+    sam: null,
+    '240x240': null,
+    '360x360': null,
+  };
+
+  // 尝试多个 API 源
+  const apiUrls = [
+    `${dlsiteStaticUrlPrefix}${rjcode}`,
+    `${kikoeruMetaStaticUrlPrefix}${rjcode}`,
+  ];
+
+  let responseData = null;
+  for (const apiUrl of apiUrls) {
+    try {
+      const response = await axios.retryGet(apiUrl, { retry: {} });
+      let data = response.data;
+
+      // kikoeru-meta 可能返回加密数据，尝试解密
+      try {
+        const { decryptDataIfNeed, getKeyAndIV } = require('../scraper/utils');
+        const keyIv = getKeyAndIV(config.metaCryptoKey);
+        data = decryptDataIfNeed(data, keyIv);
+      } catch(e) {
+        // 解密失败说明不需要解密，直接使用原始数据
+      }
+
+      if (Array.isArray(data) && data.length > 0 && data[0]) {
+        responseData = data[0];
+        break;
+      }
+    } catch(e) {
+      // 继续尝试下一个 API 源
+    }
+  }
+
+  if (!responseData) return null;
+
+  const d = responseData;
+
+  // 提取主封面 URL (image_main.url)
+  if (d.image_main && d.image_main.url) {
+    result.main = d.image_main.url.startsWith('//') ? 'https:' + d.image_main.url : d.image_main.url;
+  }
+
+  // 提取缩略图 (image_samples 的第一个作为 sam)
+  if (d.image_samples && Array.isArray(d.image_samples) && d.image_samples.length > 0) {
+    const samUrl = d.image_samples[0].url;
+    if (samUrl) {
+      result.sam = samUrl.startsWith('//') ? 'https:' + samUrl : samUrl;
+    }
+  }
+
+  // 提取 240x240 和 360x360 缩略图
+  if (d.image_thumb) {
+    result['240x240'] = (d.image_thumb.startsWith('//') ? 'https:' + d.image_thumb : d.image_thumb);
+  }
+  if (d.image_thumb_touch) {
+    result['360x360'] = (d.image_thumb_touch.startsWith('//') ? 'https:' + d.image_thumb_touch : d.image_thumb_touch);
+  }
+
+  return result;
+}
+
+/**
  * 从 DLsite 下载封面图片，并保存到 Images 文件夹，
  * 返回一个 Promise 对象，处理结果: 'added' or 'failed'
  * @param {string} coverForCode download cover for this work id
@@ -376,20 +449,39 @@ function buildCoverUrl(code, type, id2Padding) {
  * @param {Array} types img types: ['main', 'sam', 'sam@2x', 'sam@3x', '240x240', '360x360']
  */
 async function getCoverImage(coverForCode, coverFromCode, types) {
-  const coverFromIdDigit = parseInt(idConverter.getIdDigit(coverFromCode))
-  const id2 = (coverFromIdDigit % 1000 === 0) ? coverFromIdDigit : Math.floor(coverFromIdDigit / 1000) * 1000 + 1000;
-  const id2Padding = idConverter.formatID(id2); // zero-pad to 6 or 8 digits
-
   LOG.task.info(coverForCode, `从 DLsite 下载封面...`)
+
+  // 优先从 DLsite API 获取真实封面 URL
+  let coverUrls = null;
+  try {
+    coverUrls = await scrapeCoverUrlsFromDLsiteAPI(coverFromCode);
+    if (coverUrls) {
+      LOG.task.info(coverForCode, `从 DLsite API 获取到封面 URL`);
+    }
+  } catch(e) {
+    LOG.task.warn(coverForCode, `从 DLsite API 获取封面 URL 失败: ${e.message}，将使用拼接 URL`);
+  }
+
+  // 如果 API 获取失败，回退到旧的 URL 拼接方式
+  function getUrlByType(type) {
+    if (coverUrls) {
+      // API 返回的 URL 直接可用
+      const url = coverUrls[type];
+      if (url) return url;
+    }
+    // Fallback: 用旧方法拼接 URL
+    const coverFromIdDigit = parseInt(idConverter.getIdDigit(coverFromCode))
+    const id2 = (coverFromIdDigit % 1000 === 0) ? coverFromIdDigit : Math.floor(coverFromIdDigit / 1000) * 1000 + 1000;
+    const id2Padding = idConverter.formatID(id2);
+    return buildCoverUrl(coverFromCode, type, id2Padding);
+  }
+
   const results = await Promise.all(types.map(async (type) => {
-    let url = buildCoverUrl(coverFromCode, type, id2Padding);
+    let url = getUrlByType(type);
 
     LOG.task.info(coverForCode, `从 DLsite 下载封面${type}, url: ${url}`)
 
     try {
-      // 不要用streaming下载，外网服务器不稳定，pipe容易出问题，会导致网络异常漏到retryGet外面，
-      // 网络下载要么成功要么失败，不要把异常状态漏到外面，屏蔽责任。
-      // 几百K的图像搞什么流式下载呀？？？徒增复杂性
       const imageRes = await axios.retryGet(url, { retry: {}, responseType: 'arraybuffer' });
       LOG.task.info(coverForCode, `封面 ${coverFromCode}_img_${type}.jpg network response got`);
       await saveCoverImageToDisk(imageRes.data, coverForCode, type);
@@ -397,6 +489,30 @@ async function getCoverImage(coverForCode, coverFromCode, types) {
       return `added_${type}`;
     } catch(err) {
       LOG.task.warn(coverForCode, `在下载封面 ${coverFromCode}_img_${type}.jpg 过程中出错: ${err.message}, url = ${url}`);
+
+      // 如果 API URL 失败了，尝试 fallback 到拼接 URL
+      if (coverUrls) {
+        const fallbackUrl = buildCoverUrl(
+          coverFromCode, type,
+          idConverter.formatID(
+            (parseInt(idConverter.getIdDigit(coverFromCode)) % 1000 === 0)
+              ? parseInt(idConverter.getIdDigit(coverFromCode))
+              : Math.floor(parseInt(idConverter.getIdDigit(coverFromCode)) / 1000) * 1000 + 1000
+          )
+        );
+        if (fallbackUrl !== url) {
+          LOG.task.info(coverForCode, `API URL 失败，尝试 fallback URL: ${fallbackUrl}`);
+          try {
+            const imageRes = await axios.retryGet(fallbackUrl, { retry: {}, responseType: 'arraybuffer' });
+            await saveCoverImageToDisk(imageRes.data, coverForCode, type);
+            LOG.task.info(coverForCode, `封面 ${coverFromCode}_img_${type}.jpg fallback 下载成功.`);
+            return `added_${type}`;
+          } catch(fallbackErr) {
+            LOG.task.warn(coverForCode, `Fallback URL 也失败: ${fallbackErr.message}`);
+          }
+        }
+      }
+
       LOG.main.warn(`[${coverForCode}] 在下载封面 ${coverFromCode}_img_${type}.jpg 过程中出错: ${err.message}, url = ${url}`);
       return `failed_${type}`;
     }

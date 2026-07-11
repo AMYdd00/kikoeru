@@ -135,6 +135,29 @@ const readConfig = () => {
     config.databaseFolderDir = process.pkg ? path.join(process.execPath, '..', config.databaseFolderDir) : path.join(__dirname, config.databaseFolderDir);
   }
 
+  // 修复空 secret 导致 jwt 签名崩溃的问题
+  // 如果配置文件中的 secret 为空，重新生成
+  let needSave = false;
+  if (!config.jwtsecret || config.jwtsecret === '') {
+    config.jwtsecret = crypto.randomBytes(32).toString('hex');
+    needSave = true;
+  }
+  if (!config.md5secret || config.md5secret === '') {
+    config.md5secret = crypto.randomBytes(32).toString('hex');
+    needSave = true;
+  }
+  if (needSave) {
+    const writeConfigToFile = !process.env.FREEZE_CONFIG_FILE;
+    if (writeConfigToFile) {
+      try {
+        fs.writeFileSync(configPath, JSON.stringify(config, null, "\t"));
+        console.log('已重新生成 jwtsecret 和/或 md5secret 并保存到配置文件');
+      } catch(e) {
+        console.error('保存重新生成的 secret 失败:', e.message);
+      }
+    }
+  }
+
   // Use ./covers and ./sqlite to override settings, ignoring corresponding fields in config
   if (config.coverUseDefaultPath) {
     config.coverFolderDir = process.pkg ? path.join(process.execPath, '..', 'covers') : path.join(__dirname, 'covers');

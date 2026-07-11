@@ -99,7 +99,7 @@ async function scrapeWorkMemo(dir, oldMemo) {
     }) // filter
     .map((file) => ({
         fullPath: file,
-        shortPath: file.replace(path.join(dir, '/'), '') // 注意这里replace根本没起作用...
+        shortPath: path.relative(dir, file),
       })
     ) // map
     .map(async (fileDict) => {
@@ -152,7 +152,7 @@ const getTrackList = async function (id, dir, readMemo) {
 
     // Sort by folder and title
     const sortedFiles = orderBy(filteredFiles.map((file) => {
-      const shortFilePath = file.replace(path.join(dir, '/'), ''); // 注意这里replace根本没起作用...
+      const shortFilePath = path.relative(dir, file);
       const dirName = path.dirname(shortFilePath);
 
       return {
