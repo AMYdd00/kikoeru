@@ -102,23 +102,6 @@ const initApp = async () => {
   }
 
   ensureTranscodeDir();
-
-  // 自动检测并修复 md5secret 变更导致 admin 密码不匹配的问题
-  try {
-    const db = require('./db');
-    const user = await db.knex('t_user').where('name', 'admin').first();
-    if (user) {
-      const expectedHash = md5('admin');
-      if (user.password !== expectedHash) {
-        console.log('检测到 md5secret 已变更，正在更新 admin 密码...');
-        await db.knex('t_user').where('name', 'admin').update({ password: expectedHash });
-        console.log('admin 密码已自动更新');
-      }
-    }
-  } catch(e) {
-    // 静默失败，不影响启动
-  }
-
   await fixDatabase();
 }
 

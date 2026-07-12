@@ -48,6 +48,44 @@ router.post('/me', [
     });
 });
 
+// 用户注册
+router.post('/register', [
+  check('name')
+    .isLength({ min: 3 })
+    .withMessage('用户名长度至少为 3'),
+  check('password')
+    .isLength({ min: 3 })
+    .withMessage('密码长度至少为 3')
+], async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(422).send({ errors: errors.array() });
+  }
+
+  const name = req.body.name;
+  const password = req.body.password;
+
+  try {
+    // 检查是否已存在同名用户
+    const existing = await db.knex('t_user').where('name', name).first();
+    if (existing) {
+      return res.status(409).send({ error: '用户名已存在' });
+    }
+
+    await db.createUser({
+      name,
+      password: md5(password),
+      group: 'user'
+    });
+
+    const token = signToken({ name, group: 'user' });
+    res.send({ token, message: '注册成功' });
+  } catch (err) {
+    console.error(err);
+    res.status(500).send({ error: '服务器错误' });
+  }
+});
+
 if (config.auth) {
   router.get('/me', expressJwt({ secret: config.jwtsecret, algorithms: ['HS256'] }));
 }
