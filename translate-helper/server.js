@@ -78,9 +78,8 @@ function checkpointZh() {
   catch (e) { /* busy readers may postpone the checkpoint; data is still in WAL */ }
 }
 
-const ZH_SYSTEM_PROMPT = '你是专业的日语→简体中文翻译。把用户给出的文本翻译成自然、简洁的简体中文。' +
-  '所有日语内容都必须译成中文，不得保留日语假名；如果原文已经是中文，只转换成简体中文。' +
-  '人名、作品名、拟声词和文件扩展名保持原样。只输出译文，不解释，不输出 Markdown。';
+const ZH_SYSTEM_PROMPT = '你是日语→简体中文翻译器。只把日语词句翻译成简体中文，不要改写、润色、总结或补充内容。' +
+  '所有日语假名和日语词都必须译出，不得保留日语原文。只输出译文，不解释，不输出 Markdown。';
 let llmRunning = false;
 const llmTasks = [];
 function pumpLlm() {
@@ -150,6 +149,57 @@ function cleanLlmText(text) {
   return out.trim();
 }
 
+function punctuationChars(text) {
+  return Array.from(String(text || '').matchAll(/[\p{P}\p{S}]/gu), m => m[0]);
+}
+
+// The local model is allowed to translate words, but punctuation/style must
+// come from the source text. This repairs common Chinese-localization changes
+// (「」→“”, 、→，, …→……, added 。) and then enforces the exact source
+// punctuation sequence when both sides have the same punctuation count.
+function restorePunctuation(source, translated) {
+  let t = String(translated || '').trim();
+  const src = String(source || '');
+  if (!t || !src) return t;
+
+  const srcDouble = (src.match(/[『』]/g) || []).length;
+  const srcSingle = (src.match(/[「」]/g) || []).length;
+  if (srcDouble >= 2) t = t.replace(/“/g, '『').replace(/”/g, '』');
+  else if (srcSingle >= 2) t = t.replace(/“/g, '「').replace(/”/g, '」');
+
+  if (srcDouble >= 2 && src.trim().startsWith('『') && src.trim().endsWith('』') && !/[『』]/.test(t)) {
+    t = '『' + t + '』';
+  } else if (srcSingle >= 2 && src.trim().startsWith('「') && src.trim().endsWith('」') && !/[「」]/.test(t)) {
+    t = '「' + t + '」';
+  }
+
+  if (src.includes('、') && !src.includes('，')) t = t.replace(/，/g, '、');
+  if (src.includes('，') && !src.includes('、')) t = t.replace(/、/g, '，');
+
+  const srcEll = (src.match(/…/g) || []).length;
+  const tgtEll = (t.match(/…/g) || []).length;
+  if (srcEll === 1 && tgtEll > 1) t = t.replace(/…+/g, '…');
+  else if (srcEll >= 2 && tgtEll === 1) t = t.replace(/…/g, '……');
+  if (src.includes('…') && /\.\.\./.test(t)) t = t.replace(/\.\.\./g, '…');
+
+  const srcTrim = src.trim();
+  const srcEndsPeriod = /[。．.]$/.test(srcTrim);
+  if (!srcEndsPeriod && /。$/.test(t.trim()) && !/[」』）】》〉]$/.test(srcTrim)) {
+    t = t.trim().replace(/。$/, '');
+  }
+
+  const sp = punctuationChars(src);
+  const tp = punctuationChars(t);
+  if (sp.length > 0 && sp.length === tp.length) {
+    let i = 0;
+    t = t.replace(/[\p{P}\p{S}]/gu, () => sp[i++] || '');
+  }
+
+  const lead = (src.match(/^\s+/) || [''])[0];
+  const trail = (src.match(/\s+$/) || [''])[0];
+  return lead + t.trim() + trail;
+}
+
 function parseLlmArray(content, expected) {
   let text = String(content || '').trim();
   text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
@@ -171,9 +221,9 @@ function parseLlmArray(content, expected) {
 async function translateOneWithLlm(text) {
   const content = await callLlm([
     { role: 'system', content: ZH_SYSTEM_PROMPT },
-    { role: 'user', content: '把下面的文本翻译成简体中文，只输出译文：\n' + text },
+    { role: 'user', content: '把下面文本中的日语翻译成简体中文，不要润色或增删内容：\n' + text },
   ], 300);
-  return cleanLlmText(content) || text;
+  return restorePunctuation(text, cleanLlmText(content) || text) || text;
 }
 
 async function translateChunkWithLlm(chunk) {
@@ -181,11 +231,13 @@ async function translateChunkWithLlm(chunk) {
     { role: 'system', content: ZH_SYSTEM_PROMPT },
     {
       role: 'user',
-      content: '将以下 JSON 数组中的每一项翻译成简体中文。只返回同样长度的 JSON 字符串数组，不要 Markdown，不要解释：\n' + JSON.stringify(chunk),
+      content: '将以下 JSON 数组中的每一项翻译成简体中文，不要润色或增删内容。只返回同样长度的 JSON 字符串数组，不要 Markdown，不要解释：\n' + JSON.stringify(chunk),
     },
   ], Math.min(3600, Math.max(500, chunk.length * 100)));
   const parsed = parseLlmArray(content, chunk.length);
-  if (parsed && parsed.every(Boolean)) return parsed;
+  if (parsed && parsed.every(Boolean)) {
+    return parsed.map((value, idx) => restorePunctuation(chunk[idx], value));
+  }
   // Small models occasionally break JSON formatting. Fall back to one item at
   // a time rather than showing a half-translated batch.
   const out = [];
