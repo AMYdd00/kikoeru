@@ -1,0 +1,4685 @@
+// Main application controller - masonry waterfall layout
+const App = (function() {
+  var self = {};
+  var $ = function(s) { return document.querySelector(s); };
+  var currentPage = 1, totalPages = 1, loading = false;
+  var currentUser = {};
+  var SORT_VALUES = ['release', 'dl_count', 'rate_average_2dp', 'price', 'review_count', 'created_at'];
+  var savedSort = localStorage.getItem('kikoeru-sort');
+  var currentSort = SORT_VALUES.indexOf(savedSort) !== -1 ? savedSort : 'release';
+var currentCols = parseInt(localStorage.getItem('kikoeru-cols'));
+if (isNaN(currentCols)) currentCols = (window.innerWidth <= 768 ? 2 : 6);
+var currentTagLimit = parseInt(localStorage.getItem('kikoeru-tags'));
+if (isNaN(currentTagLimit)) currentTagLimit = 4;
+var allWorks = [];
+  var colHeights = []; // track heights for masonry
+  // Home feed view cache: preserves masonry DOM + scroll position across SPA route changes
+  var homeSnapshot = null;
+  var homeViewMode = 'feed'; // 'feed' | 'search'
+  var currentViewPath = null;
+  var forceWorkRoot = false; // one-shot: show /work/:id root even when smart-path is enabled
+  var activeRenderSeq = 0; // ignore stale async renders after a newer navigation
+  var FULL_ZH_KEY = 'kikoeru-full-chinese';
+  var fullChinese = localStorage.getItem(FULL_ZH_KEY) === '1';
+  var zhObserver = null;
+  var zhFlushTimer = 0;
+  var zhPending = new Map();      // base text -> Set<Text>
+  var zhPriority = new Map();     // base text -> priority
+  var zhInFlight = new Set();
+  var zhTextCache = new Map();
+  var zhOriginalNodes = new Map();
+  var zhFailedTexts = new Set();
+  var zhSubtitlePending = new Set();
+  var zhPrefetchQueue = new Set();
+  var zhPrefetchTimer = 0;
+  var zhLoadingHoldUntil = 0;
+  var zhServiceWarned = false;
+  var zhLoadingHideTimer = 0;
+  var ZH_FLASH_SELECTOR = '.work-title, .work-detail-info h1, .track-title, .file-name, .folder-name, .collection-title, .tag-search-value, #pageTitle, .title-seg, #playerSubtitle, #miniSubtitle';
+  var ZH_SELECTOR = [
+    '.work-title', '.work-circle-line', '.tag-chip', '.tag',
+    '.work-detail-info h1', '.work-detail-info .meta > a',
+    '.track-title', '.file-name', '.folder-name', '.path-crumb',
+    '.collection-title', '.collection-circle', '.collection-va-chip', '.collection-tag-chip',
+    '.tag-search-value', '#pageTitle', '#playerTopTitle', '#playerTrackTitle', '#miniTitle', '.title-seg'
+  ].join(',');
+
+  function zhEndpoint() {
+    return translateEndpoint() + '/api/zh/translate';
+  }
+
+  function zhRequest(texts) {
+    return fetch(zhEndpoint(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ texts: texts })
+    }).then(function(res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    }).then(function(data) {
+      return Array.isArray(data.translations) ? data.translations : [];
+    });
+  }
+
+  function zhPrefetchTexts(texts) {
+    if (!fullChinese || !texts || !texts.length) return;
+    texts.forEach(function(text) {
+      var prepared = zhPrepareText(text);
+      if (!prepared) return;
+      var base = prepared.base;
+      if (zhTextCache.has(base) || zhFailedTexts.has(base)) return;
+      zhPrefetchQueue.add(base);
+    });
+    if (zhPrefetchQueue.size && !zhPrefetchTimer) {
+      // Do not compete with foreground translation while the page is open.
+      // The queue is flushed when leaving the page (navigate/pagehide).
+      zhPrefetchTimer = -1;
+    }
+  }
+
+  function flushZhPrefetch() {
+    if (zhPrefetchTimer) { clearTimeout(zhPrefetchTimer); zhPrefetchTimer = 0; }
+    zhPrefetchTimer = 0;
+    if (!fullChinese) { zhPrefetchQueue.clear(); return; }
+    var texts = [];
+    zhPrefetchQueue.forEach(function(text) {
+      if (zhTextCache.has(text) || zhFailedTexts.has(text) || zhInFlight.has(text)) return;
+      texts.push(text);
+    });
+    zhPrefetchQueue.clear();
+    if (!texts.length) return;
+    texts.sort(function(a, b) { return (zhPriority.get(b) || 0) - (zhPriority.get(a) || 0); });
+    for (var i = 0; i < texts.length; i += 80) {
+      var chunk = texts.slice(i, i + 80);
+      fetch(translateEndpoint() + '/api/zh/prefetch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ texts: chunk }),
+        keepalive: true
+      }).catch(function() {});
+    }
+  }
+
+  function zhPrepareText(raw) {
+    var text = String(raw || '').trim();
+    if (!text) return null;
+    if (!/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7afA-Za-z0-9]/.test(text)) return null;
+    // Keep media/subtitle extensions untouched; translating "track.wav" as a
+    // whole can otherwise make the extension disappear.
+    var extMatch = text.match(/^(.*?)(\.(?:wav|mp3|flac|m4a|aac|ogg|wma|opus|mp4|mkv|avi|mov|webm|flv|wmv|srt|lrc|vtt|ass|ssa))$/i);
+    var base = extMatch ? extMatch[1] : text;
+    var ext = extMatch ? extMatch[2] : '';
+    if (!base.trim()) return null;
+    return { base: base, ext: ext };
+  }
+
+  function zhApplyNode(node, translated) {
+    if (!node || !node.isConnected) return;
+    var base = node.__zhBase || '';
+    var ext = node.__zhExt || '';
+    var full = (ext && translated.slice(-ext.length).toLowerCase() === ext.toLowerCase())
+      ? translated : translated + ext;
+    node.nodeValue = full;
+    node.__zhTranslated = full;
+    if (full !== node.__zhOriginal) {
+      var flashHost = node.parentElement && node.parentElement.closest
+        ? node.parentElement.closest(ZH_FLASH_SELECTOR) : null;
+      if (flashHost) zhFlash(flashHost);
+    }
+    var host = node.parentElement;
+    if (host && host.closest && host.closest('#playerTopTitle, #playerTrackTitle, #miniTitle')) {
+      var titleHost = host.closest('#playerTopTitle, #playerTrackTitle, #miniTitle');
+      var inner = titleHost.querySelector('.title-scroll-inner');
+      if (inner) inner.querySelectorAll('.title-seg[aria-hidden="true"]').forEach(function(el) { el.remove(); });
+      requestAnimationFrame(function() { refreshTitleScrollers(); });
+    }
+  }
+
+  function zhEnqueueTextNode(node) {
+    if (!node || node.nodeType !== 3 || !node.isConnected) return;
+    var raw = node.nodeValue;
+    if (!raw || !raw.trim()) return;
+    if (node.__zhTranslated && raw === node.__zhTranslated) return;
+    var prepared = zhPrepareText(raw);
+    if (!prepared) return;
+    if (node.__zhOriginal !== raw || node.__zhBase !== prepared.base || node.__zhExt !== prepared.ext) {
+      node.__zhOriginal = raw;
+      node.__zhBase = prepared.base;
+      node.__zhExt = prepared.ext;
+      node.__zhTranslated = '';
+      zhOriginalNodes.set(node, raw);
+    }
+    var cached = zhTextCache.get(prepared.base);
+    if (cached) {
+      zhApplyNode(node, cached);
+      return;
+    }
+    if (zhFailedTexts.has(prepared.base)) return;
+    zhPrefetchTexts([prepared.base]);
+    var set = zhPending.get(prepared.base);
+    if (!set) { set = new Set(); zhPending.set(prepared.base, set); }
+    set.add(node);
+    var host = node.parentElement;
+    var priority = 20;
+    if (host && host.closest) {
+      if (host.closest('.track-title')) priority = 100;
+      else if (host.closest('.work-detail-info h1, #pageTitle, #playerTopTitle, #playerTrackTitle, #miniTitle, .title-seg, #playerSubtitle, #miniSubtitle, .tag-search-value')) priority = 90;
+      else if (host.closest('.work-title, .collection-title, .folder-name, .file-name')) priority = 70;
+      else if (host.closest('.work-circle-line, .collection-circle')) priority = 50;
+    }
+    zhPriority.set(prepared.base, Math.max(priority, zhPriority.get(prepared.base) || 0));
+    updateZhLoading();
+    if (!zhFlushTimer) zhFlushTimer = setTimeout(flushZhQueue, 90);
+  }
+
+  function applyCachedToPending() {
+    zhPending.forEach(function(nodes, text) {
+      var translated = zhTextCache.get(text);
+      if (!translated) return;
+      nodes.forEach(function(node) { zhApplyNode(node, translated); });
+      zhPending.delete(text);
+      zhPriority.delete(text);
+    });
+  }
+
+  function flushZhQueue() {
+    zhFlushTimer = 0;
+    if (!fullChinese) return;
+    applyCachedToPending();
+    updateZhLoading();
+    var texts = [];
+    zhPending.forEach(function(nodes, text) {
+      if (!zhTextCache.has(text) && !zhInFlight.has(text) && !zhFailedTexts.has(text)) texts.push(text);
+    });
+    if (!texts.length) { updateZhLoading(); return; }
+    function sortInfo(text) {
+      var nodes = zhPending.get(text);
+      var top = 1e9, left = 1e9;
+      if (nodes) {
+        nodes.forEach(function(node) {
+          if (!node.isConnected || !node.parentElement) return;
+          var rect = node.parentElement.getBoundingClientRect();
+          if (rect.width || rect.height) {
+            if (rect.top < top) { top = rect.top; left = rect.left; }
+            else if (rect.top === top && rect.left < left) left = rect.left;
+          }
+        });
+      }
+      return { top: top, left: left };
+    }
+    var sortInfoCache = new Map();
+    texts.forEach(function(t) { sortInfoCache.set(t, sortInfo(t)); });
+    texts.sort(function(a, b) {
+      var pd = (zhPriority.get(b) || 0) - (zhPriority.get(a) || 0);
+      if (pd) return pd;
+      var pa = sortInfoCache.get(a), pb = sortInfoCache.get(b);
+      if (Math.abs(pa.top - pb.top) > 4) return pa.top - pb.top;
+      return pa.left - pb.left;
+    });
+    // Titles/tracks get very small batches so the first few rows update
+    // immediately. Tags can use a slightly larger batch.
+    var topPriority = zhPriority.get(texts[0]) || 0;
+    texts = texts.slice(0, topPriority >= 90 ? 6 : 12);
+    texts.forEach(function(t) { zhInFlight.add(t); });
+    updateZhLoading();
+    zhRequest(texts).then(function(translations) {
+      texts.forEach(function(text, i) {
+        var translated = translations[i];
+        if (typeof translated === 'string' && translated.trim()) {
+          zhTextCache.set(text, translated.trim());
+          if (zhTextCache.size > 3000) zhTextCache.delete(zhTextCache.keys().next().value);
+        } else {
+          zhFailedTexts.add(text);
+          zhPending.delete(text);
+          zhPriority.delete(text);
+        }
+      });
+      applyCachedToPending();
+      texts.forEach(function(t) { zhInFlight.delete(t); });
+      updateZhLoading();
+      if (zhPending.size) {
+        zhFlushTimer = setTimeout(flushZhQueue, 120);
+      }
+    }).catch(function() {
+      texts.forEach(function(t) {
+        zhInFlight.delete(t);
+        zhFailedTexts.add(t);
+        zhPending.delete(t);
+        zhPriority.delete(t);
+      });
+      updateZhLoading();
+      if (fullChinese && !zhServiceWarned) {
+        zhServiceWarned = true;
+        toast('汉化模型暂不可用，请确认 LM Studio 与 translate-helper 正在运行', 'error');
+      }
+    });
+  }
+
+  function translateZhElement(el) {
+    if (!el || !el.childNodes) return;
+    for (var i = 0; i < el.childNodes.length; i++) {
+      if (el.childNodes[i].nodeType === 3) zhEnqueueTextNode(el.childNodes[i]);
+    }
+  }
+
+  function scanZh(root) {
+    if (!fullChinese || !root) return;
+    if (root.nodeType === 3) {
+      if (root.parentElement) translateZhElement(root.parentElement);
+      return;
+    }
+    if (root.nodeType !== 1) return;
+    if (root.matches && root.matches(ZH_SELECTOR)) translateZhElement(root);
+    if (root.querySelectorAll) {
+      var els = root.querySelectorAll(ZH_SELECTOR);
+      for (var i = 0; i < els.length; i++) translateZhElement(els[i]);
+    }
+  }
+
+  function startFullChinese() {
+    if (zhObserver) return;
+    zhObserver = new MutationObserver(function(mutations) {
+      if (!fullChinese) return;
+      mutations.forEach(function(m) {
+        if (m.type === 'characterData') {
+          if (m.target.parentElement) translateZhElement(m.target.parentElement);
+        } else {
+          for (var i = 0; i < m.addedNodes.length; i++) {
+            var node = m.addedNodes[i];
+            scanZh(node.nodeType === 1 ? node : node.parentElement);
+          }
+        }
+      });
+    });
+    var app = document.getElementById('app');
+    if (app) zhObserver.observe(app, { subtree: true, childList: true, characterData: true });
+    scanZh(app);
+  }
+
+  function stopFullChinese() {
+    if (zhObserver) { zhObserver.disconnect(); zhObserver = null; }
+    if (zhFlushTimer) { clearTimeout(zhFlushTimer); zhFlushTimer = 0; }
+    zhPending.clear();
+    zhPriority.clear();
+    zhInFlight.clear();
+    zhPrefetchQueue.clear();
+    if (zhPrefetchTimer) { clearTimeout(zhPrefetchTimer); zhPrefetchTimer = 0; }
+    zhOriginalNodes.forEach(function(original, node) {
+      if (node.isConnected) node.nodeValue = original;
+      node.__zhTranslated = '';
+    });
+    zhOriginalNodes.clear();
+    document.querySelectorAll('.zh-rainbow').forEach(function(el) {
+      if (el._zhRainbowTimer) clearTimeout(el._zhRainbowTimer);
+      el._zhRainbowTimer = 0;
+      el.classList.remove('zh-rainbow');
+    });
+    var loadingEl = document.getElementById('zhLoading');
+    if (loadingEl) loadingEl.classList.remove('show');
+    requestAnimationFrame(function() { refreshTitleScrollers(); });
+  }
+
+  function renderFullZhToggle() {
+    var btn = document.getElementById('fullZhMenuBtn');
+    if (!btn) return;
+    btn.classList.toggle('on', !!fullChinese);
+    btn.setAttribute('aria-pressed', fullChinese ? 'true' : 'false');
+  }
+
+  function updateZhLoading() {
+    var el = document.getElementById('zhLoading');
+    if (!el) return;
+    if (zhLoadingHideTimer) { clearTimeout(zhLoadingHideTimer); zhLoadingHideTimer = 0; }
+    var hasPending = false;
+    zhPending.forEach(function(nodes, text) {
+      if (!zhTextCache.has(text) && !zhFailedTexts.has(text)) hasPending = true;
+    });
+    var busy = fullChinese && (hasPending || zhInFlight.size > 0 || Date.now() < zhLoadingHoldUntil);
+    if (busy) {
+      el.classList.add('show');
+      if (Date.now() < zhLoadingHoldUntil) {
+        setTimeout(updateZhLoading, Math.max(60, zhLoadingHoldUntil - Date.now() + 20));
+      }
+      return;
+    }
+    zhLoadingHideTimer = setTimeout(function() {
+      zhLoadingHideTimer = 0;
+      var stillPending = false;
+      zhPending.forEach(function(nodes, text) {
+        if (!zhTextCache.has(text) && !zhFailedTexts.has(text)) stillPending = true;
+      });
+      if (!fullChinese || (!stillPending && !zhInFlight.size)) el.classList.remove('show');
+    }, 220);
+  }
+
+  function zhFlash(el) {
+    if (!el || !fullChinese) return;
+    el.classList.remove('zh-rainbow');
+    void el.offsetWidth;
+    el.classList.add('zh-rainbow');
+    if (el._zhRainbowTimer) clearTimeout(el._zhRainbowTimer);
+    el._zhRainbowTimer = setTimeout(function() {
+      el._zhRainbowTimer = 0;
+      el.classList.remove('zh-rainbow');
+    }, 950);
+  }
+
+  self.toggleFullChinese = function() {
+    fullChinese = !fullChinese;
+    localStorage.setItem(FULL_ZH_KEY, fullChinese ? '1' : '0');
+    renderFullZhToggle();
+    if (fullChinese) {
+      zhFailedTexts.clear();
+      zhServiceWarned = false;
+      zhLoadingHoldUntil = Date.now() + 900;
+      startFullChinese();
+      scanZh(document.getElementById('app'));
+      updateZhLoading();
+      setTimeout(function() {
+        updateZhLoading();
+        [document.getElementById('pageTitle'),
+         document.querySelector('.work-detail-info h1'),
+         document.querySelector('.work-title'),
+         document.querySelector('.track-title'),
+         document.querySelector('#playerTrackTitle .title-seg'),
+         document.querySelector('#miniTitle .title-seg')].forEach(function(el) {
+          if (el) zhFlash(el);
+        });
+      }, 180);
+      if (currentLyric && currentLyric.length) zhPrefetchTexts(currentLyric.map(function(line) { return String(line.text || '').trim(); }));
+      fetch(translateEndpoint() + '/api/zh/status').then(function(r) { return r.json(); }).then(function(s) {
+        if (!s.ready) toast('LM Studio 的 Gemma 模型尚未就绪', 'error');
+      }).catch(function() {});
+      toast('已开启全面汉化');
+    } else {
+      stopFullChinese();
+      toast('已关闭全面汉化');
+    }
+    closeMenuNow();
+  };
+
+  function zhSubtitleText(text, activeIndex) {
+    if (!fullChinese || !text) return text;
+    var cached = zhTextCache.get(text);
+    if (cached) return cached;
+    if (zhSubtitlePending.has(text) || zhFailedTexts.has(text)) return text;
+    var prepared = zhPrepareText(text);
+    if (!prepared) return text;
+    zhSubtitlePending.add(text);
+    zhRequest([prepared.base]).then(function(translations) {
+      zhSubtitlePending.delete(text);
+      var translated = translations && translations[0];
+      if (!translated) { zhFailedTexts.add(text); return; }
+      zhTextCache.set(text, translated);
+      if (!fullChinese || lyricActiveIndex !== activeIndex) return;
+      if (!currentLyric[activeIndex] || currentLyric[activeIndex].text !== text) return;
+      var subEl = document.getElementById('playerSubtitle');
+      var miniSubEl = document.getElementById('miniSubtitle');
+      if (subEl) { subEl.textContent = translated + prepared.ext; subEl.classList.add('show'); }
+      if (miniSubEl) { miniSubEl.textContent = translated + prepared.ext; miniSubEl.classList.add('show'); }
+      if (translated !== text) {
+        zhFlash(subEl);
+        zhFlash(miniSubEl);
+      }
+    }).catch(function() {
+      zhSubtitlePending.delete(text);
+      zhFailedTexts.add(text);
+    });
+    return text;
+  }
+
+  var themeColorMap = { light: '#f5f5f5', dark: '#1e1e1e', oled: '#1e1e1e' };
+  function updateThemeColor() {
+    var t = document.documentElement.getAttribute('data-theme') || 'light';
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', themeColorMap[t] || themeColorMap.light);
+  }
+
+  function initTheme() {
+    var saved = localStorage.getItem('kikoeru-theme') || 'light';
+    document.documentElement.setAttribute('data-theme', saved);
+    updateThemeColor();
+  }
+  self.setTheme = function(t) {
+    document.documentElement.setAttribute('data-theme', t);
+    localStorage.setItem('kikoeru-theme', t);
+    updateThemeColor();
+    renderThemeSwitchers();
+  };
+  function renderThemeSwitchers() {
+    var ct = localStorage.getItem('kikoeru-theme') || 'light';
+    var names = { light: '浅色', dark: '暗色', oled: '深黑' };
+    var html = Object.keys(names).map(function(t) {
+      return '<button class="theme-dot' + (t === ct ? ' active' : '') + '" onclick="window.app.setTheme(\'' + t + '\')">' + names[t] + '</button>';
+    }).join('');
+    var dock = document.getElementById('themeDock');
+    if (dock) dock.innerHTML = html;
+  }
+
+  function matchRoute(path) {
+    if (path === '/' || path === '') return ['/', showWorksPage, []];
+    if (path === '/login') return ['/login', showLoginPage, []];
+    if (path === '/register') return ['/register', showRegisterPage, []];
+    if (path === '/admin') return ['/admin', showAdminPage, []];
+    if (path === '/settings') return ['/settings', showSettingsPage, []];
+    if (path === '/collection') return ['/collection', showCollectionPage, []];
+    var m = path.match(/^\/work\/(\d+)(?:\/(.*))?$/);
+    if (m) return ['/work/:id', showWorkPage, [m[1], m[2] || null]];
+    return null;
+  }
+
+  async function navigate(path, opts) {
+    opts = opts || {};
+    if (fullChinese) flushZhPrefetch();
+    if (menuOpen) closeMenuNow();
+    forceWorkRoot = !!opts.workRoot;
+    // Remember the explicit-root intent on the history entry. Without this, going
+    // forward/back to /work/:id re-runs the smart-path auto selection.
+    history.pushState({ workRoot: forceWorkRoot }, '', path);
+    await render(path, { restore: path === '/', preserveScroll: !!opts.preserveScroll });
+  }
+  async function replaceAndRender(path) {
+    history.replaceState(null, '', path);
+    await render(path, { restore: path === '/' });
+  }
+  async function render(path, opts) {
+    opts = opts || {};
+    var renderSeq = ++activeRenderSeq;
+    var preserveScroll = !!opts.preserveScroll;
+    var pathOnly = String(path || '').split('?')[0];
+    if (path !== '/login' && path !== '/register') {
+      try {
+        var me = await API.getMe();
+        if (renderSeq !== activeRenderSeq) return;
+        if (!me.user || !me.user.name) { navigate('/login'); return; }
+        currentUser = me.user;
+        updateSideMenu();
+      } catch (e) {
+        if (renderSeq !== activeRenderSeq) return;
+        navigate('/login');
+        return;
+      }
+    }
+    if (path === '/admin' && currentUser.group !== 'administrator') {
+      navigate('/'); toast('仅管理员可访问', 'error'); return;
+    }
+    var content = $('#content');
+    var isWorkDetail = /^\/work\//.test(pathOnly);
+    content.classList.toggle('work-detail-active', isWorkDetail);
+    if (!isWorkDetail) {
+      content.style.removeProperty('--work-color');
+      content.style.removeProperty('--work-rgb');
+    }
+    var savedScrollTop = preserveScroll ? content.scrollTop : 0;
+    // Leaving the home feed: keep its real DOM + scroll state so going back is instant and exact.
+    if (currentViewPath === '/' && pathOnly !== '/' && !location.search && homeViewMode !== 'search') saveHomeSnapshot();
+    if (pathOnly === '/' && opts.restore && !location.search && restoreHomeSnapshot()) {
+      currentViewPath = '/';
+      return;
+    }
+    // A new view owns the scroll container; stale home handlers must not run on other pages.
+    content.onscroll = null;
+    var route = matchRoute(pathOnly);
+    if (route) {
+      if (!preserveScroll) content.innerHTML = '<div class="loading">加载中...</div>';
+      await route[1].apply(null, route[2]);
+    } else {
+      content.innerHTML = '<div class="error">404</div>';
+    }
+    if (renderSeq !== activeRenderSeq) return;
+    if (preserveScroll) {
+      // The route is rendered synchronously enough for heights to be known here;
+      // restore on the next frame so the new content can lay out first.
+      requestAnimationFrame(function() { content.scrollTop = savedScrollTop; });
+    }
+    currentViewPath = location.pathname;
+  }
+
+  function updateSideMenu() {
+    var el = $('#menuUser');
+    if (el) el.innerHTML = '<span class="material-symbols-rounded">person</span> ' + (currentUser.name || '用户');
+    var adminBtn = document.getElementById('adminMenuBtn');
+    if (adminBtn) adminBtn.style.display = (currentUser.group === 'administrator') ? '' : 'none';
+    var colBtn = document.getElementById('collectionMenuBtn');
+    if (colBtn) colBtn.style.display = '';
+  }
+
+  // Move the live home feed into a fragment so route changes do not destroy images/layout/scroll.
+  function saveHomeSnapshot() {
+    if (homeSnapshot || homeViewMode !== 'feed') return;
+    var content = document.getElementById('content');
+    if (!content || !document.getElementById('worksGrid')) return;
+    var savedScrollTop = content.scrollTop;
+    var fragment = document.createDocumentFragment();
+    while (content.firstChild) fragment.appendChild(content.firstChild);
+    // Avoid replaying the initial card fade-in when the snapshot is re-attached.
+    fragment.querySelectorAll('.work-card').forEach(function(card) { card.style.animation = 'none'; });
+    homeSnapshot = {
+      fragment: fragment,
+      scrollTop: savedScrollTop,
+      page: currentPage,
+      totalPages: totalPages,
+      works: allWorks,
+      heights: colHeights,
+      sort: currentSort,
+      cols: currentCols,
+      tags: currentTagLimit,
+      title: $('#pageTitle').textContent || 'Kikoeru',
+      onscroll: content.onscroll
+    };
+    content.onscroll = null;
+  }
+
+  function restoreHomeSnapshot() {
+    if (!homeSnapshot) return false;
+    if (homeSnapshot.sort !== currentSort || homeSnapshot.cols !== currentCols || homeSnapshot.tags !== currentTagLimit) {
+      homeSnapshot = null;
+      return false;
+    }
+    var content = document.getElementById('content');
+    if (!content) return false;
+    var snap = homeSnapshot;
+    homeSnapshot = null;
+    currentPage = snap.page;
+    totalPages = snap.totalPages;
+    allWorks = snap.works;
+    colHeights = snap.heights || [];
+    loading = false;
+    homeViewMode = 'feed';
+    $('#pageTitle').textContent = snap.title;
+    while (content.firstChild) content.removeChild(content.firstChild);
+    content.appendChild(snap.fragment);
+    content.onscroll = snap.onscroll;
+    content.scrollTop = snap.scrollTop;
+    return true;
+  }
+
+  // 登录
+  async function showLoginPage() {
+    $('#pageTitle').textContent = '登录';
+    $('#content').innerHTML = '<div class="auth-card fade-in"><h2>Kikoeru</h2><form id="authForm">' +
+      '<input id="authName" placeholder="用户名" required minlength="3">' +
+      '<input id="authPass" type="password" placeholder="密码" required minlength="3">' +
+      '<button type="submit" class="btn-primary">登录</button></form>' +
+      '<p class="auth-link">没有账号？<a href="#" onclick="window.app.navigate(\'/register\');return false">注册</a></p></div>';
+    document.getElementById('authForm').addEventListener('submit', async function(e) {
+      e.preventDefault();
+      try { var r = await API.login($('#authName').value.trim(), $('#authPass').value.trim()); API.setToken(r.token); toast('登录成功'); navigate('/'); }
+      catch(err) { toast(err.message || '登录失败', 'error'); }
+    });
+  }
+
+  // 注册
+  async function showRegisterPage() {
+    $('#pageTitle').textContent = '注册';
+    $('#content').innerHTML = '<div class="auth-card fade-in"><h2>注册账号</h2><form id="regForm">' +
+      '<input id="regName" placeholder="用户名（至少3位）" required minlength="3">' +
+      '<input id="regPass" type="password" placeholder="密码（至少3位）" required minlength="3">' +
+      '<button type="submit" class="btn-primary">注册</button></form>' +
+      '<p class="auth-link">已有账号？<a href="#" onclick="window.app.navigate(\'/login\');return false">登录</a></p></div>';
+    document.getElementById('regForm').addEventListener('submit', async function(e) {
+      e.preventDefault();
+      try { var r = await API.register($('#regName').value.trim(), $('#regPass').value.trim()); API.setToken(r.token); toast('注册成功'); navigate('/'); }
+      catch(err) { toast(err.message || '注册失败', 'error'); }
+    });
+  }
+
+  // Sample the cover's dominant colour for the page's ambient wash. The cover is
+  // same-origin in normal deployments; failures keep the neutral fallback tint.
+  function applyWorkCoverColor(coverUrl) {
+    var content = document.getElementById('content');
+    if (!content || !coverUrl) return;
+    var heroEl = document.querySelector('.work-detail-hero');
+    content.style.setProperty('--work-rgb', '127,169,176');
+    content.style.setProperty('--work-color', '#7fa9b0');
+    var img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = function() {
+      if (!heroEl || !document.body.contains(heroEl)) return;
+      try {
+        var canvas = document.createElement('canvas');
+        canvas.width = 36; canvas.height = 36;
+        var ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0, 36, 36);
+        var data = ctx.getImageData(0, 0, 36, 36).data;
+        var buckets = {}, best = null;
+        for (var i = 0; i < data.length; i += 4) {
+          if (data[i + 3] < 160) continue;
+          var r = data[i], g = data[i + 1], b = data[i + 2];
+          var max = Math.max(r, g, b), min = Math.min(r, g, b);
+          var sat = max === 0 ? 0 : (max - min) / max;
+          var lum = (max + min) / 510;
+          if (lum < 0.06 || lum > 0.97) continue;
+          var key = (r >> 4) + ',' + (g >> 4) + ',' + (b >> 4);
+          var bucket = buckets[key];
+          if (!bucket) bucket = buckets[key] = { w: 0, r: 0, g: 0, b: 0 };
+          var weight = 0.2 + sat;
+          bucket.w += weight;
+          bucket.r += r * weight;
+          bucket.g += g * weight;
+          bucket.b += b * weight;
+        }
+        for (var k in buckets) {
+          if (!best || buckets[k].w > best.w) best = buckets[k];
+        }
+        if (best && best.w > 0) {
+          var cr = Math.round(best.r / best.w);
+          var cg = Math.round(best.g / best.w);
+          var cb = Math.round(best.b / best.w);
+          var hex = '#' + [cr, cg, cb].map(function(v) {
+            return ('0' + v.toString(16)).slice(-2);
+          }).join('');
+          content.style.setProperty('--work-rgb', cr + ',' + cg + ',' + cb);
+          content.style.setProperty('--work-color', hex);
+        }
+      } catch (e) { /* tainted canvas or an unreadable cover: keep fallback */ }
+    };
+    img.src = coverUrl;
+  }
+
+  // 作品列表（原生瀑布流 + 3页预加载）
+  async function showWorksPage() {
+    var qp = new URLSearchParams(location.search);
+    var searchField = qp.get('tag') ? 'tag' : qp.get('va') ? 'va' : qp.get('keyword') ? 'keyword' : '';
+    if (searchField) {
+      await showTagSearch(searchField, qp.get(searchField));
+      return;
+    }
+    $('#pageTitle').textContent = 'Kikoeru';
+    homeViewMode = 'feed';
+    homeSnapshot = null;
+    currentPage = 1; allWorks = []; loading = false; colHeights = [];
+    renderToolbar();
+    try {
+      var pages = await Promise.all([
+        API.getWorks({ page: 1, order: currentSort, sort: 'desc', nsfw: 0 }),
+        API.getWorks({ page: 2, order: currentSort, sort: 'desc', nsfw: 0 }),
+        API.getWorks({ page: 3, order: currentSort, sort: 'desc', nsfw: 0 }),
+        API.getWorks({ page: 4, order: currentSort, sort: 'desc', nsfw: 0 }),
+        API.getWorks({ page: 5, order: currentSort, sort: 'desc', nsfw: 0 })
+      ]);
+      var pag = pages[0].pagination || {};
+      totalPages = Math.ceil((pag.totalCount || 0) / (pag.pageSize || 12));
+      currentPage = 5;
+      allWorks = (pages[0].works || []).concat(pages[1].works || []).concat(pages[2].works || []).concat(pages[3].works || []).concat(pages[4].works || []);
+      renderMasonry(allWorks);
+
+      document.getElementById('content').onscroll = function() {
+        var el = document.getElementById('content');
+        var backFab = document.getElementById('backToTopFab');
+        if (backFab) {
+          if (el.scrollTop > 500) backFab.classList.remove('hidden-fab');
+          else backFab.classList.add('hidden-fab');
+        }
+        if (loading || currentPage >= totalPages) return;
+        if (el.scrollTop + el.clientHeight >= el.scrollHeight - 2000) loadMore();
+      };
+    } catch (err) { $('#content').innerHTML = '<div class="error">加载失败: ' + esc(err.message) + '</div>'; }
+  }
+
+  function renderToolbar() {
+    var fabHtml = '<div class="fab-container" id="fabContainer">' +
+      '<button class="fab" id="sortFab" onclick="window.app.toggleSortPopup()"><span class="material-symbols-rounded">swap_vert</span></button>' +
+      '<button class="fab hidden-fab" id="backToTopFab" onclick="document.getElementById(\'content\').scrollTo({top:0,behavior:\'smooth\'})"><span class="material-symbols-rounded">keyboard_arrow_up</span></button>' +
+      '</div>' +
+      '<div class="sort-popup" id="sortPopup">' + 
+      '<button data-sort="release"' + (currentSort==='release'?' class="active"':'') + ' onclick="window.app.changeSortFromFab(\'release\')">发售日</button>' +
+      '<button data-sort="dl_count"' + (currentSort==='dl_count'?' class="active"':'') + ' onclick="window.app.changeSortFromFab(\'dl_count\')">下载量</button>' +
+      '<button data-sort="rate_average_2dp"' + (currentSort==='rate_average_2dp'?' class="active"':'') + ' onclick="window.app.changeSortFromFab(\'rate_average_2dp\')">评分</button>' +
+      '<button data-sort="price"' + (currentSort==='price'?' class="active"':'') + ' onclick="window.app.changeSortFromFab(\'price\')">价格</button>' +
+      '<button data-sort="review_count"' + (currentSort==='review_count'?' class="active"':'') + ' onclick="window.app.changeSortFromFab(\'review_count\')">评论数</button>' +
+      '<button data-sort="created_at"' + (currentSort==='created_at'?' class="active"':'') + ' onclick="window.app.changeSortFromFab(\'created_at\')">入库时间</button>' +
+      '</div>';
+    $('#content').innerHTML = fabHtml;
+  }
+
+  self.toggleSortPopup = function() {
+    var popup = document.getElementById('sortPopup');
+    popup.classList.toggle('show');
+    if (popup.classList.contains('show')) {
+      setTimeout(function() {
+        document.addEventListener('click', self.closeSortPopup);
+      }, 10);
+    }
+  };
+  self.closeSortPopup = function(e) {
+    var popup = document.getElementById('sortPopup');
+    if (!popup) return;
+    if (!popup.contains(e.target) && e.target.id !== 'sortFab' && !e.target.closest('#sortFab')) {
+      popup.classList.remove('show');
+      document.removeEventListener('click', self.closeSortPopup);
+    }
+  };
+
+  self.changeSortFromFab = function(sort) {
+    var popup = document.getElementById('sortPopup');
+    popup.classList.remove('show');
+    popup.querySelectorAll('button').forEach(function(b) { b.classList.remove('active'); });
+    popup.querySelector('button[data-sort="' + sort + '"]').classList.add('active');
+    currentSort = sort; currentPage = 1; allWorks = []; colHeights = [];
+    localStorage.setItem('kikoeru-sort', currentSort);
+    showWorksPage();
+  };
+
+self.setCols = function(n) {
+    currentCols = parseInt(n);
+    localStorage.setItem('kikoeru-cols', currentCols);
+    var ml = document.getElementById('menuColLabel');
+    if (ml) ml.textContent = currentCols;
+    colHeights = [];
+    if (location.pathname === '/' && homeViewMode === 'feed') renderMasonry(allWorks);
+    else homeSnapshot = null;
+  };
+
+  self.setTagLimit = function(n) {
+    currentTagLimit = parseInt(n);
+    localStorage.setItem('kikoeru-tags', currentTagLimit);
+    var tl = document.getElementById('menuTagLabel');
+    if (tl) tl.textContent = currentTagLimit === 0 ? '全部' : currentTagLimit;
+    colHeights = [];
+    if (location.pathname === '/' && homeViewMode === 'feed') renderMasonry(allWorks);
+    else homeSnapshot = null;
+  };
+
+  function buildWorkCard(w, i) {
+    var cover = API.getCoverUrl(w.id, 'main');
+    var circle = (w.circle || {}).name || '';
+    var limit = parseInt(currentTagLimit);
+    var tags = (w.tags || []);
+    tags = limit > 0 ? tags.slice(0, limit) : tags;
+    var vas = (w.vas || []);
+    var rate = w.rate_average_2dp != null ? parseFloat(w.rate_average_2dp).toFixed(1) : '';
+    var rjcode = esc(String(w.id ? idNumberToCode(w.id) : ''));
+    var release = w.release || '';
+    var totalDur = w.memo && w.memo.totalDuration ? w.memo.totalDuration : 0;
+    var durText = formatHours(totalDur);
+    var dlText = w.dl_count ? '销量:' + (w.dl_count > 9999 ? (w.dl_count/10000).toFixed(1)+'万' : w.dl_count.toLocaleString()) : '';
+    var html = '<div class="work-card" style="animation:fadeIn 0.3s ease ' + (i * 0.02) + 's both" onclick="window.app.navigate(\'/work/' + w.id + '\')">' +
+      '<div class="work-cover-wrap">' +
+      '<img class="work-cover" src="' + cover + '" loading="lazy">' +
+      '<span class="work-rj-badge">' + rjcode + '</span>' +
+      (durText ? '<span class="work-dur-badge">' + durText + '</span>' : '') +
+      (dlText ? '<span class="work-dl-badge">' + dlText + '</span>' : '') +
+      (rate ? '<span class="work-rating-badge">⭐' + rate + '</span>' : '') +
+      '</div>' +
+      '<div class="work-header">' +
+      '<div class="work-title">' + esc(w.title) + '</div>' +
+      '<div class="work-row">' +
+      (circle ? '<a class="work-circle-line" href="#" onclick="event.stopPropagation();window.app.searchTag(\'keyword\',\'' + esc(circle) + '\');return false">' + esc(circle) + '</a>' : '<span></span>') +
+      (release ? '<span class="work-date">' + release + '</span>' : '') + '</div>';
+    if (vas.length) {
+      html += '<div class="work-vas">';
+      vas.forEach(function(v) { html += '<span class="tag-chip va" onclick="event.stopPropagation();window.app.searchTag(\'va\',\'' + esc(v.name) + '\')">' + esc(v.name) + '</span>'; });
+      html += '</div>';
+    }
+    if (tags.length) {
+      html += '<div class="work-tags">';
+      tags.forEach(function(t) { html += '<span class="tag-chip" onclick="event.stopPropagation();window.app.searchTag(\'tag\',\'' + esc(t.name) + '\')">' + esc(t.name) + '</span>'; });
+      html += '</div>';
+    }
+    html += '</div></div>';
+    return html;
+  }
+
+  // Native JS masonry: measure each card, place in shortest column
+  function renderMasonry(works) {
+    var container = document.getElementById('content');
+    if (!container) return;
+    var oldGrid = document.getElementById('worksGrid');
+    if (oldGrid) oldGrid.remove();
+    if (!works.length) { container.innerHTML += '<div class="empty">暂无作品</div>'; return; }
+
+    var colW = 'calc((100% - ' + (currentCols - 1) + ' * 14px) / ' + currentCols + ')';
+    var testEl = document.createElement('div');
+    testEl.style.cssText = 'position:absolute;visibility:hidden;width:' + colW + ';pointer-events:none;top:0;left:0;';
+    container.appendChild(testEl);
+
+    var row = document.createElement('div');
+    row.id = 'worksGrid';
+    row.className = 'masonry-row';
+    var cols = [];
+    colHeights = [];
+    for (var i = 0; i < currentCols; i++) {
+      var col = document.createElement('div');
+      col.className = 'masonry-col';
+      col.style.width = colW;
+      row.appendChild(col);
+      cols.push(col);
+      colHeights.push(0);
+    }
+
+    works.forEach(function(w, i) {
+      testEl.innerHTML = buildWorkCard(w, i);
+      var card = testEl.firstElementChild;
+      card.offsetHeight;
+      var h = card.getBoundingClientRect().height + 14;
+      var idx = 0, minH = colHeights[0];
+      for (var j = 1; j < currentCols; j++) { if (colHeights[j] < minH) { minH = colHeights[j]; idx = j; } }
+      cols[idx].appendChild(card);
+      colHeights[idx] += h;
+      card.style.animation = 'fadeIn 0.3s ease ' + (i * 0.02) + 's both';
+    });
+
+    container.appendChild(row);
+    container.removeChild(testEl);
+  }
+
+  function appendMasonry(works, startIdx) {
+    var row = document.getElementById('worksGrid');
+    if (!row) return;
+    var cols = row.querySelectorAll('.masonry-col');
+
+    var colW2 = 'calc((100% - ' + (currentCols - 1) + ' * 14px) / ' + currentCols + ')';
+    var testEl = document.createElement('div');
+    testEl.style.cssText = 'position:absolute;visibility:hidden;width:' + colW2 + ';pointer-events:none;top:0;left:0;';
+    document.getElementById('content').appendChild(testEl);
+
+    works.forEach(function(w, i) {
+      var idx = startIdx + i;
+      testEl.innerHTML = buildWorkCard(w, idx);
+      var card = testEl.firstElementChild;
+      card.offsetHeight;
+      var h = card.getBoundingClientRect().height + 14;
+      var minCol = 0, minH = colHeights[0];
+      for (var j = 1; j < currentCols; j++) { if (colHeights[j] < minH) { minH = colHeights[j]; minCol = j; } }
+      cols[minCol].appendChild(card);
+      colHeights[minCol] += h;
+    });
+
+    document.getElementById('content').removeChild(testEl);
+  }
+
+  async function loadMore() {
+    if (loading || currentPage >= totalPages) return;
+    loading = true;
+    currentPage++;
+    try {
+      var data = await API.getWorks({ page: currentPage, order: currentSort, sort: 'desc', nsfw: 0 });
+      var newWorks = data.works || [];
+      allWorks = allWorks.concat(newWorks);
+      appendMasonry(newWorks, allWorks.length - newWorks.length);
+    } catch (e) { toast(e.message, 'error'); }
+    loading = false;
+    if (currentPage >= totalPages) {
+      var row = document.getElementById('worksGrid');
+      if (row) { var end = document.createElement('div'); end.className = 'end-indicator'; end.textContent = '已经到底了'; row.appendChild(end); }
+    }
+  }
+
+  self.changeSort = function(sort) {
+    currentSort = sort; currentPage = 1; allWorks = []; colHeights = [];
+    localStorage.setItem('kikoeru-sort', currentSort);
+    showWorksPage();
+  };
+
+  self.toggleSearch = function() {
+    var overlay = document.getElementById('searchOverlay');
+    var input = document.getElementById('globalSearchInput');
+    if (overlay.classList.contains('hidden')) {
+      overlay.classList.remove('hidden');
+      input.value = '';
+      setTimeout(function() { input.focus(); }, 150);
+    } else {
+      overlay.classList.add('hidden');
+      var kw = input.value.trim();
+      if (kw) { self.search(); }
+    }
+  };
+  self.search = async function() {
+    var kw = (document.getElementById('globalSearchInput') || document.getElementById('searchInput') || {}).value || '';
+    if (!kw) { showWorksPage(); return; }
+    // Search results are not the cached home feed; discard the snapshot to avoid restoring stale cards.
+    homeViewMode = 'search';
+    homeSnapshot = null;
+    navigate('/');
+    setTimeout(async function() {
+      try {
+        var d = await API.getWorks({ keyword: kw, page: 1 });
+        homeViewMode = 'search';
+        renderToolbar();
+        colHeights = []; renderMasonry(d.works || []);
+      } catch (e) { toast(e.message, 'error'); }
+    }, 100);
+  };
+
+  self.searchTag = function(field, value) {
+    var key = field === 'tag' ? 'tag' : field === 'va' ? 'va' : 'keyword';
+    navigate('/?' + key + '=' + encodeURIComponent(value));
+  };
+
+  async function showTagSearch(field, value) {
+    var labels = { tag: '标签', va: '声优', keyword: '关键词' };
+    var label = labels[field] || '搜索';
+    $('#pageTitle').textContent = '搜索结果';
+    homeViewMode = 'search';
+    homeSnapshot = null;
+    var params = { page: 1 };
+    params[field] = value;
+    try {
+      var d = await API.getWorks(params);
+      var count = d.pagination && d.pagination.totalCount != null
+        ? Number(d.pagination.totalCount)
+        : (d.works || []).length;
+      if (!isFinite(count)) count = (d.works || []).length;
+      var displayValue = field === 'tag' ? '#' + value : value;
+      $('#content').innerHTML = [
+        '<div class="tag-search-page fade-in">',
+        '  <div class="tag-search-hero">',
+        '    <div class="tag-search-main">',
+        '      <div class="tag-search-kicker"><span class="material-symbols-rounded">search</span><span>搜索结果</span></div>',
+        '      <h1 class="tag-search-title"><span class="tag-search-kind">' + esc(label) + '</span><span class="tag-search-value">' + esc(displayValue) + '</span></h1>',
+        '      <p class="tag-search-count">找到 ' + count.toLocaleString() + ' 个作品</p>',
+        '    </div>',
+        '    <button type="button" class="tag-search-back" onclick="history.back()"><span class="material-symbols-rounded">arrow_back</span>返回</button>',
+        '  </div>',
+        '</div>'
+      ].join('');
+      colHeights = [];
+      renderMasonry(d.works || []);
+    } catch (e) {
+      $('#content').innerHTML = '<div class="error">搜索失败: ' + esc(e.message) + '</div>';
+    }
+  }
+
+  // 作品详情 (path browser above, audio list below, old-style track items)
+  async function showWorkPage(id, subpath) {
+    var renderSeq = activeRenderSeq;
+    var requestedRoot = forceWorkRoot;
+    forceWorkRoot = false;
+    try {
+      var results = await Promise.all([API.getWork(id), API.getTracks(id)]);
+      if (renderSeq !== activeRenderSeq) return;
+      var work = results[0], tree = results[1];
+
+      var rootFolders = tree.filter(function(n) { return n.type === 'folder'; });
+      var rootAudio = tree.filter(function(n) { return n.type === 'audio'; });
+
+      if (!subpath) {
+        if (!requestedRoot && self.getSmartPath() && rootAudio.length === 0 && rootFolders.length >= 1) {
+          var prefs = getFormatPrefs();
+          var sePref = self.getSEPref();
+          // Build a format→score map from user prefs. A 100-point step makes the
+          // preferred format decisive instead of being overridden by file counts.
+          var fmtScore = {};
+          prefs.forEach(function(f, i) { fmtScore[f] = (prefs.length - i) * 100; });
+
+          // Path-based content heuristics. These describe the intended entry, not
+          // merely the folder with the most files (which is often an omake/bonus).
+          var smartMainRe = /本編|本篇|本作/;
+          var smartNormalRe = /通常|通常版|normal|main/i;
+          var smartBonusRe = /おまけ|特典|体験|サンプル|限定|販促|プロモ|demo|trial|bonus|extra|NG集|切り抜き/i;
+          var smartSePosRe = /SEあり|SE有|効果音あり|効果音有|with\s*SE|SE付き?/i;
+          var smartSeNegRe = /SEなし|SE無し|SE無|効果音なし|効果音無し|nonSE|non-SE|効果音カット|SEカット/i;
+          var smartVoiceRe = /ボイスのみ|voice[_ \s-]*only|声のみ/i;
+          var smartReverseRe = /反転|reverse/i;
+
+          // Collect all leaf folders (folders whose direct children include audio files)
+          var allLeaves = [];
+          function collectLeaves(nodes, ancestors, depth) {
+            (nodes || []).forEach(function(n) {
+              if (n.type !== 'folder') return;
+              var children = n.children || [];
+              var hasDirectAudio = false;
+              var bestFmtScore = 0;
+              for (var ci = 0; ci < children.length; ci++) {
+                if (children[ci].type === 'audio') {
+                  hasDirectAudio = true;
+                  var ext = getAudioExt(children[ci].title);
+                  if (fmtScore[ext] && fmtScore[ext] > bestFmtScore) bestFmtScore = fmtScore[ext];
+                }
+              }
+              if (hasDirectAudio) {
+                allLeaves.push({ node: n, ancestors: ancestors.slice(), depth: depth + 1, bestFmtScore: bestFmtScore });
+              }
+              // Recurse into subfolders
+              var subFolders = children.filter(function(c) { return c.type === 'folder'; });
+              if (subFolders.length > 0) {
+                var newAncestors = ancestors.slice();
+                newAncestors.push(n);
+                collectLeaves(subFolders, newAncestors, depth + 1);
+              }
+            });
+          }
+          collectLeaves(rootFolders, [], 0);
+
+          // Score each leaf. Format preference is primary; content labels refine it;
+          // backend "important" is only a tie-breaker, never an override.
+          function scoreLeaf(leaf) {
+            var allNodes = leaf.ancestors.concat([leaf.node]);
+            var pathText = allNodes.map(function(n) { return n.title; }).join('/');
+            var s = leaf.bestFmtScore;
+            if (smartMainRe.test(pathText)) s += 500;
+            else if (smartNormalRe.test(pathText)) s += 150;
+            if (smartBonusRe.test(pathText)) s -= 400;
+            if (sePref) {
+              if (smartSePosRe.test(pathText)) s += 200;
+              if (smartSeNegRe.test(pathText)) s -= 200;
+            }
+            if (smartVoiceRe.test(pathText)) s -= 200;
+            if (smartReverseRe.test(pathText)) s -= 150;
+            s -= leaf.depth * 5;
+            var onImportant = false;
+            for (var ai = 0; ai < allNodes.length; ai++) {
+              if (allNodes[ai].important) { onImportant = true; break; }
+            }
+            return { score: s, onImportant: onImportant };
+          }
+
+          var bestLeaf = null, bestScore = -1e9, bestImportant = false;
+          for (var li = 0; li < allLeaves.length; li++) {
+            var evaluated = scoreLeaf(allLeaves[li]);
+            if (evaluated.score > bestScore ||
+                (evaluated.score === bestScore && evaluated.onImportant && !bestImportant)) {
+              bestScore = evaluated.score;
+              bestLeaf = allLeaves[li];
+              bestImportant = evaluated.onImportant;
+            }
+          }
+
+          if (bestLeaf) {
+            // Build path: traverse from root through ancestors to the chosen leaf
+            // Then drill down through single-child folders until we have direct audio
+            var pathNodes = bestLeaf.ancestors.concat([bestLeaf.node]);
+            var drillPath = '';
+            for (var pn = 0; pn < pathNodes.length; pn++) {
+              drillPath += (drillPath ? '/' : '') + encodeURIComponent(pathNodes[pn].title);
+            }
+            // Drill down further if the leaf's children still have only a single audio-less folder
+            var lastNode = bestLeaf.node;
+            for (var dd = 0; dd < 5; dd++) {
+              var dc2 = (lastNode.children || []).filter(function(n) { return n.type !== 'folder'; });
+              var df2 = (lastNode.children || []).filter(function(n) { return n.type === 'folder'; });
+              if (dc2.length > 0) break; // we have audio (or non-folder items)
+              if (df2.length === 1 && folderHasAudio(df2[0])) {
+                drillPath += '/' + encodeURIComponent(df2[0].title);
+                lastNode = df2[0];
+                continue;
+              }
+              break;
+            }
+            var smartState = history.state || {};
+            smartState.workRoot = false;
+            history.replaceState(smartState, '', '/work/' + id + '/' + drillPath);
+            subpath = drillPath;
+            // Fall through to continue rendering in the same call (avoids double API requests)
+          }
+        }
+      }
+
+      var currentNode = { type: 'folder', children: tree };
+      if (subpath) {
+        var rawParts = splitWorkPathParts(subpath);
+        var resolution = resolveNodePath(tree, rawParts);
+        currentNode = { type: 'folder', children: resolution.children };
+        // Canonicalize the URL to the deepest folder that actually exists. This
+        // prevents a stale/empty path segment from keeping the parent folder list
+        // visible while every click appends another segment to the breadcrumb.
+        var canonicalSubpath = rawParts.slice(0, resolution.resolved).join('/');
+        if (canonicalSubpath !== subpath) {
+          var canonicalState = history.state || {};
+          canonicalState.workRoot = !canonicalSubpath;
+          history.replaceState(canonicalState, '', '/work/' + id + (canonicalSubpath ? '/' + canonicalSubpath : ''));
+          subpath = canonicalSubpath;
+          if (resolution.resolved < rawParts.length) {
+            toast('目录路径已失效，已返回最近的可用目录', 'error');
+          }
+        }
+      }
+      // Explicit subpaths are rendered as a standard folder browser: only the
+      // selected folder's direct children. Do not silently drill into deeper
+      // folders here, or the breadcrumb/URL no longer matches what is displayed.
+
+      $('#pageTitle').textContent = work.title || '作品';
+      var cover = API.getCoverUrl(id, 'main');
+      var tagsHtml = (work.tags || []).map(function(t) { return '<span class="tag" onclick="window.app.searchTag(\'tag\',\'' + esc(t.name) + '\')">' + esc(t.name) + '</span>'; }).join('');
+      var vasHtml = (work.vas || []).map(function(v) { return '<span class="tag va" onclick="window.app.searchTag(\'va\',\'' + esc(v.name) + '\')">' + esc(v.name) + '</span>'; }).join('');
+
+      var heroStyle = 'style="--hero-cover:url(\'' + String(cover).replace(/'/g, '%27') + '\')"';
+      var html = '<div class="work-detail fade-in">' +
+        '<div class="work-detail-hero" ' + heroStyle + '>' +
+        '<div class="work-detail-hero-bg"></div><div class="work-detail-hero-shade"></div>' +
+        '<div class="work-detail-hero-inner">' +
+        '<img class="work-detail-cover" src="' + cover + '" loading="eager">' +
+        '<div class="work-detail-info">' +
+        '<h1>' + esc(work.title) + '</h1>' +
+'<div class="meta">' +
+        '<a href="#" onclick="window.app.searchTag(\'keyword\',\'' + esc((work.circle || {}).name || '') + '\');return false" style="color:#fff;text-decoration:none">' + esc((work.circle || {}).name || '') + '</a>' +
+        ' &middot; ' + esc(String(work.id ? idNumberToCode(work.id) : '')) +
+        ' &middot; ' + (work.release || '') +
+        ' &middot; ' + (work.dl_count || 0).toLocaleString() + ' DL' +
+        (work.rate_average_2dp != null ? ' &middot; ⭐' + parseFloat(work.rate_average_2dp).toFixed(1) : '') +
+        (work.price != null ? ' &middot; ¥' + parseFloat(work.price).toLocaleString() : '') +
+        (work.review_count != null ? ' &middot; ' + work.review_count + '评' : '') +
+        '</div>' +
+        (vasHtml ? '<div class="tags">' + vasHtml + '</div>' : '') +
+        (tagsHtml ? '<div class="tags">' + tagsHtml + '</div>' : '') +
+        '</div>' +
+        '<div class="progress-bar" id="progressBar"><span class="progress-label">标记进度</span>' +
+        '<span class="prog-capsule">' +
+        '<span class="prog-btn" onclick="event.stopPropagation();window.app.setProgress(\'' + id + '\',\'marked\')">想听</span>' +
+        '<span class="prog-btn" onclick="event.stopPropagation();window.app.setProgress(\'' + id + '\',\'listening\')">在听</span>' +
+        '<span class="prog-btn" onclick="event.stopPropagation();window.app.setProgress(\'' + id + '\',\'listened\')">已听</span>' +
+        '<span class="prog-btn" onclick="event.stopPropagation();window.app.setProgress(\'' + id + '\',\'postponed\')">搁置</span>' +
+        '<span class="prog-btn" onclick="event.stopPropagation();window.app.setProgress(\'' + id + '\',\'replay\')">重听</span>' +
+        '</span></div>' +
+        '<div class="work-action-row"><button class="btn-play-all" onclick="window.app.playAll()"><span class="material-symbols-rounded">play_arrow</span> 从头播放</button></div>' +
+        '</div></div>' +
+        '<div class="work-library-card">' +
+        '<div class="path-browser">' +
+        '<div class="path-nav" id="pathNav"></div>' +
+        '<div class="folder-browser" id="folderBrowser"></div>' +
+        '</div>' +
+        '<div class="track-list" id="trackList"></div>' +
+        '</div></div>';
+      $('#content').innerHTML = html;
+      applyWorkCoverColor(cover);
+
+      var pathNavEl = document.getElementById('pathNav');
+      renderPathNav(pathNavEl, id, subpath || '');
+      var folderBrowserEl = document.getElementById('folderBrowser');
+      renderFolderList(folderBrowserEl, id, currentNode, subpath || '');
+
+      var list = document.getElementById('trackList');
+      renderNodeList(list, currentNode.children || [], work, cover, id, subpath || '');
+
+      // Restore previously saved progress: 1) API response (backend LEFT JOIN t_review), 2) localStorage cache
+      var savedProgress = work.progress || localStorage.getItem('kikoeru-progress-' + id) || '';
+      if (savedProgress) {
+        var pb = document.getElementById('progressBar');
+        if (pb) {
+          var activeBtn = pb.querySelector('.prog-btn[onclick*="\'' + savedProgress + '\'"]');
+          if (activeBtn) activeBtn.classList.add('active');
+        }
+      }
+      // If a translation is already running in the background, show its progress
+      // and ETA without requiring another click.
+      setTimeout(function() {
+        if (typeof self.checkTranslateStatus === 'function') self.checkTranslateStatus();
+      }, 300);
+    } catch (err) { $('#content').innerHTML = '<div class="error">加载失败: ' + esc(err.message) + '</div>'; }
+  }
+
+  function splitWorkPathParts(subpath) {
+    return String(subpath || '').split('/').filter(function(p) { return p !== ''; });
+  }
+
+  // Exact match first. The trimmed fallback keeps older URLs working without
+  // letting "wav" and "wav " resolve to the same sibling.
+  function findChildFolder(nodes, name) {
+    var trimmed = name.trim();
+    var fallback = null;
+    for (var i = 0; i < (nodes || []).length; i++) {
+      var node = nodes[i];
+      if (!node || node.type !== 'folder') continue;
+      if (node.title === name) return node;
+      if (!fallback && String(node.title).trim() === trimmed) fallback = node;
+    }
+    return fallback;
+  }
+
+  // Resolve as deep as possible and report how many URL segments were valid.
+  function resolveNodePath(nodes, pathParts) {
+    var children = (nodes || []).slice();
+    var resolved = 0;
+    for (var i = 0; i < pathParts.length; i++) {
+      var found = findChildFolder(children, decodePathPart(pathParts[i]));
+      if (!found) break;
+      children = (found.children || []).slice();
+      resolved++;
+    }
+    return { children: children, resolved: resolved };
+  }
+
+  function getAudioExt(title) {
+    var m = title.match(/\.(wav|flac|mp3|aac|m4a|ogg|wma|opus)$/i);
+    return m ? m[1].toLowerCase() : 'other';
+  }
+
+  function folderHasAudio(node) {
+    if (!node.children || !node.children.length) return false;
+    for (var i = 0; i < node.children.length; i++) {
+      var c = node.children[i];
+      if (c.type === 'audio') return true;
+      if (c.type === 'folder' && folderHasAudio(c)) return true;
+    }
+    return false;
+  }
+
+  function getFormatPrefs() {
+    try { return JSON.parse(localStorage.getItem('kikoeru-format-prefs') || '["wav","flac","mp3","aac","m4a","ogg"]'); }
+    catch(e) { return ['wav','flac','mp3','aac','m4a','ogg']; }
+  }
+
+  function decodePathPart(part) {
+    try { return decodeURIComponent(part); } catch (e) { return part; }
+  }
+
+  function workRootLabel(workId) {
+    var n = parseInt(workId, 10);
+    if (!isNaN(n)) {
+      try { return idNumberToCode(n); } catch (e) { /* fall through */ }
+    }
+    return '根目录';
+  }
+
+  function navigateWorkPath(workId, encodedPath, opts) {
+    opts = opts || {};
+    var cleanPath = splitWorkPathParts(encodedPath).join('/');
+    var path = '/work/' + workId + (cleanPath ? '/' + cleanPath : '');
+    // An empty path means the explicit work root, not the smart-path entry.
+    navigate(path, { preserveScroll: true, workRoot: !!opts.root || !cleanPath });
+  }
+
+  // Current position breadcrumb: root + every ancestor + current folder.
+  function renderPathNav(container, workId, subpath) {
+    if (!container) return;
+    container.innerHTML = '';
+    var head = document.createElement('div');
+    head.className = 'path-nav-head';
+    var label = document.createElement('div');
+    label.className = 'path-nav-label';
+    label.textContent = '当前位置';
+    head.appendChild(label);
+
+    var translateBtn = document.createElement('button');
+    translateBtn.type = 'button';
+    translateBtn.className = 'path-translate';
+    translateBtn.title = '使用 Faster-Whisper 翻译当前目录';
+    translateBtn.innerHTML = '<span class="material-symbols-rounded">translate</span><span>翻译本目录</span>';
+    translateBtn.addEventListener('click', function() {
+      self.startTranslate(workId, subpath);
+    });
+    head.appendChild(translateBtn);
+    container.appendChild(head);
+    if (translateJobRunning && translateLastJob) translateSetButton(translateLastJob);
+
+    var crumbs = document.createElement('div');
+    crumbs.className = 'path-crumbs';
+    var parts = (subpath || '').split('/').filter(Boolean);
+    var rootLabel = workRootLabel(workId);
+
+    var root = document.createElement(parts.length ? 'button' : 'span');
+    root.className = 'path-crumb' + (parts.length ? '' : ' current');
+    if (parts.length) {
+      root.type = 'button';
+      root.addEventListener('click', function() { navigateWorkPath(workId, '', { root: true }); });
+    } else {
+      root.setAttribute('aria-current', 'page');
+    }
+    var rootIcon = document.createElement('span');
+    rootIcon.className = 'material-symbols-rounded path-crumb-icon';
+    rootIcon.textContent = 'folder_open';
+    root.appendChild(rootIcon);
+    var rootText = document.createElement('span');
+    rootText.textContent = rootLabel;
+    root.appendChild(rootText);
+    crumbs.appendChild(root);
+
+    var built = '';
+    parts.forEach(function(part, i) {
+      // Capture the path for THIS crumb. Using the shared `built` variable in
+      // the click handler would make every ancestor jump to the final crumb.
+      var crumbPath = built + (built ? '/' : '') + part;
+      built = crumbPath;
+      var sep = document.createElement('span');
+      sep.className = 'path-crumb-sep';
+      sep.textContent = '›';
+      crumbs.appendChild(sep);
+
+      var isCurrent = i === parts.length - 1;
+      var crumb = document.createElement(isCurrent ? 'span' : 'button');
+      crumb.className = 'path-crumb' + (isCurrent ? ' current' : '');
+      if (!isCurrent) {
+        crumb.type = 'button';
+        crumb.addEventListener('click', function() { navigateWorkPath(workId, crumbPath); });
+      } else {
+        crumb.setAttribute('aria-current', 'page');
+      }
+      crumb.textContent = decodePathPart(part);
+      crumbs.appendChild(crumb);
+    });
+
+    // Parent-directory action belongs with the current location, not inside the
+    // directory list. Keep it at the end of the breadcrumb bar.
+    if (parts.length) {
+      var up = document.createElement('button');
+      up.type = 'button';
+      up.className = 'path-up';
+      up.title = '返回上一级';
+      up.setAttribute('aria-label', '返回上一级');
+      up.innerHTML = '<span class="material-symbols-rounded">arrow_upward</span><span>上一级</span>';
+      up.addEventListener('click', function() {
+        navigateWorkPath(workId, parts.slice(0, -1).join('/'));
+      });
+      crumbs.appendChild(up);
+    }
+
+    container.appendChild(crumbs);
+  }
+
+  // Standard folder browser: only the immediate child folders of the current path.
+  function renderFolderList(container, workId, currentNode, subpath) {
+    if (!container) return;
+    container.innerHTML = '';
+    var label = document.createElement('div');
+    label.className = 'folder-browser-label';
+    label.textContent = '目录';
+    container.appendChild(label);
+
+    var folders = (currentNode && currentNode.children ? currentNode.children : []).filter(function(n) {
+      return n.type === 'folder';
+    });
+    var basePath = splitWorkPathParts(subpath).join('/');
+    folders.forEach(function(folder) {
+      var row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'folder-row';
+      row.innerHTML = '<span class="material-symbols-rounded folder-icon">folder</span>' +
+        '<span class="folder-name"></span>' +
+        '<span class="material-symbols-rounded folder-chevron">chevron_right</span>';
+      row.querySelector('.folder-name').textContent = folder.title;
+      row.addEventListener('click', function() {
+        var childPath = (basePath ? basePath + '/' : '') + encodeURIComponent(folder.title);
+        navigateWorkPath(workId, childPath);
+      });
+      container.appendChild(row);
+    });
+
+    if (!folders.length) {
+      var empty = document.createElement('div');
+      empty.className = 'folder-browser-empty';
+      empty.textContent = '当前目录没有子文件夹';
+      container.appendChild(empty);
+    }
+  }
+
+  // ==================== 字幕翻译 ====================
+  var translatePollTimer = 0;
+  var translateJobRunning = false;
+  var translateLastJob = null;
+  var translatePanelMinimized = false;
+  var translateDoneTimer = 0;
+  var translateDock = localStorage.getItem('kikoeru-translate-dock') === 'top' ? 'top' : 'bottom';
+  var translateDragState = null;
+  var translateBubbleDragState = null;
+  var translateBubblePos = null;
+  try {
+    var savedBubblePos = JSON.parse(localStorage.getItem('kikoeru-translate-bubble') || 'null');
+    if (savedBubblePos && isFinite(savedBubblePos.left) && isFinite(savedBubblePos.top)) {
+      translateBubblePos = { left: Number(savedBubblePos.left), top: Number(savedBubblePos.top) };
+    }
+  } catch (e) { translateBubblePos = null; }
+
+  function translateEndpoint() {
+    var saved = localStorage.getItem('kikoeru-translate-endpoint');
+    if (saved) return saved.replace(/\/+$/, '');
+    var host = location.hostname || '127.0.0.1';
+    return location.protocol + '//' + host + ':28900';
+  }
+
+  function translateEls() {
+    return {
+      panel: document.getElementById('translatePanel'),
+      message: document.getElementById('translateMessage'),
+      fill: document.getElementById('translateFill'),
+      percent: document.getElementById('translatePercent'),
+      eta: document.getElementById('translateEta'),
+      minimize: document.getElementById('translateMinimize'),
+      bubble: document.getElementById('translateBubble'),
+      bubblePercent: document.getElementById('translateBubblePercent'),
+      ring: document.getElementById('translateRingFill'),
+      head: document.getElementById('translateHead'),
+    };
+  }
+
+  function translateFmtEta(seconds) {
+    seconds = Math.max(0, Math.round(seconds || 0));
+    var h = Math.floor(seconds / 3600);
+    var m = Math.floor((seconds % 3600) / 60);
+    var s = seconds % 60;
+    return h > 0 ? h + ':' + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0')
+      : m + ':' + String(s).padStart(2, '0');
+  }
+
+  function translatePct(job) {
+    return job && job.state === 'done' ? 100 : Math.max(0, Math.min(99, Number(job && job.percent) || 0));
+  }
+
+  function translateUpdateBubble(job) {
+    var els = translateEls();
+    if (!els.bubble || !els.ring) return;
+    var pct = translatePct(job);
+    var circumference = 2 * Math.PI * 20;
+    els.ring.style.strokeDashoffset = (circumference * (1 - pct / 100)).toFixed(2);
+    if (els.bubblePercent) els.bubblePercent.textContent = pct + '%';
+  }
+
+  function translateShowBubble(job) {
+    var els = translateEls();
+    if (!els.bubble) return;
+    els.bubble.classList.remove('hidden');
+    translateApplyBubblePosition();
+    translateUpdateBubble(job);
+  }
+
+  function translateHideBubble() {
+    var els = translateEls();
+    if (els.bubble) els.bubble.classList.add('hidden');
+  }
+
+  function translateSafeInsets() {
+    var rootStyle = getComputedStyle(document.documentElement);
+    return {
+      top: parseFloat(rootStyle.getPropertyValue('--safe-top')) || 0,
+      bottom: parseFloat(rootStyle.getPropertyValue('--safe-bottom')) || 0,
+    };
+  }
+
+  function translateClampBubble(left, top) {
+    var els = translateEls();
+    var w = (els.bubble && els.bubble.offsetWidth) || 58;
+    var h = (els.bubble && els.bubble.offsetHeight) || 58;
+    var safe = translateSafeInsets();
+    return {
+      left: Math.max(8, Math.min(left, window.innerWidth - w - 8)),
+      top: Math.max(safe.top + 8, Math.min(top, window.innerHeight - h - safe.bottom - 8)),
+    };
+  }
+
+  function translateApplyBubblePosition() {
+    var els = translateEls();
+    if (!els.bubble) return;
+    if (translateBubblePos) {
+      var pos = translateClampBubble(translateBubblePos.left, translateBubblePos.top);
+      els.bubble.classList.remove('bubble-top', 'bubble-bottom');
+      els.bubble.style.left = pos.left + 'px';
+      els.bubble.style.top = pos.top + 'px';
+      els.bubble.style.right = 'auto';
+      els.bubble.style.bottom = 'auto';
+    } else {
+      els.bubble.style.left = '';
+      els.bubble.style.top = '';
+      els.bubble.style.right = '';
+      els.bubble.style.bottom = '';
+      els.bubble.classList.toggle('bubble-top', translateDock === 'top');
+      els.bubble.classList.toggle('bubble-bottom', translateDock === 'bottom');
+    }
+  }
+
+  function translateApplyDock(dock) {
+    translateDock = dock === 'top' ? 'top' : 'bottom';
+    var els = translateEls();
+    if (els.panel) {
+      els.panel.classList.toggle('dock-top', translateDock === 'top');
+      els.panel.classList.toggle('dock-bottom', translateDock === 'bottom');
+    }
+    translateApplyBubblePosition();
+    localStorage.setItem('kikoeru-translate-dock', translateDock);
+  }
+
+  function translateHideAll() {
+    if (translateDoneTimer) { clearTimeout(translateDoneTimer); translateDoneTimer = 0; }
+    translateStopPolling();
+    translateJobRunning = false;
+    translatePanelMinimized = false;
+    var els = translateEls();
+    if (els.panel) {
+      els.panel.classList.add('hidden');
+      els.panel.classList.remove('dragging', 'is-error');
+      els.panel.style.left = '';
+      els.panel.style.right = '';
+      els.panel.style.width = '';
+      els.panel.style.top = '';
+      els.panel.style.bottom = '';
+    }
+    translateHideBubble();
+    translateApplyDock(translateDock);
+    translateSetButton(null);
+  }
+
+  function translateScheduleHide(ms) {
+    if (translateDoneTimer) clearTimeout(translateDoneTimer);
+    translateDoneTimer = setTimeout(translateHideAll, ms);
+  }
+
+  function translatePanelDragMove(e) {
+    var state = translateDragState;
+    if (!state || e.pointerId !== state.id) return;
+    var panel = translateEls().panel;
+    if (!panel) return;
+    var top = state.startTop + (e.clientY - state.startY);
+    var maxTop = window.innerHeight - state.height - state.safeBottom - 8;
+    top = Math.max(state.safeTop + 8, Math.min(top, maxTop));
+    panel.style.top = top + 'px';
+    e.preventDefault();
+  }
+
+  function translatePanelDragEnd(e) {
+    var state = translateDragState;
+    if (!state || e.pointerId !== state.id) return;
+    var panel = translateEls().panel;
+    var rect = panel ? panel.getBoundingClientRect() : null;
+    translateDragState = null;
+    document.removeEventListener('pointermove', translatePanelDragMove);
+    document.removeEventListener('pointerup', translatePanelDragEnd);
+    document.removeEventListener('pointercancel', translatePanelDragEnd);
+    if (panel) {
+      panel.classList.remove('dragging');
+      panel.style.left = '';
+      panel.style.right = '';
+      panel.style.width = '';
+      panel.style.top = '';
+      panel.style.bottom = '';
+    }
+    translateApplyDock(rect && rect.top + rect.height / 2 < window.innerHeight / 2 ? 'top' : 'bottom');
+  }
+
+  function translateBindDrag() {
+    var panelEl = translateEls().panel;
+    if (!panelEl || panelEl.dataset.dragBound) return;
+    panelEl.dataset.dragBound = '1';
+    panelEl.addEventListener('pointerdown', function(e) {
+      if (e.button !== 0 || e.target.closest('button')) return;
+      var panel = translateEls().panel;
+      if (!panel || panel.classList.contains('hidden')) return;
+      var rect = panel.getBoundingClientRect();
+      var safe = translateSafeInsets();
+      translateDragState = {
+        id: e.pointerId,
+        startY: e.clientY,
+        startTop: rect.top,
+        height: rect.height,
+        safeTop: safe.top,
+        safeBottom: safe.bottom,
+      };
+      panel.classList.add('dragging');
+      panel.classList.remove('dock-top', 'dock-bottom');
+      panel.style.left = rect.left + 'px';
+      panel.style.right = 'auto';
+      panel.style.width = rect.width + 'px';
+      panel.style.top = rect.top + 'px';
+      panel.style.bottom = 'auto';
+      document.addEventListener('pointermove', translatePanelDragMove, { passive: false });
+      document.addEventListener('pointerup', translatePanelDragEnd);
+      document.addEventListener('pointercancel', translatePanelDragEnd);
+      e.preventDefault();
+    });
+  }
+
+  function translateBubbleDragMove(e) {
+    var state = translateBubbleDragState;
+    if (!state || e.pointerId !== state.id) return;
+    var dx = e.clientX - state.startX;
+    var dy = e.clientY - state.startY;
+    if (Math.abs(dx) + Math.abs(dy) > 3) state.moved = true;
+    var pos = translateClampBubble(state.left + dx, state.top + dy);
+    var bubble = translateEls().bubble;
+    if (bubble) {
+      bubble.style.left = pos.left + 'px';
+      bubble.style.top = pos.top + 'px';
+    }
+    e.preventDefault();
+  }
+
+  function translateBubbleDragEnd(e) {
+    var state = translateBubbleDragState;
+    if (!state || e.pointerId !== state.id) return;
+    translateBubbleDragState = null;
+    document.removeEventListener('pointermove', translateBubbleDragMove);
+    document.removeEventListener('pointerup', translateBubbleDragEnd);
+    document.removeEventListener('pointercancel', translateBubbleDragEnd);
+    var bubble = translateEls().bubble;
+    if (bubble) {
+      bubble.classList.remove('dragging');
+      if (state.moved) {
+        translateBubblePos = {
+          left: parseFloat(bubble.style.left) || state.left,
+          top: parseFloat(bubble.style.top) || state.top,
+        };
+        localStorage.setItem('kikoeru-translate-bubble', JSON.stringify(translateBubblePos));
+        translateApplyBubblePosition();
+      } else {
+        self.restoreTranslatePanel();
+      }
+    }
+  }
+
+  function translateBindBubbleDrag() {
+    var bubble = translateEls().bubble;
+    if (!bubble || bubble.dataset.dragBound) return;
+    bubble.dataset.dragBound = '1';
+    bubble.addEventListener('pointerdown', function(e) {
+      if (e.button !== 0 || bubble.classList.contains('hidden')) return;
+      var rect = bubble.getBoundingClientRect();
+      translateBubbleDragState = {
+        id: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        left: rect.left,
+        top: rect.top,
+        moved: false,
+      };
+      bubble.classList.add('dragging');
+      bubble.classList.remove('bubble-top', 'bubble-bottom');
+      bubble.style.left = rect.left + 'px';
+      bubble.style.top = rect.top + 'px';
+      bubble.style.right = 'auto';
+      bubble.style.bottom = 'auto';
+      document.addEventListener('pointermove', translateBubbleDragMove, { passive: false });
+      document.addEventListener('pointerup', translateBubbleDragEnd);
+      document.addEventListener('pointercancel', translateBubbleDragEnd);
+      e.preventDefault();
+    });
+    bubble.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        self.restoreTranslatePanel();
+      }
+    });
+  }
+
+  function translateUpdatePanel(job) {
+    var els = translateEls();
+    if (!els.panel) return;
+    if (!job || job.state === 'idle') {
+      translateHideAll();
+      return;
+    }
+    if (translateDoneTimer) { clearTimeout(translateDoneTimer); translateDoneTimer = 0; }
+    translateLastJob = job;
+    var isError = job.state === 'error';
+    var isRunning = job.state === 'starting' || job.state === 'running';
+    var wasMinimized = translatePanelMinimized;
+    var percent = translatePct(job);
+    var message = job.message || '';
+    if (isRunning && job.currentFile) message += ' · ' + job.currentFile;
+    if (isError && job.error) message = job.error;
+    els.fill.style.width = percent + '%';
+    els.percent.textContent = job.state === 'starting' ? '准备中' : percent + '%';
+    els.message.textContent = message;
+    if (isRunning) {
+      els.eta.textContent = job.etaSeconds != null && job.etaSeconds > 0
+        ? '预计剩余 ' + translateFmtEta(job.etaSeconds)
+        : '预计剩余计算中…';
+    } else if (job.state === 'done') {
+      els.eta.textContent = '已完成';
+    } else {
+      els.eta.textContent = '';
+    }
+    els.panel.classList.toggle('is-error', isError);
+
+    if (job.state === 'done') {
+      translateJobRunning = false;
+      translatePanelMinimized = false;
+      translateSetButton(job);
+      translateUpdateBubble(job);
+      if (wasMinimized) {
+        // Keep the completed ring briefly, then disappear without popping the panel back up.
+        els.panel.classList.add('hidden');
+        translateShowBubble(job);
+        translateScheduleHide(900);
+      } else {
+        translateHideBubble();
+        els.panel.classList.remove('hidden');
+        translateScheduleHide(1800);
+      }
+      return;
+    }
+
+    if (isError) {
+      translateJobRunning = false;
+      translatePanelMinimized = false;
+      translateHideBubble();
+      els.panel.classList.remove('hidden');
+      translateSetButton(null);
+      return;
+    }
+
+    translateJobRunning = true;
+    if (wasMinimized) {
+      els.panel.classList.add('hidden');
+      translateShowBubble(job);
+    } else {
+      translateHideBubble();
+      els.panel.classList.remove('hidden');
+    }
+    translateSetButton(job);
+  }
+
+  function translateSetButton(job) {
+    var btn = document.querySelector('.path-translate');
+    if (!btn) return;
+    var label = btn.querySelector('span:last-child');
+    var isRunning = job && (job.state === 'starting' || job.state === 'running');
+    btn.disabled = false;
+    btn.classList.toggle('running', !!isRunning);
+    if (isRunning) {
+      var pct = Math.max(0, Math.min(99, Number(job.percent) || 0));
+      if (label) label.textContent = '翻译中 ' + pct + '%';
+      btn.title = '翻译任务进行中，点击查看进度';
+    } else {
+      if (label) label.textContent = '翻译本目录';
+      btn.title = '使用 Faster-Whisper 翻译当前目录';
+    }
+  }
+
+  function translateSetError(message) {
+    var els = translateEls();
+    if (!els.panel) return;
+    if (translateDoneTimer) { clearTimeout(translateDoneTimer); translateDoneTimer = 0; }
+    translateJobRunning = false;
+    translatePanelMinimized = false;
+    translateHideBubble();
+    els.panel.classList.remove('hidden');
+    els.panel.classList.add('is-error');
+    els.message.textContent = message;
+    els.fill.style.width = '0%';
+    els.percent.textContent = '—';
+    els.eta.textContent = '';
+    translateSetButton(null);
+  }
+
+  function translateStopPolling() {
+    if (translatePollTimer) { clearTimeout(translatePollTimer); translatePollTimer = 0; }
+  }
+
+  function translateRefreshWork(job) {
+    var m = location.pathname.match(/^\/work\/(\d+)/);
+    if (!m || Number(m[1]) !== Number(job.workId)) return;
+    self.render(location.pathname, { preserveScroll: true });
+  }
+
+  function translatePoll() {
+    translateStopPolling();
+    var endpoint = translateEndpoint();
+    var failures = 0;
+    function tick() {
+      fetch(endpoint + '/api/translate/status', { cache: 'no-store' }).then(function(res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      }).then(function(job) {
+        failures = 0;
+        translateUpdatePanel(job);
+        if (job.state === 'starting' || job.state === 'running') {
+          translatePollTimer = setTimeout(tick, 1000);
+        } else {
+          if (job.state === 'done') {
+            toast('字幕翻译完成');
+            setTimeout(function() { translateRefreshWork(job); }, 800);
+          } else if (job.state === 'error') {
+            toast('字幕翻译失败: ' + (job.error || job.message || '未知错误'), 'error');
+          }
+        }
+      }).catch(function() {
+        failures++;
+        if (failures >= 3) {
+          translateSetError('无法连接翻译服务（' + endpoint + '）。请确认 translate-helper 正在运行，并允许端口 28900。');
+        } else {
+          translatePollTimer = setTimeout(tick, 1500);
+        }
+      });
+    }
+    tick();
+  }
+
+  // Show a translation already running in the background when the detail page is
+  // (re)opened, instead of waiting for the user to click translate again.
+  self.checkTranslateStatus = function() {
+    if (translateJobRunning) return;
+    var endpoint = translateEndpoint();
+    fetch(endpoint + '/api/translate/status', { cache: 'no-store' }).then(function(res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    }).then(function(job) {
+      if (job && (job.state === 'starting' || job.state === 'running')) {
+        translateUpdatePanel(job);
+        translateJobRunning = true;
+        translatePoll();
+      }
+    }).catch(function() { /* helper offline is reported when the button is used */ });
+  };
+
+  self.minimizeTranslatePanel = function() {
+    if (translateJobRunning) {
+      translatePanelMinimized = true;
+      var els = translateEls();
+      if (els.panel) els.panel.classList.add('hidden');
+      if (translateLastJob) {
+        translateShowBubble(translateLastJob);
+        translateSetButton(translateLastJob);
+      }
+      return;
+    }
+    translateHideAll();
+  };
+  // Backwards-compatible alias for older markup/scripts.
+  self.closeTranslatePanel = self.minimizeTranslatePanel;
+
+  self.restoreTranslatePanel = function() {
+    translatePanelMinimized = false;
+    if (translateLastJob) translateUpdatePanel(translateLastJob);
+    else self.checkTranslateStatus();
+  };
+
+  function translateInitUI() {
+    translateApplyDock(translateDock);
+    translateBindDrag();
+    translateBindBubbleDrag();
+    window.addEventListener('resize', function() {
+      translateApplyBubblePosition();
+    });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', translateInitUI);
+  else translateInitUI();
+
+  self.startTranslate = async function(workId, subpath) {
+    if (translateJobRunning) {
+      translatePanelMinimized = false;
+      if (translateLastJob) translateUpdatePanel(translateLastJob);
+      else self.checkTranslateStatus();
+      toast('翻译任务正在进行中');
+      return;
+    }
+    var btn = document.querySelector('.path-translate');
+    if (btn) btn.disabled = true;
+    translateJobRunning = true;
+    translateUpdatePanel({ state: 'starting', message: '正在检查目录字幕…', percent: 0 });
+    var endpoint = translateEndpoint();
+    try {
+      var folders = String(subpath || '').split('/').filter(Boolean).map(decodePathPart);
+      var res = await fetch(endpoint + '/api/translate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workId: Number(workId), folders: folders }),
+      });
+      var data = await res.json().catch(function() { return {}; });
+      if (!res.ok) {
+        if (res.status === 409 && data.code === 'BUSY') {
+          if (data.job) {
+            translateUpdatePanel(data.job);
+            translatePoll();
+          } else {
+            translateSetError(data.error || '后台已有翻译进程正在运行，请等待完成');
+          }
+          return;
+        }
+        if (res.status === 409 && data.code === 'HAS_SUBTITLE') {
+          var names = (data.files || []).slice(0, 5).join('、');
+          var suffix = (data.total || 0) > 5 ? ' 等' : '';
+          var msg = '该目录已有字幕文件，无需翻译' + (names ? '：' + names + suffix : '');
+          translateSetError(msg);
+          toast(msg, 'error');
+          return;
+        }
+        if (data.code === 'NO_AUDIO') {
+          var noAudio = '该目录没有可翻译的音频文件';
+          translateSetError(noAudio);
+          toast(noAudio, 'error');
+          return;
+        }
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+      translateUpdatePanel(data.job || { state: 'starting', message: '翻译已启动' });
+      translatePoll();
+    } catch (err) {
+      var msg2 = '无法连接翻译服务（' + endpoint + '）。请先运行 /path/to/kikoeru\\translate-helper\\start-helper.bat，并允许端口 28900。';
+      if (err && err.message && err.message.indexOf('HTTP ') !== 0) {
+        msg2 += '\n' + err.message;
+      }
+      translateSetError(msg2);
+      toast('翻译服务连接失败', 'error');
+    }
+  };
+
+  function renderNodeList(list, nodes, work, cover, workId, baseSubpath) {
+    var allAudio = [];
+    function collectAudio(items) {
+      (items || []).forEach(function(n) {
+        if (n.type === 'audio') allAudio.push(n);
+        else if (n.type === 'folder') collectAudio(n.children);
+      });
+    }
+    collectAudio(nodes);
+    globalPageAudio = allAudio.map(function(t) {
+      return Object.assign({}, t, { workTitle: work.title, coverUrl: cover, workId: workId });
+    });
+
+    var audio = [], files = [];
+    (nodes || []).forEach(function(n) {
+      if (n.type === 'audio') audio.push(n);
+      else if (n.type !== 'folder') files.push(n);
+    });
+
+    var formatGroups = {};
+    var formatOrder = getFormatPrefs();
+    audio.forEach(function(t) {
+      var ext = getAudioExt(t.title);
+      if (!formatGroups[ext]) formatGroups[ext] = [];
+      formatGroups[ext].push(t);
+    });
+
+    var subFileMap = {};
+    files.forEach(function(file) {
+      var m = file.title.match(/^(.+)\.(lrc|vtt|srt)$/i);
+      if (m) { subFileMap[m[1].toLowerCase()] = file.hash; }
+    });
+
+    var renderedFormats = [];
+    formatOrder.forEach(function(ext) {
+      if (formatGroups[ext]) {
+        renderedFormats.push(ext);
+        renderAudioGroup(list, formatGroups[ext], ext, allAudio, work, cover, workId, subFileMap);
+      }
+    });
+    Object.keys(formatGroups).forEach(function(ext) {
+      if (renderedFormats.indexOf(ext) === -1) {
+        renderAudioGroup(list, formatGroups[ext], ext, allAudio, work, cover, workId, subFileMap);
+      }
+    });
+
+    if (files.length) {
+      var fileLabel = document.createElement('div');
+      fileLabel.className = 'format-label';
+      fileLabel.textContent = '📄 其他文件';
+      list.appendChild(fileLabel);
+      files.forEach(function(file) {
+        var d = document.createElement('div');
+        d.className = 'file-item';
+        d.innerHTML = '<span class="material-symbols-rounded" style="font-size:18px;margin-right:8px;color:var(--text-dim)">description</span><span class="file-name">' + esc(file.title) + '</span>';
+        list.appendChild(d);
+      });
+    }
+    syncTrackPlayingState();
+  }
+
+  function renderAudioGroup(list, tracks, ext, allAudio, work, cover, workId, subFileMap) {
+    if (!tracks.length) return;
+    var labelMap = { wav:'WAV', flac:'FLAC', mp3:'MP3', aac:'AAC', m4a:'M4A', ogg:'OGG', wma:'WMA', opus:'OPUS', other:'其他' };
+    var extLabel = document.createElement('div');
+    extLabel.className = 'format-label';
+    extLabel.textContent = labelMap[ext] || ext.toUpperCase();
+    list.appendChild(extLabel);
+
+    tracks.forEach(function(track, ti) {
+      var baseName = track.title.replace(/\.\w+$/, '').toLowerCase();
+      // Whisper-style subtitles are named "track.wav.vtt" / "track.wav.srt";
+      // prefer the exact media-extension key, then fall back to "track.vtt".
+      var trackExt = getAudioExt(track.title);
+      var lyricHash = null;
+      if (subFileMap) {
+        lyricHash = subFileMap[baseName + '.' + trackExt] || subFileMap[baseName] || null;
+      }
+
+      var d = document.createElement('div'); d.className = 'track-item';
+      d.dataset.trackHash = String(track.hash);
+      d._track = track;
+      var hasDur = hasTrackDuration(track.duration);
+      var seq = tracks.length > 1 ? '<span class="track-seq">' + ('0' + (ti + 1)).slice(-2) + '</span>' : '';
+      d.innerHTML = seq + '<span class="track-title">' + esc(track.title) + '</span><span class="track-dur' + (hasDur ? '' : ' unknown') + '">' + fmtTrackDuration(track.duration) + '</span>';
+      d.onclick = function() {
+        document.querySelectorAll('.track-item.playing').forEach(function(el) { el.classList.remove('playing'); });
+        d.classList.add('playing');
+        var idx = allAudio.findIndex(function(t) { return t.hash === track.hash; });
+        Player.setQueue(allAudio.map(function(t) {
+          return Object.assign({}, t, { workTitle: work.title, coverUrl: cover, workId: workId, lyricHash: lyricHash });
+        }), idx);
+      };
+      list.appendChild(d);
+      if (!hasDur) enqueueDurationProbe(d, track);
+    });
+  }
+
+  self.playAll = function() {
+    if (globalPageAudio.length) {
+      Player.setQueue(globalPageAudio.map(function(t) {
+        return Object.assign({}, t, {
+          workTitle: t.workTitle || '',
+          coverUrl: t.coverUrl || '',
+          workId: t.workId || '',
+          lyricHash: t.lyricHash || null
+        });
+      }), 0);
+    }
+  };
+
+  // Keep the detail list's .playing marker in sync with the global player.
+  function syncTrackPlayingState() {
+    var current = Player.currentTrack;
+    var hash = current && current.hash != null ? String(current.hash) : '';
+    var items = document.querySelectorAll('#trackList .track-item[data-track-hash]');
+    items.forEach(function(el) {
+      el.classList.toggle('playing', !!hash && el.dataset.trackHash === hash);
+    });
+  }
+
+  // Some works have missing duration in the cached metadata. Render a placeholder
+  // immediately, then probe the media metadata lazily and fill in the real value.
+  var durationProbeCache = Object.create(null);
+  var durationProbePending = Object.create(null);
+  var durationProbeQueue = [];
+  var durationProbeActive = 0;
+  var DURATION_PROBE_MAX = 2;
+
+  function hasTrackDuration(value) {
+    return value !== null && value !== undefined && value !== '' &&
+      isFinite(Number(value)) && Number(value) > 0;
+  }
+
+  function fmtTrackDuration(value) {
+    return hasTrackDuration(value) ? fmt(Number(value)) : '--:--';
+  }
+
+  function probeStreamUrl(hash) {
+    var token = API.getToken();
+    return '/api/media/stream/' + hash + (token ? '?token=' + token.replace('Bearer ', '') : '');
+  }
+
+  function updateTrackDuration(row, track, duration) {
+    var d = Number(duration);
+    if (!hasTrackDuration(d)) return;
+    track.duration = d;
+    if (row && row.isConnected) {
+      var durEl = row.querySelector('.track-dur');
+      if (durEl) {
+        durEl.textContent = fmt(d);
+        durEl.classList.remove('unknown');
+      }
+    }
+  }
+
+  function probeTrackDuration(hash) {
+    var key = String(hash);
+    if (durationProbeCache[key] !== undefined) {
+      return Promise.resolve(durationProbeCache[key]);
+    }
+    if (durationProbePending[key]) return durationProbePending[key];
+
+    var pending = new Promise(function(resolve) {
+      var audio = new Audio();
+      var finished = false;
+      var timer = 0;
+      function finish(value) {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        durationProbeCache[key] = value;
+        durationProbePending[key] = null;
+        try {
+          audio.pause();
+          audio.removeAttribute('src');
+          audio.load();
+        } catch (e) { /* ignore cleanup errors */ }
+        resolve(value);
+      }
+      audio.preload = 'metadata';
+      audio.muted = true;
+      audio.addEventListener('loadedmetadata', function() {
+        var d = Number(audio.duration);
+        finish(isFinite(d) && d > 0 ? d : null);
+      });
+      audio.addEventListener('error', function() { finish(null); });
+      timer = setTimeout(function() { finish(null); }, 15000);
+      audio.src = probeStreamUrl(key);
+      try { audio.load(); } catch (e) { finish(null); }
+    });
+    durationProbePending[key] = pending;
+    return pending;
+  }
+
+  function enqueueDurationProbe(row, track) {
+    if (!row || !track || track.hash == null) return;
+    if (hasTrackDuration(track.duration)) {
+      updateTrackDuration(row, track, track.duration);
+      return;
+    }
+    var key = String(track.hash);
+    if (durationProbeCache[key] !== undefined) {
+      if (hasTrackDuration(durationProbeCache[key])) {
+        updateTrackDuration(row, track, durationProbeCache[key]);
+      }
+      return;
+    }
+    durationProbeQueue.push({ row: row, track: track, hash: key });
+    pumpDurationProbes();
+  }
+
+  function pumpDurationProbes() {
+    while (durationProbeActive < DURATION_PROBE_MAX && durationProbeQueue.length) {
+      var item = durationProbeQueue.shift();
+      if (!item.row || !item.row.isConnected) continue;
+      if (hasTrackDuration(item.track.duration)) {
+        updateTrackDuration(item.row, item.track, item.track.duration);
+        continue;
+      }
+      durationProbeActive++;
+      (function(probeItem) {
+        probeTrackDuration(probeItem.hash).then(function(duration) {
+          if (hasTrackDuration(duration)) updateTrackDuration(probeItem.row, probeItem.track, duration);
+        }).catch(function() {
+          /* leave --:-- when metadata cannot be loaded */
+        }).then(function() {
+          durationProbeActive--;
+          pumpDurationProbes();
+        });
+      })(item);
+    }
+  }
+
+  // --- 设置项存取 ---
+  function getSetting(key, def) {
+    var v = localStorage.getItem(key);
+    if (v === null || v === undefined) return def;
+    return v;
+  }
+  function setSetting(key, val) { localStorage.setItem(key, val); }
+  function getBoolSetting(key, def) {
+    var v = localStorage.getItem(key);
+    if (v === null || v === undefined) return def;
+    return v === 'true';
+  }
+
+  self.getSmartPath = function() { return getBoolSetting('kikoeru-smart-path', true); };
+  self.setSmartPath = function(v) { setSetting('kikoeru-smart-path', v); };
+
+  self.getSEPref = function() { return getBoolSetting('kikoeru-se-pref', true); };
+  self.setSEPref = function(v) { setSetting('kikoeru-se-pref', v); };
+
+  self.getHarmonizeTags = function() { return getBoolSetting('kikoeru-harmonize-tags', false); };
+  self.setHarmonizeTags = function(v) { setSetting('kikoeru-harmonize-tags', v); };
+
+  self.getFilterKw = function() { return getSetting('kikoeru-filter-kw', ''); };
+  self.setFilterKw = function(v) { setSetting('kikoeru-filter-kw', v); };
+
+  self.getForwardSeek = function() { return parseInt(getSetting('kikoeru-fwd-seek', '')) || 30; };
+  self.setForwardSeek = function(v) { setSetting('kikoeru-fwd-seek', v); };
+
+  self.getRewindSeek = function() { return parseInt(getSetting('kikoeru-rew-seek', '')) || 5; };
+  self.setRewindSeek = function(v) { setSetting('kikoeru-rew-seek', v); };
+
+  self.getSubtitleOff = function() { return getBoolSetting('kikoeru-subtitle-off', false); };
+  self.setSubtitleOff = function(v) { setSetting('kikoeru-subtitle-off', v); };
+
+  async function showSettingsPage() {
+    $('#pageTitle').textContent = '设置';
+    // 尝试从后端加载默认的快进/倒带值
+    try {
+      var cfg = await API.getConfig();
+      if (cfg && cfg.config) {
+        var c = cfg.config;
+        if (!localStorage.getItem('kikoeru-fwd-seek') && c.forwardSeekTime) {
+          setSetting('kikoeru-fwd-seek', c.forwardSeekTime);
+        }
+        if (!localStorage.getItem('kikoeru-rew-seek') && c.rewindSeekTime) {
+          setSetting('kikoeru-rew-seek', c.rewindSeekTime);
+        }
+      }
+    } catch(e) { /* 后端不可达时使用默认值 */ }
+    renderSettingsContent();
+  }
+
+  function renderSettingsContent() {
+    var html = '<div class="settings-page fade-in">';
+    html += renderSettingsGroup('通用', renderGeneralSettings());
+    html += renderSettingsGroup('搜索', renderSearchSettings());
+    html += renderSettingsGroup('字幕', renderSubtitleSettings());
+    html += renderSettingsGroup('音频格式优先级', renderFormatSettings());
+    html += '</div>';
+    $('#content').innerHTML = html;
+  }
+
+  function renderSettingsGroup(title, body) {
+    return '<div class="settings-group"><p class="settings-group-label">' + title + '</p>' + body + '</div>';
+  }
+
+  function renderToggleRow(label, desc, key, getter) {
+    var checked = getter() ? ' checked' : '';
+    var html = '<label class="cfg-row"><span>' + label + '</span><label class="cfg-switch"><input type="checkbox" data-setting="' + key + '"' + checked + ' onchange="window.app.toggleSetting(\'' + key + '\',this.checked)"><span class="cfg-slider"></span></label></label>';
+    if (desc) html += '<p class="cfg-desc">' + desc + '</p>';
+    return '<div class="cfg-unit">' + html + '</div>';
+  }
+
+  function renderSelectRow(label, key, options, currentVal) {
+    var opts = options.map(function(o) {
+      return '<option value="' + o.value + '"' + (o.value === currentVal ? ' selected' : '') + '>' + o.label + '</option>';
+    }).join('');
+    return '<label class="cfg-row"><span>' + label + '</span><select class="cfg-select" data-setting="' + key + '" onchange="window.app.setSettingSelect(\'' + key + '\',this.value)">' + opts + '</select></label>';
+  }
+
+  function renderInputRow(label, key, placeholder, currentVal) {
+    return '<label class="cfg-row"><span>' + label + '</span><input type="text" class="cfg-input" data-setting="' + key + '" value="' + esc(currentVal) + '" placeholder="' + esc(placeholder) + '" onchange="window.app.setSettingInput(\'' + key + '\',this.value)"></label>';
+  }
+
+  self.toggleSetting = function(key, val) {
+    setSetting(key, val);
+  };
+
+  self.setSettingSelect = function(key, val) {
+    setSetting(key, val);
+  };
+
+  self.setSettingInput = function(key, val) {
+    setSetting(key, val.trim());
+  };
+
+  function renderSettingsSection(section) {
+    // Partial re-render not needed for now; full page is cheap
+    renderSettingsContent();
+  }
+
+  function renderGeneralSettings() {
+    var html = '';
+    html += renderToggleRow('智能路径', '打开作品后自动进入到包含音频的文件夹', 'kikoeru-smart-path', self.getSmartPath);
+    html += renderToggleRow('效果音偏好', '优先进入包含效果音的文件夹', 'kikoeru-se-pref', self.getSEPref);
+    html += renderToggleRow('和谐标签', '显示 DLsite 原始标签（关闭则显示和谐后标签）', 'kikoeru-harmonize-tags', self.getHarmonizeTags);
+var seekOpts = [5,10,15,30,60];
+    html += renderSelectRow('快进秒数', 'kikoeru-fwd-seek', seekOpts.map(function(v){ return {value:String(v),label:v+' 秒'}; }), String(self.getForwardSeek()));
+    html += renderSelectRow('快退秒数', 'kikoeru-rew-seek', seekOpts.map(function(v){ return {value:String(v),label:v+' 秒'}; }), String(self.getRewindSeek()));
+    return html;
+  }
+
+  function renderSearchSettings() {
+    return renderInputRow('全局筛选关键词', 'kikoeru-filter-kw', '输入关键词，用空格分隔', self.getFilterKw());
+  }
+
+  function renderSubtitleSettings() {
+    return renderToggleRow('关闭字幕', '不再加载任何字幕文件', 'kikoeru-subtitle-off', self.getSubtitleOff);
+  }
+
+  function renderFormatSettings() {
+    var prefs = getFormatPrefs();
+    var labels = { wav:'WAV', flac:'FLAC', mp3:'MP3', aac:'AAC', m4a:'M4A', ogg:'OGG', wma:'WMA', opus:'OPUS' };
+    var html = '<p class="settings-desc">音轨列表将按此顺序显示格式分组。拖拽排序。</p><div class="format-list" id="formatList">';
+    prefs.forEach(function(ext, i) {
+      html += '<div class="format-item" draggable="true" data-ext="' + ext + '" ondragstart="window.app.dragFormat(event)" ondragover="event.preventDefault()" ondrop="window.app.dropFormat(event)">' +
+        '<span class="material-symbols-rounded drag-handle">drag_handle</span>' +
+        '<span>' + (labels[ext] || ext) + '</span>' +
+        '<span class="format-arrows">' +
+        (i > 0 ? '<span class="material-symbols-rounded" onclick="window.app.moveFormat(\'' + ext + '\',-1)" style="cursor:pointer;font-size:18px">keyboard_arrow_up</span>' : '') +
+        (i < prefs.length - 1 ? '<span class="material-symbols-rounded" onclick="window.app.moveFormat(\'' + ext + '\',1)" style="cursor:pointer;font-size:18px">keyboard_arrow_down</span>' : '') +
+        '</span></div>';
+    });
+    html += '</div>';
+    return html;
+  }
+
+  self.setProgress = async function(workId, progress) {
+    try {
+      await API.updateReview(parseInt(workId), null, progress);
+      // Cache progress locally for instant restore on next visit
+      localStorage.setItem('kikoeru-progress-' + workId, progress);
+      toast('进度已更新');
+      var pb = document.getElementById('progressBar');
+      if (pb) {
+        pb.querySelectorAll('.prog-btn').forEach(function(b) { b.classList.remove('active'); });
+        pb.querySelector('.prog-btn[onclick*="\'' + progress + '\'"]').classList.add('active');
+      }
+    } catch (e) { toast(e.message, 'error'); }
+  };
+
+  var collectionFilter = '';
+  var collectionLoadSeq = 0;
+  var COLLECTION_FILTERS = [
+    { key: '', label: '全部' },
+    { key: 'marked', label: '想听' },
+    { key: 'listening', label: '在听' },
+    { key: 'listened', label: '已听' },
+    { key: 'replay', label: '重听' },
+    { key: 'postponed', label: '搁置' },
+  ];
+
+  function collectionSkeletonHtml() {
+    var row = '<div class="collection-skeleton"><span class="skeleton-cover"></span><span class="skeleton-lines"><i></i><i></i><i></i></span></div>';
+    var out = '';
+    for (var i = 0; i < 4; i++) out += row;
+    return out;
+  }
+
+  function collectionEmptyHtml() {
+    return '<div class="collection-state">' +
+      '<span class="material-symbols-rounded">bookmark_border</span>' +
+      '<strong>还没有收藏作品</strong>' +
+      '<p>在作品详情页标记“想听 / 在听 / 已听”，作品会出现在这里。</p>' +
+      '<button type="button" class="collection-state-btn" onclick="window.app.navigate(\'/\')">去发现作品</button>' +
+      '</div>';
+  }
+
+  function collectionErrorHtml(message) {
+    return '<div class="collection-state collection-state-error">' +
+      '<span class="material-symbols-rounded">cloud_off</span>' +
+      '<strong>收藏加载失败</strong>' +
+      '<p>' + esc(message || '请稍后重试') + '</p>' +
+      '<button type="button" class="collection-state-btn" onclick="window.app.retryCollection()">重新加载</button>' +
+      '</div>';
+  }
+
+  async function showCollectionPage() {
+    $('#pageTitle').textContent = '我的收藏';
+    var filterBtns = COLLECTION_FILTERS.map(function(f) {
+      return '<button type="button" class="collection-filter-btn' + (collectionFilter === f.key ? ' active' : '') + '" data-filter="' + f.key + '" onclick="window.app.filterCollection(\'' + f.key + '\')">' + f.label + '</button>';
+    }).join('');
+    $('#content').innerHTML = [
+      '<div class="collection-page fade-in">',
+      '  <header class="collection-hero">',
+      '    <div class="collection-hero-copy">',
+      '      <div class="collection-kicker"><span class="material-symbols-rounded">bookmarks</span><span>LIBRARY</span></div>',
+      '      <h1 class="collection-heading">我的收藏</h1>',
+      '      <p class="collection-subtitle">想听、在听、听过和重听的作品都在这里</p>',
+      '    </div>',
+      '    <div class="collection-total"><strong id="collectionCount">—</strong><span>部作品</span></div>',
+      '  </header>',
+      '  <div class="collection-filter-wrap"><div class="collection-filters" id="collectionFilters">' + filterBtns + '</div></div>',
+      '  <div id="collectionList" class="collection-list">' + collectionSkeletonHtml() + '</div>',
+      '</div>'
+    ].join('');
+    await loadCollection();
+  }
+
+  self.filterCollection = function(f) {
+    f = f || '';
+    if (collectionFilter === f) return;
+    collectionFilter = f;
+    document.querySelectorAll('.collection-filter-btn').forEach(function(b) {
+      b.classList.toggle('active', b.dataset.filter === f);
+    });
+    var list = document.getElementById('collectionList');
+    if (list) list.innerHTML = collectionSkeletonHtml();
+    loadCollection();
+  };
+
+  self.retryCollection = function() {
+    loadCollection();
+  };
+
+  function collectionProgressLabel(progress) {
+    return { marked: '想听', listening: '在听', listened: '已听', postponed: '搁置', replay: '重听' }[progress] || '';
+  }
+
+  function buildCollectionCard(w) {
+    var cover = API.getCoverUrl(w.id, 'main');
+    var title = esc(w.title || '未命名作品');
+    var circle = (w.circle || {}).name || '';
+    var progressLabel = collectionProgressLabel(w.progress);
+    var rating = w.userRating != null && Number(w.userRating) > 0
+      ? '★ ' + Number(w.userRating).toFixed(1) : '';
+    var meta = [];
+    if (circle) meta.push('<span class="collection-circle">' + esc(circle) + '</span>');
+    if (w.release) meta.push('<span>' + esc(w.release) + '</span>');
+    if (w.id) meta.push('<span>' + esc(idNumberToCode(w.id)) + '</span>');
+
+    var chips = [];
+    var vas = w.vas || [];
+    var tags = w.tags || [];
+    var shownVas = vas.slice(0, 1);
+    var shownTags = tags.slice(0, 2);
+    shownVas.forEach(function(v) {
+      chips.push('<span class="collection-va-chip" data-search-field="va" data-search-value="' + encodeURIComponent(v.name || '') + '">' + esc(v.name || '') + '</span>');
+    });
+    shownTags.forEach(function(t) {
+      chips.push('<span class="collection-tag-chip" data-search-field="tag" data-search-value="' + encodeURIComponent(t.name || '') + '">' + esc(t.name || '') + '</span>');
+    });
+    var hiddenChips = Math.max(0, vas.length - shownVas.length) + Math.max(0, tags.length - shownTags.length);
+    if (hiddenChips > 0) {
+      chips.push('<span class="collection-more-chip">+' + hiddenChips + '</span>');
+    }
+
+    return '<div class="collection-item" data-work-id="' + w.id + '" role="button" tabindex="0">' +
+      '<img class="collection-cover" src="' + cover + '" loading="lazy" alt="">' +
+      '<div class="collection-info">' +
+        '<div class="collection-title">' + title + '</div>' +
+        (meta.length ? '<div class="collection-meta-line">' + meta.join('<span class="collection-dot">·</span>') + '</div>' : '') +
+        (chips.length ? '<div class="collection-tags-line">' + chips.join('') + '</div>' : '') +
+        ((progressLabel || rating) ? '<div class="collection-bottom">' + (progressLabel ? '<span class="collection-prog">' + progressLabel + '</span>' : '') + (rating ? '<span class="collection-rating">' + rating + '</span>' : '') + '</div>' : '') +
+      '</div>' +
+      '<span class="material-symbols-rounded collection-chevron">chevron_right</span>' +
+    '</div>';
+  }
+
+  async function loadCollection() {
+    var list = document.getElementById('collectionList');
+    if (!list) return;
+    var seq = ++collectionLoadSeq;
+    var countEl = document.getElementById('collectionCount');
+    if (countEl) countEl.textContent = '—';
+    list.innerHTML = collectionSkeletonHtml();
+    var params = { page: 1, order: 'updated_at', sort: 'desc' };
+    if (collectionFilter) params.filter = collectionFilter;
+    try {
+      var d = await API.getReviews(params);
+      if (seq !== collectionLoadSeq || !document.getElementById('collectionList')) return;
+      var works = d.works || [];
+      var total = d.pagination && d.pagination.totalCount != null
+        ? Number(d.pagination.totalCount) : works.length;
+      if (!isFinite(total)) total = works.length;
+      if (countEl) countEl.textContent = total.toLocaleString();
+      if (!works.length) {
+        list.innerHTML = collectionEmptyHtml();
+        return;
+      }
+      list.innerHTML = works.map(buildCollectionCard).join('');
+      list.onclick = function(e) {
+        var chip = e.target.closest('[data-search-field]');
+        if (chip) {
+          e.stopPropagation();
+          try {
+            self.searchTag(chip.dataset.searchField, decodeURIComponent(chip.dataset.searchValue || ''));
+          } catch (err) {}
+          return;
+        }
+        var item = e.target.closest('.collection-item');
+        if (item) self.navigate('/work/' + item.dataset.workId);
+      };
+      list.onkeydown = function(e) {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        var item = e.target.closest('.collection-item');
+        if (!item) return;
+        e.preventDefault();
+        self.navigate('/work/' + item.dataset.workId);
+      };
+    } catch (e) {
+      if (seq !== collectionLoadSeq) return;
+      if (list) list.innerHTML = collectionErrorHtml(e.message);
+    }
+  }
+
+  self.moveFormat = function(ext, dir) {
+    var prefs = getFormatPrefs();
+    var idx = prefs.indexOf(ext);
+    if (idx < 0) return;
+    var newIdx = idx + dir;
+    if (newIdx < 0 || newIdx >= prefs.length) return;
+    prefs.splice(idx, 1);
+    prefs.splice(newIdx, 0, ext);
+    localStorage.setItem('kikoeru-format-prefs', JSON.stringify(prefs));
+    showSettingsPage();
+  };
+  self.dragFormat = function(e) { e.dataTransfer.setData('text/plain', e.target.closest('.format-item').dataset.ext); };
+  self.dropFormat = function(e) {
+    var fromExt = e.dataTransfer.getData('text/plain');
+    var toEl = e.target.closest('.format-item');
+    if (!toEl) return;
+    var toExt = toEl.dataset.ext;
+    if (fromExt === toExt) return;
+    var prefs = getFormatPrefs();
+    var fromIdx = prefs.indexOf(fromExt), toIdx = prefs.indexOf(toExt);
+    if (fromIdx < 0 || toIdx < 0) return;
+    prefs.splice(fromIdx, 1);
+    prefs.splice(toIdx, 0, fromExt);
+    localStorage.setItem('kikoeru-format-prefs', JSON.stringify(prefs));
+    showSettingsPage();
+  };
+
+  // ==================== 管理后台 ====================
+  var adminTab = 'works', adminSocket = null, adminConfig = null, scanLogs = [], scanStatus = 'idle';
+  var scanAutoScroll = localStorage.getItem('kikoeru-scan-autoscroll') !== 'false';
+  async function showAdminPage() {
+    $('#pageTitle').textContent = '管理后台';
+    ensureSocket();
+    $('#content').innerHTML = '<div class="admin-page fade-in">' +
+      '<div class="admin-head"><div><h1 class="admin-title">管理后台</h1><p class="admin-subtitle">扫描作品库、维护元数据与服务器配置</p></div><span class="admin-role">ADMIN</span></div>' +
+      '<div class="admin-tabs">' +
+      '<button class="admin-tab' + (adminTab==='works'?' active':'') + '" onclick="window.app.switchAdminTab(\'works\')"><span class="material-symbols-rounded">video_library</span>作品库</button>' +
+      '<button class="admin-tab' + (adminTab==='members'?' active':'') + '" onclick="window.app.switchAdminTab(\'members\')"><span class="material-symbols-rounded">group</span>成员</button>' +
+      '<button class="admin-tab' + (adminTab==='config'?' active':'') + '" onclick="window.app.switchAdminTab(\'config\')"><span class="material-symbols-rounded">tune</span>配置</button>' +
+      '</div><div id="adminTabContent" class="admin-tab-content"></div></div>';
+    renderAdminTab();
+  }
+  self.switchAdminTab = function(tab) { adminTab = tab; document.querySelectorAll('.admin-tab').forEach(function(el) { el.classList.remove('active'); }); var btn = document.querySelector('.admin-tab[onclick*="' + tab + '"]'); if (btn) btn.classList.add('active'); renderAdminTab(); };
+  function renderAdminTab() { var c = document.getElementById('adminTabContent'); if (!c) return; if (adminTab==='works') renderWorksTab(c); else if (adminTab==='members') renderMembersTab(c); else if (adminTab==='config') renderConfigTab(c); }
+  function ensureSocket() {
+    if (adminSocket && adminSocket.connected) return Promise.resolve();
+    if (typeof io === 'undefined') return Promise.reject(new Error('socket.io 库未加载'));
+    var token = API.getToken();
+    scanLogs.push({time: new Date(), msg: '正在建立 WebSocket 连接...', level: 'info'}); renderScanLogs();
+    return new Promise(function(resolve, reject) {
+      var done = false;
+      var timeout = setTimeout(function() { if (!done) { done = true; reject(new Error('连接超时')); } }, 10000);
+      adminSocket = io(window.location.origin, { query: 'auth_token=' + encodeURIComponent(token), transports: ['websocket', 'polling'] });
+      adminSocket.on('connect', function() { if (done) return; done = true; clearTimeout(timeout); scanLogs.push({time: new Date(), msg: 'WebSocket 连接成功', level: 'success'}); renderScanLogs(); resolve(); });
+      adminSocket.on('error', function(err) { if (done) return; done = true; clearTimeout(timeout); reject(new Error(err || '连接被拒绝')); });
+      adminSocket.on('disconnect', function(r) { scanLogs.push({time: new Date(), msg: 'WebSocket 断开: ' + r, level: 'error'}); scanStatus = 'error'; renderScanLogs(); });
+      adminSocket.on('SCAN_MAIN_LOGS', function(p) { var logs = p.mainLogs || []; (Array.isArray(logs)?logs:[logs]).forEach(function(log) { var text = typeof log==='string'?log:(log&&log.task?log.task+(log.msg?': '+log.msg:''):(log&&log.msg?log.msg:JSON.stringify(log))); scanLogs.push({time: new Date(), msg: text, level: /失败|错误|异常|ERROR|Traceback/i.test(text) ? 'error' : 'info'}); }); renderScanLogs(); });
+      adminSocket.on('SCAN_TASKS', function(p) { var tasks = p.tasks || []; if (tasks.length) tasks.forEach(function(t) { scanLogs.push({time: new Date(), msg: typeof t==='string'?t:(t.task||JSON.stringify(t)), level: 'info'}); }); else scanLogs.push({time: new Date(), msg: '待处理任务: 0', level: 'info'}); renderScanLogs(); });
+      adminSocket.on('SCAN_FINISHED', function() { scanStatus = 'done'; scanLogs.push({time: new Date(), msg: '扫描完成', level: 'success'}); renderScanLogs(); });
+      adminSocket.on('SCAN_FAILED_TASKS', function(p) { var fails = p.failedTasks || []; scanStatus = 'error'; (Array.isArray(fails)?fails:[fails]).forEach(function(f) { scanLogs.push({time: new Date(), msg: '失败: ' + (typeof f==='string'?f:(f.task||f.msg||JSON.stringify(f))), level: 'error'}); }); renderScanLogs(); });
+      adminSocket.on('SCAN_STARTED', function() { scanStatus = 'running'; renderScanLogs(); });
+    });
+  }
+  function renderScanLogs() {
+    var el = document.getElementById('scanLogs');
+    if (!el) return;
+    var lines = scanLogs.slice(-800);
+    if (!lines.length) {
+      el.innerHTML = '<div class="scan-empty"><span class="material-symbols-rounded">terminal</span><p>点击上方扫描按钮后，实时日志会显示在这里</p></div>';
+    } else {
+      el.innerHTML = lines.map(function(l) {
+        var level = l.level || (l.error ? 'error' : 'info');
+        var t = l.time.toTimeString().slice(0, 8);
+        return '<div class="scan-line level-' + level + '"><span class="scan-time">' + t + '</span><span class="scan-msg">' + esc(l.msg) + '</span></div>';
+      }).join('');
+    }
+    var count = document.getElementById('scanLogCount');
+    if (count) count.textContent = lines.length + ' 条';
+    var badge = document.getElementById('scanStatusBadge');
+    if (badge) {
+      var map = { idle: ['空闲', 'idle'], running: ['扫描中', 'running'], done: ['已完成', 'done'], error: ['有错误', 'error'] };
+      var st = map[scanStatus] || map.idle;
+      badge.className = 'scan-status ' + st[1];
+      badge.textContent = st[0];
+    }
+    if (scanAutoScroll) el.scrollTop = el.scrollHeight;
+  }
+
+  self.toggleScanAutoScroll = function(on) {
+    scanAutoScroll = !!on;
+    localStorage.setItem('kikoeru-scan-autoscroll', scanAutoScroll ? 'true' : 'false');
+    if (scanAutoScroll) {
+      var el = document.getElementById('scanLogs');
+      if (el) el.scrollTop = el.scrollHeight;
+    }
+  };
+  self.clearScanLogs = function() {
+    scanLogs = [];
+    scanStatus = 'idle';
+    renderScanLogs();
+  };
+  self.copyScanLogs = function() {
+    if (!scanLogs.length) { toast('暂无日志'); return; }
+    var text = scanLogs.map(function(l) { return l.time.toTimeString().slice(0, 8) + ' ' + l.msg; }).join('\n');
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function() { toast('日志已复制'); }).catch(function() { toast('复制失败', 'error'); });
+    } else {
+      toast('当前浏览器不支持复制', 'error');
+    }
+  };
+
+  function renderWorksTab(el) {
+    el.innerHTML = [
+      '<div class="admin-section">',
+      '<div class="admin-section-head"><div><p class="admin-section-label">作品库维护</p><p class="admin-section-desc">扫描新作品、刷新元数据与本地歌词。扫描过程会实时输出到下方日志台。</p></div></div>',
+      '<div class="admin-action-grid">',
+      '<button class="admin-action primary" onclick="window.app.startScan()"><span class="material-symbols-rounded">radar</span><span class="admin-action-text"><strong>扫描新作品</strong><small>发现作品目录并抓取元数据</small></span></button>',
+      '<button class="admin-action" onclick="window.app.startUpdate()"><span class="material-symbols-rounded">sync</span><span class="admin-action-text"><strong>更新元数据 / 时长</strong><small>刷新已有作品的元信息与音频时长</small></span></button>',
+      '<button class="admin-action" onclick="window.app.startLyricScan()"><span class="material-symbols-rounded">lyrics</span><span class="admin-action-text"><strong>扫描本地歌词</strong><small>匹配目录中的 LRC / VTT / SRT 字幕</small></span></button>',
+      '<button class="admin-action danger" onclick="window.app.killScan()"><span class="material-symbols-rounded">stop_circle</span><span class="admin-action-text"><strong>中断扫描</strong><small>停止当前正在运行的任务</small></span></button>',
+      '</div>',
+      '<div class="scan-card">',
+      '<div class="scan-card-head">',
+      '<div class="scan-card-title"><span class="scan-live-dot"></span><span>实时日志</span><span id="scanStatusBadge" class="scan-status idle">空闲</span></div>',
+      '<div class="scan-tools">',
+      '<label class="scan-auto"><input type="checkbox"' + (scanAutoScroll ? ' checked' : '') + ' onchange="window.app.toggleScanAutoScroll(this.checked)"><span>自动滚动</span></label>',
+      '<button type="button" class="scan-tool" onclick="window.app.copyScanLogs()" title="复制日志"><span class="material-symbols-rounded">content_copy</span></button>',
+      '<button type="button" class="scan-tool" onclick="window.app.clearScanLogs()" title="清空日志"><span class="material-symbols-rounded">delete_sweep</span></button>',
+      '</div></div>',
+      '<div class="scan-log" id="scanLogs"></div>',
+      '<div class="scan-foot"><span id="scanLogCount">0 条</span><span>Scanner / Updater 实时输出</span></div>',
+      '</div></div>',
+    ].join('');
+    renderScanLogs();
+  }
+  async function checkSocket() { try { await ensureSocket(); return true; } catch(e) { scanStatus = 'error'; renderScanLogs(); toast('WebSocket 连接失败: ' + (e.message || e), 'error'); return false; } }
+  self.startScan = async function() { if (!(await checkSocket())) return; scanStatus = 'running'; scanLogs = [{time: new Date(), msg: '正在启动 Scanner...', level: 'info'}]; renderScanLogs(); adminSocket.emit('PERFORM_SCAN'); };
+  self.startUpdate = async function() { if (!(await checkSocket())) return; scanStatus = 'running'; scanLogs = [{time: new Date(), msg: '正在启动 Updater...', level: 'info'}]; renderScanLogs(); adminSocket.emit('PERFORM_UPDATE'); };
+  self.startLyricScan = async function() { if (!(await checkSocket())) return; scanStatus = 'running'; scanLogs = [{time: new Date(), msg: '正在启动歌词扫描...', level: 'info'}]; renderScanLogs(); adminSocket.emit('PERFORM_LYRIC_SCAN'); };
+  self.killScan = async function() { if (!(await checkSocket())) return; scanLogs.push({time: new Date(), msg: '已请求中断当前扫描任务', level: 'warn'}); renderScanLogs(); adminSocket.emit('KILL_SCAN_PROCESS'); };
+  async function renderMembersTab(el) {
+    el.innerHTML = '<div class="admin-section"><p class="admin-section-label">成员管理</p><div style="margin-bottom:16px"><button class="btn-primary" onclick="window.app.showAddUserDialog()">新增用户</button></div><div id="userTableWrap"><div class="loading">加载中...</div></div></div>';
+    try {
+      var data = await API.getUsers();
+      var users = data.users || [];
+      var html = '<table class="user-table"><thead><tr><th>用户名</th><th>用户组</th><th></th></tr></thead><tbody>';
+      users.forEach(function(u) { html += '<tr><td><span class="user-name">' + esc(u.name) + '</span>' + (u.name==='admin'?' <span class="badge-admin">admin</span>':'') + '</td><td><span class="badge-group">' + esc(u.group||'user') + '</span></td><td class="user-actions">' + '<button class="btn-small" onclick="window.app.showChangePwdDialog(\'' + esc(u.name) + '\')">修改密码</button>' + (u.name!=='admin'?'<button class="btn-small btn-danger" onclick="window.app.confirmDeleteUser(\'' + esc(u.name) + '\')">删除</button>':'<span style="color:var(--text-dim);font-size:0.82rem;margin-left:4px">受保护</span>') + '</td></tr>'; });
+      html += '</tbody></table>';
+      if (!users.length) html = '<p class="empty">暂无用户</p>';
+      document.getElementById('userTableWrap').innerHTML = html;
+    } catch (e) { document.getElementById('userTableWrap').innerHTML = '<div class="error">加载用户失败: ' + esc(e.message) + '</div>'; }
+  }
+  self.showAddUserDialog = function() { showDialog('<div class="dialog-overlay" onclick="window.app.closeDialog()"><div class="dialog" onclick="event.stopPropagation()"><h3>新增用户</h3><form onsubmit="window.app.submitAddUser();return false"><label>用户名<input id="newUserName" placeholder="至少 3 个字符" required minlength="3"></label><label>密码<input id="newUserPass" type="password" placeholder="至少 3 个字符" required minlength="3"></label><label>用户组<select id="newUserGroup"><option value="user">user</option><option value="guest">guest</option></select></label><div class="dialog-btns"><button type="submit" class="btn-primary">创建</button><button type="button" class="btn-secondary" onclick="window.app.closeDialog()">取消</button></div></form></div></div>'); };
+  self.submitAddUser = async function() { var n = document.getElementById('newUserName').value.trim(), p = document.getElementById('newUserPass').value.trim(), g = document.getElementById('newUserGroup').value; if (!n||n.length<3||!p||p.length<3) { toast('用户名和密码至少 3 位','error'); return; } try { await API.createUser(n,p,g); toast('用户 '+n+' 创建成功'); self.closeDialog(); renderMembersTab(document.getElementById('adminTabContent')); } catch(e) { toast(e.message,'error'); } };
+  self.showChangePwdDialog = function(name) { showDialog('<div class="dialog-overlay" onclick="window.app.closeDialog()"><div class="dialog" onclick="event.stopPropagation()"><h3>修改 ' + esc(name) + ' 的密码</h3><form onsubmit="window.app.submitChangePwd(\'' + esc(name) + '\');return false"><label>新密码<input id="chPwdInput" type="password" placeholder="至少 3 个字符" required minlength="3"></label><div class="dialog-btns"><button type="submit" class="btn-primary">确认</button><button type="button" class="btn-secondary" onclick="window.app.closeDialog()">取消</button></div></form></div></div>'); };
+  self.submitChangePwd = async function(name) { var p = document.getElementById('chPwdInput').value.trim(); if (!p||p.length<3) { toast('密码至少 3 位','error'); return; } try { await API.updateUserPassword(name,p); toast('密码修改成功'); self.closeDialog(); } catch(e) { toast(e.message,'error'); } };
+  self.confirmDeleteUser = function(name) { showDialog('<div class="dialog-overlay" onclick="window.app.closeDialog()"><div class="dialog" onclick="event.stopPropagation()"><h3>确认删除</h3><p>确定要删除用户 <strong>' + esc(name) + '</strong> 吗？此操作不可撤销。</p><div class="dialog-btns"><button class="btn-danger" onclick="window.app.submitDeleteUser(\'' + esc(name) + '\')">删除</button><button class="btn-secondary" onclick="window.app.closeDialog()">取消</button></div></div></div>'); };
+  self.submitDeleteUser = async function(name) { try { await API.deleteUser([{name:name}]); toast('已删除 '+name); self.closeDialog(); renderMembersTab(document.getElementById('adminTabContent')); } catch(e) { toast(e.message,'error'); } };
+  async function renderConfigTab(el) {
+    el.innerHTML = '<div id="configFormWrap"><div class="loading">加载中...</div></div>';
+    try {
+      var d = await API.getConfig();
+      adminConfig = d.config || {};
+      var h = '<div class="settings-group"><p class="settings-group-label">服务器</p>' + cfgRow('监听端口','listenPort','number','','8888') + cfgToggle('阻止远程连接','blockRemoteConnection') + cfgToggle('启用 HTTPS','httpsEnabled') + cfgRow('HTTPS 端口','httpsPort','number','','8443') + cfgToggle('启用 IPv6','enableIPV6') + cfgToggle('位于反向代理后','behindProxy') + cfgToggle('启用 Gzip','enableGzip') + '</div>' +
+        '<div class="settings-group"><p class="settings-group-label">扫描</p>' + cfgRow('最大并行数','maxParallelism','number','','16') + cfgRow('扫描递归深度','scannerMaxRecursionDepth','number','','2') + cfgToggle('启用文件监听','enableFileWatcher') + cfgRow('重要文件夹规则','importantWorkTreeOption','text') + '</div>' +
+        '<div class="settings-group"><p class="settings-group-label">显示</p>' + cfgRow('每页作品数','pageSize','number','','12') + cfgRow('标签语言','tagLanguage','text','','zh-cn') + cfgRow('倒回秒数','rewindSeekTime','number','','5') + cfgRow('快进秒数','forwardSeekTime','number','','30') + '</div>' +
+        '<div class="settings-group"><p class="settings-group-label">网络</p>' + cfgRow('代理主机','httpProxyHost','text') + cfgRow('代理端口','httpProxyPort','number','','0') + cfgRow('DLsite 超时 (ms)','dlsiteTimeout','number','','10000') + cfgRow('HVDB 超时 (ms)','hvdbTimeout','number','','10000') + cfgRow('重试次数','retry','number','','5') + cfgRow('重试延迟 (ms)','retryDelay','number','','2000') + '</div>' +
+        '<div class="settings-group"><p class="settings-group-label">元数据</p>' + cfgToggle('启动认证','auth') + cfgRow('Token 有效期 (秒)','expiresIn','number','','2592000') + cfgToggle('检查更新','checkUpdate') + cfgToggle('检查 Beta 更新','checkBetaUpdate') + '</div>' +
+        '<div class="settings-group"><p class="settings-group-label">媒体</p>' + cfgToggle('媒体卸载','offloadMedia') + cfgRow('流媒体路径','offloadStreamPath','text') + cfgRow('下载路径','offloadDownloadPath','text') + cfgRow('转码保留数','transcodeKeepCount','number','','200') + '</div>' +
+        '<div style="margin-top:20px"><button class="btn-primary" onclick="window.app.saveConfigForm()">保存配置</button></div>';
+      document.getElementById('configFormWrap').innerHTML = h;
+    } catch (e) { document.getElementById('configFormWrap').innerHTML = '<div class="error">加载配置失败: ' + esc(e.message) + '</div>'; }
+  }
+  function cfgRow(l,k,t,p,d) { var v = adminConfig[k]; if (v===undefined||v===null) v = d||''; return '<label class="cfg-row"><span>' + l + '</span><input type="' + (t||'text') + '" data-cfg-key="' + k + '" value="' + esc(String(v)) + '" placeholder="' + (p||'') + '"></label>'; }
+  function cfgToggle(l,k) { var c = adminConfig[k] ? ' checked' : ''; return '<label class="cfg-row"><span>' + l + '</span><label class="cfg-switch"><input type="checkbox" data-cfg-key="' + k + '"' + c + '><span class="cfg-slider"></span></label></label>'; }
+  self.saveConfigForm = async function() {
+    var changes = {};
+    document.querySelectorAll('[data-cfg-key]').forEach(function(el) { var k = el.dataset.cfgKey, v; if (el.type==='checkbox') v = el.checked; else if (el.type==='number') v = el.value===''?null:Number(el.value); else v = el.value; if (adminConfig[k]!==v) changes[k] = v; });
+    if (Object.keys(changes).length===0) { toast('没有需要保存的更改'); return; }
+    try { await API.saveConfig(changes); Object.keys(changes).forEach(function(k) { adminConfig[k] = changes[k]; }); toast('配置已保存'); } catch(e) { toast('保存失败: ' + e.message,'error'); }
+  };
+  function showDialog(html) { var old = document.getElementById('dialogContainer'); if (old) old.remove(); var div = document.createElement('div'); div.id = 'dialogContainer'; div.innerHTML = html; document.body.appendChild(div); }
+  self.closeDialog = function() { var old = document.getElementById('dialogContainer'); if (old) old.remove(); };
+
+  // ==================== 播放器 (Apple Music style) ====================
+  var currentLyric = [], lyricActiveIndex = -1;
+  var playerTransitionActive = false;
+  var seekDragging = false, seekDragRaf = 0, seekDragLastPct = 0;
+  var globalPageAudio = [];
+
+  function parseLyric(text) {
+    if (!text || !text.trim()) return [];
+    var t = text.trim(), lines = [];
+    if (/^WEBVTT/i.test(t)) lines = parseVTT(t);
+    else if (/^\d+\s*[\r\n]/.test(t) || /-->/ .test(t.replace(/\r\n/g,'\n').split('\n')[0] || '')) lines = parseSRT(t);
+    else lines = parseLRC(t);
+    lines.sort(function(a,b) { return a.start - b.start; });
+    return lines;
+  }
+  function parseLRC(text) {
+    var result = [], re = /\[(\d{2}):(\d{2})(?:[.:](\d{2,3}))?\]\s*(.*)/g, match;
+    while ((match = re.exec(text)) !== null) { var min = parseInt(match[1],10), sec = parseInt(match[2],10), ms = match[3] ? parseInt(match[3],10) : 0; if (ms < 100) ms *= 10; var time = min*60+sec+ms/1000, txt = (match[4]||'').trim(); if (txt) result.push({start:time,text:txt}); }
+    for (var i = 0; i < result.length; i++) result[i].end = (i+1<result.length) ? result[i+1].start : result[i].start+5;
+    return result;
+  }
+  function cueText(block) {
+    var lines = block.replace(/\r\n/g, '\n').split('\n');
+    var arrow = -1;
+    for (var i = 0; i < lines.length; i++) {
+      if (lines[i].indexOf('-->') !== -1) { arrow = i; break; }
+    }
+    if (arrow === -1) return '';
+    return lines.slice(arrow + 1).map(function(l) {
+      return l.replace(/<[^>]+>/g, '').trim();
+    }).filter(Boolean).join(' ');
+  }
+  function parseVTT(text) {
+    var result = [], blocks = text.replace(/\r\n/g,'\n').split(/\n\n+/), timeRe = /(\d{2}):(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[.,](\d{3})/;
+    for (var i=0;i<blocks.length;i++) { var block=blocks[i].trim(), m=block.match(timeRe); if (!m) continue; var sh=parseInt(m[1],10),sm=parseInt(m[2],10),ss=parseInt(m[3],10),sms=parseInt(m[4],10),eh=parseInt(m[5],10),em=parseInt(m[6],10),es=parseInt(m[7],10),ems=parseInt(m[8],10); var start=sh*3600+sm*60+ss+sms/1000, end=eh*3600+em*60+es+ems/1000; var txt = cueText(block); if (txt) result.push({start:start,end:end,text:txt}); }
+    return result;
+  }
+  function parseSRT(text) {
+    var result = [], blocks = text.replace(/\r\n/g,'\n').split(/\n\n+/), timeRe = /(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})/;
+    for (var i=0;i<blocks.length;i++) { var block=blocks[i].trim(), m=block.match(timeRe); if (!m) continue; var sh=parseInt(m[1],10),sm=parseInt(m[2],10),ss=parseInt(m[3],10),sms=parseInt(m[4],10),eh=parseInt(m[5],10),em=parseInt(m[6],10),es=parseInt(m[7],10),ems=parseInt(m[8],10); var start=sh*3600+sm*60+ss+sms/1000, end=eh*3600+em*60+es+ems/1000; var txt = cueText(block); if (txt) result.push({start:start,end:end,text:txt}); }
+    return result;
+  }
+  function formatTime(sec) { if (!sec||isNaN(sec)) return '0:00'; var n=sec<0; sec=Math.abs(sec); return (n?'-':'') + Math.floor(sec/60)+':'+String(Math.floor(sec%60)).padStart(2,'0'); }
+  function loadSubtitle(subHash) {
+    if (!subHash) return;
+    API.fetchText(subHash).then(function(text) {
+      currentLyric = parseLyric(text);
+      if (fullChinese) {
+        var subtitleTexts = currentLyric.map(function(line) {
+          return String(line.text || '')
+            .replace(/\[[\d:.,]+\]\s*/g, '')
+            .replace(/^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*/, '')
+            .trim();
+        }).filter(Boolean);
+        zhPrefetchTexts(subtitleTexts);
+      }
+      syncLyric(Player.currentTime);
+      // Force mini subtitle visible immediately if syncLyric already set text
+      if (currentLyric.length) {
+        var miniSubEl = document.getElementById('miniSubtitle');
+        if (miniSubEl && miniSubEl.textContent.trim() && !miniSubEl.classList.contains('show')) {
+          miniSubEl.classList.add('show');
+        }
+      }
+    }).catch(function() { currentLyric = []; });
+  }
+  function syncLyric(curTime) {
+    var subEl=document.getElementById('playerSubtitle'), miniSubEl=document.getElementById('miniSubtitle');
+    if (!currentLyric.length) { if (subEl) subEl.classList.remove('show'); if (miniSubEl) miniSubEl.classList.remove('show'); return; }
+    var active=-1;
+    for (var i=0;i<currentLyric.length;i++) { if (curTime>=currentLyric[i].start && curTime<(currentLyric[i].end||currentLyric[i].start+10)) { active=i; break; } }
+    if (active===-1 && currentLyric.length>0 && curTime>=currentLyric[currentLyric.length-1].start) active=currentLyric.length-1;
+    var text=active>=0?currentLyric[active].text:''; text=text.replace(/\[[\d:.,]+\]\s*/g,'').replace(/^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*/, '').trim();
+    if (text && fullChinese) text = zhSubtitleText(text, active);
+    if (text) {
+      // Has a matched lyric line — show it
+      if (subEl){subEl.textContent=text;subEl.classList.add('show');}
+      if (miniSubEl){miniSubEl.textContent=text;miniSubEl.classList.add('show');}
+    } else {
+      // No line matched (e.g. silence / gap) — hide to avoid empty dark background bar
+      if (subEl){subEl.classList.remove('show');subEl.textContent='';}
+      if (miniSubEl){miniSubEl.classList.remove('show');miniSubEl.textContent='';}
+    }
+    lyricActiveIndex=active;
+  }
+
+  // --- Dismiss animation (iOS card-style) ---
+  var dismissActive = false, dismissStartY = 0, dismissStartX = 0, dismissMoved = false, dismissThreshold = 280;
+  var dismissLastDy = 0;
+  var dismissRaf = 0, dismissPendingDy = 0, dismissLayoutReady = false;
+  var dismissCoverStartRect = null; // captured on touch/pointer start for fly-to-mini tracking
+  var dismissCoverOrigW = '', dismissCoverOrigH = ''; // original inline dimensions to restore after dismiss
+  var dismissCoverWrapW = 0, dismissCoverWrapH = 0; // original coverWrap layout size (pinned to prevent layout shift)
+  var savedMiniRect = null; // captured in expandPlayer before mini is hidden
+  var savedMiniTitleRect = null; // mini text rect captured in expandPlayer
+  var dismissTrackTitleRect = null; // text element rect captured on touch start
+  var savedFullCoverRect = null; // full player cover target, precomputed in onTrackChange
+  var savedFullTitleRect = null; // full player title target, precomputed in onTrackChange
+  var miniCoverOriginalRect = null; // saved before mini expand gesture starts (untransformed)
+  var miniTitleOriginalRect = null; // saved before mini expand gesture starts (untransformed)
+
+  // Only actual interactive chrome should block swipe-to-dismiss. Empty gaps
+  // inside the bottom zone/control rows remain draggable.
+  function isPlayerGestureBlocked(target) {
+    if (!target || !target.closest) return false;
+    return !!target.closest('#playerTopBar, #playerMoreBtnWrap, button, input, .icon-btn');
+  }
+
+  // One-time style setup for a dismiss gesture. Repeated per-frame writes to these
+  // properties force unnecessary layout/style work on mobile.
+  function initDismissGestureLayout() {
+    if (dismissLayoutReady) return;
+    dismissLayoutReady = true;
+    var full = document.getElementById('fullPlayer');
+    var coverWrap = document.getElementById('playerCoverWrap');
+    var coverEl = document.getElementById('playerCover');
+    var bgEl = document.getElementById('playerBg');
+    var overlay = document.getElementById('playerBgOverlay');
+    if (full) {
+      full.style.transition = 'none';
+      full.style.removeProperty('--player-bg-solid-opacity');
+    }
+    if (coverWrap) {
+      if (dismissCoverWrapW > 0) {
+        coverWrap.style.width = dismissCoverWrapW + 'px';
+        coverWrap.style.height = dismissCoverWrapH + 'px';
+        coverWrap.style.flex = '0 0 auto';
+      }
+      coverWrap.style.transition = 'none';
+    }
+    if (coverEl) {
+      // #playerCover has width/height CSS transitions; disable them or every drag
+      // frame starts a new 0.35s transition and the cover lags behind the finger.
+      coverEl.style.transition = 'none';
+      coverEl.style.backgroundSize = 'cover';
+      coverEl.style.overflow = 'hidden';
+    }
+    if (bgEl) bgEl.style.transition = 'none';
+    if (overlay) overlay.style.transition = 'none';
+    if (Player.currentTrack) {
+      var mini = document.getElementById('miniPlayer');
+      if (mini) {
+        mini.classList.remove('hidden');
+        mini.style.transition = 'none';
+        mini.style.transform = '';
+      }
+      var miniCv = document.getElementById('miniCover');
+      if (miniCv) { miniCv.style.transition = 'none'; miniCv.style.opacity = '0'; }
+      var miniTtl = document.getElementById('miniTitle');
+      if (miniTtl) { miniTtl.style.transition = 'none'; miniTtl.style.opacity = '0'; }
+    }
+    var ttEl = document.getElementById('playerTrackTitle');
+    if (ttEl) { ttEl.style.transition = 'none'; ttEl.style.opacity = '1'; }
+    ['playerTopBar', 'playerProgress', 'playerControls', 'playerMoreBtnWrap'].forEach(function(id) {
+      var el = document.getElementById(id);
+      if (el) el.style.transition = 'none';
+    });
+    // The title lives in #playerMoreBtnWrap, so that row must stay opaque while
+    // the rest of the chrome fades. Only the More button + its menu fade.
+    var moreWrapEl = document.getElementById('playerMoreBtnWrap');
+    if (moreWrapEl) moreWrapEl.style.opacity = '1';
+    var moreBtnEl = document.getElementById('playerMoreBtn');
+    if (moreBtnEl) { moreBtnEl.style.transition = 'none'; moreBtnEl.style.opacity = '1'; }
+    var moreMenuEl = document.getElementById('playerMoreMenu');
+    if (moreMenuEl) { moreMenuEl.style.transition = 'none'; moreMenuEl.style.opacity = '1'; }
+    var subEl = document.getElementById('playerSubtitle');
+    if (subEl) subEl.style.transition = 'none';
+  }
+
+  function applyDismissProgress(dy) {
+    initDismissGestureLayout();
+    dy = Math.max(0, Math.min(dy, dismissThreshold));
+    dismissLastDy = dy;
+    var full = document.getElementById('fullPlayer'), coverWrap = document.getElementById('playerCoverWrap');
+    var coverEl = document.getElementById('playerCover');
+    var miniRect = savedMiniRect;
+    if (!miniRect || !miniRect.width) {
+      var miniCoverEl = document.getElementById('miniCover');
+      var mpr = miniCoverEl ? miniCoverEl.getBoundingClientRect() : null;
+      if (mpr && mpr.width > 0) {
+        miniRect = mpr; savedMiniRect = mpr;
+      } else {
+        var miniPlayerEl = document.getElementById('miniPlayer');
+        var miniH = 72;
+        var miniSize = 52;
+        var miniSafeBottom = 0;
+        if (miniPlayerEl) {
+          var computedMiniH = parseFloat(getComputedStyle(miniPlayerEl).height);
+          if (computedMiniH > 0) miniH = computedMiniH;
+          miniSafeBottom = parseFloat(getComputedStyle(miniPlayerEl).paddingBottom) || 0;
+        }
+        if (miniCoverEl) {
+          var computedMiniSize = parseFloat(getComputedStyle(miniCoverEl).width);
+          if (computedMiniSize > 0) miniSize = computedMiniSize;
+        }
+        var miniRowTop = window.innerHeight - miniH;
+        var miniRowH = Math.max(0, miniH - miniSafeBottom);
+        miniRect = {
+          left: 12,
+          top: miniRowTop + (miniRowH - miniSize) / 2,
+          width: miniSize,
+          height: miniSize
+        };
+      }
+    }
+    var srcRect = dismissCoverStartRect;
+    // Check if both source and target rects are valid for fly calculation
+    var flyTarget = miniRect && miniRect.width > 0 && srcRect && srcRect.width > 0;
+    // Smooth non-linear progress
+    var raw = Math.max(0, Math.min(dy / dismissThreshold, 1));
+    var p = raw * raw; // quadratic ease-out for smoother control feel
+    // Fade the blurred bg, overlay and the dedicated solid layer (no full-screen
+    // background-color repaint on every frame).
+    var bgFade = Math.max(0, 1 - p * 1.8);
+    var bgEl = document.getElementById('playerBg');
+    if (bgEl) bgEl.style.opacity = bgFade;
+    var overlay = document.getElementById('playerBgOverlay');
+    if (overlay) overlay.style.opacity = 0.45 * bgFade;
+    if (full) full.style.setProperty('--player-bg-solid-opacity', bgFade);
+    // Cover: crop-to-square (overflow:hidden set once in initDismissGestureLayout),
+    // then uniform scale to mini. coverWrap was pinned to its layout size there.
+    if (coverWrap && srcRect && srcRect.width > 0) {
+      var srcW = srcRect.width, srcH = srcRect.height;
+      var squareSize = Math.min(srcW, srcH);
+      var curW = srcW + (squareSize - srcW) * p;
+      var curH = srcH + (squareSize - srcH) * p;
+      coverEl.style.width = curW + 'px';
+      coverEl.style.height = curH + 'px';
+      var srcCX = srcRect.left + srcRect.width / 2;
+      var srcCY = srcRect.top + srcRect.height / 2;
+      var dx = 0, dyOff = 0;
+      var uniScale = 0.3;
+      if (flyTarget) {
+        var tgtCX = miniRect.left + miniRect.width / 2;
+        var tgtCY = miniRect.top + miniRect.height / 2;
+        dx = (tgtCX - srcCX) * p;
+        dyOff = (tgtCY - srcCY) * p;
+        uniScale = Math.max(miniRect.width / squareSize, miniRect.height / squareSize);
+      }
+      var curScale = 1 + (uniScale - 1) * p;
+      coverWrap.style.transform = 'translate(' + dx + 'px, ' + dyOff + 'px) scale(' + curScale + ')';
+    }
+    if (coverEl && coverWrap && srcRect && srcRect.width > 0) {
+      // Divide by curScale to compensate for visual shrinking from scale() on coverWrap
+      coverEl.style.borderRadius = ((18 + p * (8 - 18)) / curScale) + 'px';
+    }
+    // Track title (above cover) — fly to mini title position (target = cached from expandPlayer)
+    var trackTitleEl = document.getElementById('playerTrackTitle');
+    if (!dismissTrackTitleRect || !dismissTrackTitleRect.width) {
+      if (trackTitleEl) dismissTrackTitleRect = trackTitleEl.getBoundingClientRect();
+    }
+    if (!savedMiniTitleRect || !savedMiniTitleRect.width) {
+      var mtEl = document.getElementById('miniTitle');
+      if (mtEl) savedMiniTitleRect = mtEl.getBoundingClientRect();
+    }
+    if (trackTitleEl && dismissTrackTitleRect && dismissTrackTitleRect.width > 0) {
+      var trr = dismissTrackTitleRect;
+      var tdx = 0, tdy = 0, tsc = 1;
+      var tgtTitle = savedMiniTitleRect;
+      if (tgtTitle && tgtTitle.width > 0) {
+        tdx = (tgtTitle.left + tgtTitle.width/2 - trr.left - trr.width/2) * p;
+        tdy = (tgtTitle.top + tgtTitle.height/2 - trr.top - trr.height/2) * p;
+      }
+      trackTitleEl.style.transform = 'translate(' + tdx + 'px, ' + tdy + 'px) scale(' + tsc + ')';
+      trackTitleEl.style.opacity = '1';
+    }
+    // UI elements fade (playerTopTitle now fades with top bar; skip subtitle unless showing)
+    var uiFade = Math.max(0, 1 - p * 2.5);
+    var uiIds = ['playerTopBar', 'playerProgress', 'playerControls'];
+    uiIds.forEach(function(id) { var el = document.getElementById(id); if (el) el.style.opacity = uiFade; });
+    // Keep the title row (and therefore the title) fully opaque; only the More
+    // button/menu should fade with the rest of the chrome.
+    var moreWrapEl = document.getElementById('playerMoreBtnWrap');
+    if (moreWrapEl) moreWrapEl.style.opacity = '1';
+    var moreBtnEl = document.getElementById('playerMoreBtn');
+    if (moreBtnEl) moreBtnEl.style.opacity = uiFade;
+    var moreMenuEl = document.getElementById('playerMoreMenu');
+    if (moreMenuEl) moreMenuEl.style.opacity = uiFade;
+    var subEl = document.getElementById('playerSubtitle');
+    if (subEl && subEl.classList.contains('show')) subEl.style.opacity = uiFade;
+    // Fade mini player in during drag (background is also fading → mini becomes visible through transparency)
+    if (Player.currentTrack) {
+      var mini = document.getElementById('miniPlayer');
+      var miniFadeIn = Math.min(1, p * 1.8);
+      mini.style.opacity = miniFadeIn;
+    }
+  }
+
+  self.playerViewportTouchStart = function(e) {
+    if (isPlayerGestureBlocked(e.target)) return;
+    if (!e.touches || !e.touches[0]) return;
+    if (dismissRaf) { cancelAnimationFrame(dismissRaf); dismissRaf = 0; }
+    dismissActive = true;
+    dismissStartY = e.touches[0].clientY;
+    dismissStartX = e.touches[0].clientX;
+    dismissMoved = false;
+    dismissLastDy = 0;
+    dismissPendingDy = 0;
+    dismissLayoutReady = false;
+    var coverEl = document.getElementById('playerCover');
+    dismissCoverStartRect = coverEl ? coverEl.getBoundingClientRect() : null;
+    dismissCoverOrigW = coverEl ? coverEl.style.width || '' : '';
+    dismissCoverOrigH = coverEl ? coverEl.style.height || '' : '';
+    // Capture coverWrap layout size (pin to prevent flex shift)
+    var cw = document.getElementById('playerCoverWrap');
+    dismissCoverWrapW = cw ? cw.offsetWidth : 0;
+    dismissCoverWrapH = cw ? cw.offsetHeight : 0;
+  };
+  self.playerViewportTouchMove = function(e) {
+    if (!dismissActive || !e.touches || !e.touches[0]) return;
+    var dx = e.touches[0].clientX - dismissStartX;
+    var dy = e.touches[0].clientY - dismissStartY;
+    if (!dismissMoved) {
+      // Require a clearly vertical downward intent; horizontal scrubbing stays on controls.
+      if (dy > 8 && dy > Math.abs(dx)) dismissMoved = true;
+      else return;
+    }
+    if (dy <= 0) return;
+    e.preventDefault();
+    dismissLastDy = Math.min(dy, dismissThreshold);
+    dismissPendingDy = dismissLastDy;
+    if (!dismissRaf) {
+      dismissRaf = requestAnimationFrame(function() {
+        dismissRaf = 0;
+        applyDismissProgress(dismissPendingDy);
+      });
+    }
+  };
+  self.playerViewportTouchEnd = function(e) {
+    if (!dismissActive) return;
+    dismissActive = false;
+    var t = e.changedTouches && e.changedTouches[0];
+    var dy = t ? t.clientY - dismissStartY : dismissLastDy;
+    if (dismissRaf) { cancelAnimationFrame(dismissRaf); dismissRaf = 0; }
+    if (dismissMoved) applyDismissProgress(dy);
+    finishDismiss(dismissMoved && dy > dismissThreshold * 0.65, dy);
+  };
+  self.playerViewportTouchCancel = function() {
+    if (!dismissActive) return;
+    dismissActive = false;
+    dismissMoved = false;
+    if (dismissRaf) { cancelAnimationFrame(dismissRaf); dismissRaf = 0; }
+    endCoverFlight();
+    var fullCancel = document.getElementById('fullPlayer');
+    if (fullCancel) { fullCancel.style.transition = ''; fullCancel.style.opacity = ''; fullCancel.style.pointerEvents = ''; }
+    var wrapCancel = document.getElementById('playerCoverWrap');
+    if (wrapCancel) { wrapCancel.style.transition = ''; wrapCancel.style.transform = ''; }
+    resetDismissElements();
+    if (Player.currentTrack) {
+      var mini = document.getElementById('miniPlayer');
+      if (mini) { mini.classList.add('hidden'); mini.style.opacity = '1'; }
+      var miniCv = document.getElementById('miniCover');
+      if (miniCv) miniCv.style.opacity = '';
+      var miniTtl = document.getElementById('miniTitle');
+      if (miniTtl) miniTtl.style.opacity = '';
+    }
+  };
+
+  self.playerViewportPointerDown = function(e) {
+    if (e.pointerType !== 'mouse') return;
+    if (isPlayerGestureBlocked(e.target)) return;
+    if (dismissRaf) { cancelAnimationFrame(dismissRaf); dismissRaf = 0; }
+    dismissActive = true;
+    dismissStartY = e.clientY;
+    dismissStartX = e.clientX;
+    dismissMoved = false;
+    dismissLastDy = 0;
+    dismissPendingDy = 0;
+    dismissLayoutReady = false;
+    var coverEl = document.getElementById('playerCover');
+    dismissCoverStartRect = coverEl ? coverEl.getBoundingClientRect() : null;
+    dismissCoverOrigW = coverEl ? coverEl.style.width || '' : '';
+    dismissCoverOrigH = coverEl ? coverEl.style.height || '' : '';
+    // Capture coverWrap layout size (pin to prevent flex shift)
+    var cw = document.getElementById('playerCoverWrap');
+    dismissCoverWrapW = cw ? cw.offsetWidth : 0;
+    dismissCoverWrapH = cw ? cw.offsetHeight : 0;
+    if (e.target.setPointerCapture) {
+      try { e.target.setPointerCapture(e.pointerId); } catch (err) {}
+    }
+  };
+  self.playerViewportPointerMove = function(e) {
+    if (!dismissActive || e.pointerType !== 'mouse') return;
+    var dx = e.clientX - dismissStartX;
+    var dy = e.clientY - dismissStartY;
+    if (!dismissMoved) {
+      if (dy > 5 && dy > Math.abs(dx)) dismissMoved = true;
+      else return;
+    }
+    if (dy <= 0) return;
+    e.preventDefault();
+    dismissLastDy = Math.min(dy, dismissThreshold);
+    dismissPendingDy = dismissLastDy;
+    if (!dismissRaf) {
+      dismissRaf = requestAnimationFrame(function() {
+        dismissRaf = 0;
+        applyDismissProgress(dismissPendingDy);
+      });
+    }
+  };
+  self.playerViewportPointerUp = function(e) {
+    if (!dismissActive || e.pointerType !== 'mouse') return;
+    dismissActive = false;
+    var dy = e.clientY - dismissStartY;
+    if (dismissRaf) { cancelAnimationFrame(dismissRaf); dismissRaf = 0; }
+    if (dismissMoved) applyDismissProgress(dy);
+    finishDismiss(dismissMoved && dy > dismissThreshold * 0.65, dy);
+  };
+
+  function finishDismiss(confirmed, lastDy) {
+    if (!dismissMoved) return;
+    var full = document.getElementById('fullPlayer'), coverWrap = document.getElementById('playerCoverWrap');
+    var srcRect = dismissCoverStartRect;
+    var titleEl = document.getElementById('playerTrackTitle');
+    var titleRect = titleEl ? titleEl.getBoundingClientRect() : null;
+
+    if (confirmed) {
+      var coverEl = document.getElementById('playerCover');
+      var coverRect = coverEl ? coverEl.getBoundingClientRect() : null;
+      // Show mini immediately behind clone (reveal pattern: clone fades out → mini already there)
+      if (Player.currentTrack) {
+        var mini = document.getElementById('miniPlayer');
+        mini.classList.remove('hidden');
+        mini.style.transition = 'none';
+        mini.style.opacity = '1';
+        mini.style.transform = '';
+        // Reveal mini cover & title instantly
+        var miniCv = document.getElementById('miniCover');
+        if (miniCv) { miniCv.style.transition = 'none'; miniCv.style.opacity = ''; }
+        var miniTtl = document.getElementById('miniTitle');
+        if (miniTtl) { miniTtl.style.transition = 'none'; miniTtl.style.opacity = ''; }
+      }
+      // Get live mini cover position (mini is now visible)
+      var miniRect = (function() {
+        var mc = document.getElementById('miniCover');
+        if (mc) { var r = mc.getBoundingClientRect(); if (r && r.width > 0) return r; }
+        return savedMiniRect; // fallback
+      })();
+      var miniTitleRect = (function() {
+        var mt = document.getElementById('miniTitle');
+        if (mt) { var r = mt.getBoundingClientRect(); if (r && r.width > 0) return r; }
+        return savedMiniTitleRect;
+      })();
+      // Create clone at current COVER visual position (after scaleX/scaleY transform)
+      var cloneEl = null;
+      if (coverRect && miniRect && miniRect.width > 0 && srcRect && srcRect.width > 0) {
+        var lastP = Math.pow(Math.min(lastDy / dismissThreshold, 1), 2);
+        // Use coverRect (live getBoundingClientRect after transform) for accurate start
+        var cloneW = coverRect.width, cloneH = coverRect.height;
+        cloneEl = coverEl.cloneNode(true);
+        cloneEl.style.position = 'fixed'; cloneEl.style.left = coverRect.left + 'px'; cloneEl.style.top = coverRect.top + 'px';
+        cloneEl.style.width = cloneW + 'px'; cloneEl.style.height = cloneH + 'px';
+        cloneEl.style.backgroundSize = 'cover'; cloneEl.style.overflow = 'hidden';
+        cloneEl.style.borderRadius = (18 + lastP * (8 - 18)) + 'px';
+        cloneEl.style.margin = '0'; cloneEl.style.zIndex = '10001'; // above mini
+        cloneEl.style.pointerEvents = 'none';
+        cloneEl.style.transition = 'none';
+        document.body.appendChild(cloneEl);
+      }
+      // Title clone follows the cover; without it the title would disappear and
+      // reappear at the mini position instead of flying there.
+      var titleClone = null;
+      if (titleRect && miniTitleRect && miniTitleRect.width > 0 && titleEl) {
+        titleClone = document.createElement('div');
+        titleClone.textContent = titleEl.dataset.title || titleEl.textContent || '';
+        titleClone.style.position = 'fixed';
+        titleClone.style.left = titleRect.left + 'px';
+        titleClone.style.top = titleRect.top + 'px';
+        titleClone.style.width = titleRect.width + 'px';
+        titleClone.style.fontSize = '0.92rem';
+        titleClone.style.lineHeight = '1.3';
+        titleClone.style.fontWeight = '500';
+        titleClone.style.color = 'var(--text)';
+        titleClone.style.textAlign = 'left';
+        titleClone.style.whiteSpace = 'nowrap';
+        titleClone.style.overflow = 'hidden';
+        titleClone.style.textOverflow = 'ellipsis';
+        titleClone.style.zIndex = '10001';
+        titleClone.style.pointerEvents = 'none';
+        titleClone.style.transition = 'none';
+        document.body.appendChild(titleClone);
+      }
+      // Hide full player
+      resetDismissElements();
+      full.classList.add('hidden');
+      // Clone flies to mini position, exact mini size
+      if (cloneEl && miniRect && miniRect.width > 0) {
+        cloneEl.offsetHeight;
+        cloneEl.style.transition = 'left 0.28s cubic-bezier(0.2, 0, 0, 1), top 0.28s cubic-bezier(0.2, 0, 0, 1), width 0.28s cubic-bezier(0.2, 0, 0, 1), height 0.28s cubic-bezier(0.2, 0, 0, 1), border-radius 0.28s ease, box-shadow 0.28s ease';
+        requestAnimationFrame(function() {
+          cloneEl.style.left = miniRect.left + 'px';
+          cloneEl.style.top = miniRect.top + 'px';
+          cloneEl.style.width = miniRect.width + 'px';
+          cloneEl.style.height = miniRect.height + 'px';
+          cloneEl.style.borderRadius = '8px';
+          cloneEl.style.boxShadow = 'none';
+        });
+        setTimeout(function() {
+          if (cloneEl) { cloneEl.style.transition = 'opacity 0.10s ease'; cloneEl.style.opacity = '0'; }
+        }, 200);
+        setTimeout(function() {
+          cloneEl && cloneEl.remove();
+        }, 320);
+      } else {
+        self.collapsePlayer();
+      }
+      if (titleClone && miniTitleRect && miniTitleRect.width > 0) {
+        titleClone.offsetHeight;
+        titleClone.style.transition = 'left 0.28s cubic-bezier(0.2, 0, 0, 1), top 0.28s cubic-bezier(0.2, 0, 0, 1), width 0.28s cubic-bezier(0.2, 0, 0, 1)';
+        requestAnimationFrame(function() {
+          titleClone.style.left = miniTitleRect.left + 'px';
+          titleClone.style.top = miniTitleRect.top + 'px';
+          titleClone.style.width = miniTitleRect.width + 'px';
+        });
+        setTimeout(function() {
+          if (titleClone) { titleClone.style.transition = 'opacity 0.10s ease'; titleClone.style.opacity = '0'; }
+        }, 200);
+        setTimeout(function() {
+          titleClone && titleClone.remove();
+        }, 320);
+      }
+      requestAnimationFrame(refreshTitleScrollers);
+    } else {
+      // Spring back
+      full.style.transition = 'transform 0.35s cubic-bezier(0.34, 1.56, 0.64, 1)';
+      full.style.transform = 'translateY(0)';
+      if (coverWrap) { coverWrap.style.transition = 'transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1)'; coverWrap.style.transform = 'scale(1, 1)'; }
+      var cvEl = document.getElementById('playerCover');
+      if (cvEl && srcRect && srcRect.width > 0) {
+        cvEl.style.transition = 'border-radius 0.3s ease, width 0.3s ease, height 0.3s ease';
+        cvEl.style.borderRadius = '18px';
+        cvEl.style.width = srcRect.width + 'px';
+        cvEl.style.height = srcRect.height + 'px';
+      }
+      var bgEl = document.getElementById('playerBg');
+      if (bgEl) { bgEl.style.transition = 'opacity 0.35s ease'; bgEl.style.opacity = '1'; }
+      var overlay2 = document.getElementById('playerBgOverlay');
+      if (overlay2) { overlay2.style.transition = 'opacity 0.35s ease'; overlay2.style.opacity = '0.45'; }
+      if (full) { full.style.removeProperty('--player-bg-solid-opacity'); }
+      var uiFadeIds = ['playerTopBar', 'playerProgress', 'playerControls', 'playerMoreBtnWrap', 'playerMoreBtn', 'playerMoreMenu'];
+      uiFadeIds.forEach(function(id) { var el = document.getElementById(id); if (el) { el.style.transition = 'opacity 0.25s ease'; el.style.opacity = '1'; } });
+      var ttEl = document.getElementById('playerTrackTitle');
+      if (ttEl) { ttEl.style.transition = 'transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.25s ease'; ttEl.style.transform = 'translate(0, 0) scale(1)'; ttEl.style.opacity = '1'; }
+      // Restore mini cover & title opacity (they were hidden during drag)
+      var mCv = document.getElementById('miniCover');
+      if (mCv) { mCv.style.transition = 'opacity 0.25s ease'; mCv.style.opacity = '1'; }
+      var mTtl = document.getElementById('miniTitle');
+      if (mTtl) { mTtl.style.transition = 'opacity 0.25s ease'; mTtl.style.opacity = '1'; }
+      var miniBack = document.getElementById('miniPlayer');
+      if (miniBack) miniBack.style.opacity = '1';
+      var subEl2 = document.getElementById('playerSubtitle');
+      if (subEl2 && subEl2.classList.contains('show')) { subEl2.style.transition = 'opacity 0.25s ease'; subEl2.style.opacity = '1'; }
+      setTimeout(resetDismissElements, 400);
+    }
+  }
+
+  function resetDismissElements(opts) {
+    var preserveCoverSize = !!(opts && opts.preserveCoverSize);
+    if (dismissRaf) { cancelAnimationFrame(dismissRaf); dismissRaf = 0; }
+    dismissLayoutReady = false;
+    dismissPendingDy = 0;
+    var full = document.getElementById('fullPlayer');
+    if (full) {
+      full.style.transform = '';
+      full.style.transition = '';
+      full.style.removeProperty('--player-bg-solid-opacity');
+    }
+    var coverWrap = document.getElementById('playerCoverWrap');
+    if (coverWrap) { coverWrap.style.transform = ''; coverWrap.style.borderRadius = ''; coverWrap.style.transition = ''; }
+    var coverEl = document.getElementById('playerCover');
+    if (coverEl) {
+      coverEl.style.borderRadius = '';
+      if (!preserveCoverSize) coverEl.style.aspectRatio = '';
+      coverEl.style.backgroundSize = '';
+      coverEl.style.overflow = '';
+      coverEl.style.transition = '';
+      // Restore original dimensions instead of clearing (so expandPlayer can read them correctly)
+      if (!preserveCoverSize) {
+        if (dismissCoverOrigW) coverEl.style.width = dismissCoverOrigW;
+        else coverEl.style.width = '';
+        if (dismissCoverOrigH) coverEl.style.height = dismissCoverOrigH;
+        else coverEl.style.height = '';
+      }
+    }
+    // Reset coverWrap layout pinning
+    if (coverWrap) { coverWrap.style.width = ''; coverWrap.style.height = ''; coverWrap.style.flex = ''; }
+    // Also reset text element transforms
+    var ttEl = document.getElementById('playerTrackTitle');
+    if (ttEl) { ttEl.style.transform = ''; ttEl.style.transition = ''; ttEl.style.opacity = ''; }
+    var allIds = ['playerBg', 'playerBgOverlay', 'playerTopBar', 'playerProgress', 'playerControls', 'playerMoreBtnWrap', 'playerMoreBtn', 'playerMoreMenu'];
+    allIds.forEach(function(id) { var el = document.getElementById(id); if (el) {
+      if (id === 'playerBg') el.style.opacity = '1';
+      else if (id === 'playerBgOverlay') el.style.opacity = '0.45';
+      else el.style.opacity = '';
+      el.style.transition = '';
+    } });
+    var subEl3 = document.getElementById('playerSubtitle');
+    if (subEl3) { subEl3.style.opacity = ''; subEl3.style.transition = ''; }
+  }
+
+  function expandPlayer(fromDrag, startCoverRect, startTitleRect) {
+    if (playerTransitionActive) return;
+    // A tap can fire both pointerup (onMiniSeekUp) and the mini info click.
+    // Once the full player is visible, the second trigger must be ignored.
+    var existingFull = document.getElementById('fullPlayer');
+    if (!fromDrag && existingFull && !existingFull.classList.contains('hidden')) return;
+    playerTransitionActive = true;
+    var miniCoverEl = document.getElementById('miniCover');
+    var miniTitleEl = document.getElementById('miniTitle');
+    if (!fromDrag) {
+      savedMiniRect = miniCoverEl ? miniCoverEl.getBoundingClientRect() : null;
+      savedMiniTitleRect = miniTitleEl ? miniTitleEl.getBoundingClientRect() : null;
+      startCoverRect = savedMiniRect;
+      startTitleRect = savedMiniTitleRect;
+    } else {
+      if (!savedMiniRect || !savedMiniRect.width) {
+        savedMiniRect = miniCoverEl ? miniCoverEl.getBoundingClientRect() : null;
+      }
+      if (!savedMiniTitleRect || !savedMiniTitleRect.width) {
+        savedMiniTitleRect = miniTitleEl ? miniTitleEl.getBoundingClientRect() : null;
+      }
+      if (!startCoverRect || !startCoverRect.width) startCoverRect = savedMiniRect;
+      if (!startTitleRect || !startTitleRect.width) startTitleRect = savedMiniTitleRect;
+    }
+    var miniRect = savedMiniRect;
+    // Show full player and force layout before animation
+    var el = document.getElementById('fullPlayer');
+    var coverWrap = document.getElementById('playerCoverWrap');
+    el.classList.remove('hidden');
+    // Hide mini immediately; the flying clones below provide the continuous visual.
+    var miniPlayerEl = document.getElementById('miniPlayer');
+    if (miniPlayerEl) miniPlayerEl.classList.add('hidden');
+    document.getElementById('playerSubtitle').classList.remove('show');
+    // Force complete layout pass: read geometry to flush all pending styles
+    el.offsetHeight;
+    var coverEl = document.getElementById('playerCover');
+    var titleEl = document.getElementById('playerTrackTitle');
+    // Force-disable CSS transitions before reading stable final geometry.
+    if (coverEl) { coverEl.style.transition = 'none'; coverEl.offsetHeight; coverEl.style.opacity = '0'; }
+    if (titleEl) { titleEl.style.transition = 'none'; titleEl.style.opacity = '0'; }
+    if (coverWrap) { coverWrap.style.transition = 'none'; coverWrap.offsetHeight; }
+    var coverRect = coverEl ? coverEl.getBoundingClientRect() : null;
+    var titleRect = titleEl ? titleEl.getBoundingClientRect() : null;
+    // Cache stable full-player rects for later gesture / dismiss use
+    if (coverRect && coverRect.width > 0) savedFullCoverRect = coverRect;
+    if (titleRect && titleRect.width > 0) savedFullTitleRect = titleRect;
+
+    if (fromDrag) {
+      el.style.transition = 'opacity 0.2s ease';
+      el.style.opacity = '1';
+      el.style.pointerEvents = '';
+    } else {
+      el.style.transition = 'none';
+      el.style.opacity = '0';
+      el.offsetHeight;
+      el.style.transition = 'opacity 0.35s cubic-bezier(0.4,0,0.2,1)';
+      el.style.opacity = '1';
+    }
+
+    // Fade in the full-player chrome. The media itself is represented by clones
+    // during the flight; it is revealed again after the transition.
+    var fades = ['playerTopBar', 'playerSubtitle', 'playerProgress', 'playerControls', 'playerMoreBtnWrap'];
+    fades.forEach(function(id) {
+      var el2 = document.getElementById(id);
+      if (el2) { el2.style.opacity = '0'; el2.style.transition = 'none'; }
+    });
+    el.offsetHeight;
+    fades.forEach(function(id) {
+      var el2 = document.getElementById(id);
+      if (el2) el2.style.transition = 'opacity 0.35s cubic-bezier(0.4,0,0.2,1)';
+    });
+
+    // Create clones from the exact mini rects. This keeps the starting frame identical
+    // to the mini cover/title instead of applying a mismatched uniform scale.
+    var coverClone = null, titleClone = null;
+    if (startCoverRect && coverRect && coverRect.width > 0) {
+      coverClone = document.createElement('div');
+      coverClone.style.position = 'fixed';
+      coverClone.style.left = startCoverRect.left + 'px';
+      coverClone.style.top = startCoverRect.top + 'px';
+      coverClone.style.width = startCoverRect.width + 'px';
+      coverClone.style.height = startCoverRect.height + 'px';
+      coverClone.style.backgroundImage = coverEl ? getComputedStyle(coverEl).backgroundImage : '';
+      coverClone.style.backgroundSize = 'cover';
+      coverClone.style.backgroundPosition = 'center';
+      coverClone.style.backgroundColor = 'var(--cover-bg)';
+      coverClone.style.borderRadius = '8px';
+      coverClone.style.boxShadow = 'none';
+      coverClone.style.zIndex = '10001';
+      coverClone.style.pointerEvents = 'none';
+      coverClone.style.transition = 'none';
+      document.body.appendChild(coverClone);
+    }
+    if (startTitleRect && titleRect && titleRect.width > 0 && titleEl) {
+      titleClone = document.createElement('div');
+      titleClone.textContent = titleEl.dataset.title || titleEl.textContent || '';
+      titleClone.style.position = 'fixed';
+      titleClone.style.left = startTitleRect.left + 'px';
+      titleClone.style.top = startTitleRect.top + 'px';
+      titleClone.style.width = startTitleRect.width + 'px';
+      titleClone.style.fontSize = '0.92rem';
+      titleClone.style.lineHeight = '1.3';
+      titleClone.style.fontWeight = '500';
+      titleClone.style.color = 'var(--text)';
+      titleClone.style.textAlign = 'left';
+      titleClone.style.whiteSpace = 'nowrap';
+      titleClone.style.overflow = 'hidden';
+      titleClone.style.textOverflow = 'ellipsis';
+      titleClone.style.zIndex = '10001';
+      titleClone.style.pointerEvents = 'none';
+      titleClone.style.transition = 'none';
+      document.body.appendChild(titleClone);
+    }
+
+    requestAnimationFrame(function() {
+      fades.forEach(function(id) {
+        var el2 = document.getElementById(id);
+        if (el2) el2.style.opacity = '1';
+      });
+      if (coverClone) {
+        coverClone.offsetHeight;
+        coverClone.style.transition = 'left 0.35s cubic-bezier(0.2,0,0,1), top 0.35s cubic-bezier(0.2,0,0,1), width 0.35s cubic-bezier(0.2,0,0,1), height 0.35s cubic-bezier(0.2,0,0,1), border-radius 0.35s ease, box-shadow 0.35s ease';
+        coverClone.style.left = coverRect.left + 'px';
+        coverClone.style.top = coverRect.top + 'px';
+        coverClone.style.width = coverRect.width + 'px';
+        coverClone.style.height = coverRect.height + 'px';
+        coverClone.style.borderRadius = '18px';
+        coverClone.style.boxShadow = coverEl ? getComputedStyle(coverEl).boxShadow : 'none';
+      }
+      if (titleClone) {
+        titleClone.offsetHeight;
+        titleClone.style.transition = 'left 0.35s cubic-bezier(0.2,0,0,1), top 0.35s cubic-bezier(0.2,0,0,1), width 0.35s cubic-bezier(0.2,0,0,1)';
+        titleClone.style.left = titleRect.left + 'px';
+        titleClone.style.top = titleRect.top + 'px';
+        titleClone.style.width = titleRect.width + 'px';
+      }
+    });
+
+    setTimeout(function() {
+      if (coverClone) coverClone.remove();
+      if (titleClone) titleClone.remove();
+      if (coverEl) { coverEl.style.transition = ''; coverEl.style.opacity = ''; }
+      if (titleEl) { titleEl.style.transition = ''; titleEl.style.opacity = ''; }
+      if (coverWrap) { coverWrap.style.transition = ''; coverWrap.style.transform = ''; }
+      el.style.transition = ''; el.style.opacity = '';
+      fades.forEach(function(id) {
+        var el2 = document.getElementById(id);
+        if (el2) { el2.style.transition = ''; el2.style.opacity = ''; }
+      });
+      refreshTitleScrollers();
+      playerTransitionActive = false;
+    }, 370);
+  }
+
+  self.collapsePlayer = function() {
+    endCoverFlight();
+    // Full cleanup: hide full player, show mini (no animation — that's handled by callers)
+    document.getElementById('fullPlayer').classList.add('hidden');
+    lyricActiveIndex = -1;
+    document.getElementById('playerSubtitle').classList.remove('show');
+    document.getElementById('miniSubtitle').classList.remove('show');
+    // Ensure mini is visible without animation (callers handle the entrance)
+    if (Player.currentTrack) {
+      var mini = document.getElementById('miniPlayer');
+      mini.classList.remove('hidden');
+      mini.style.transform = '';
+      mini.style.transition = '';
+      mini.style.opacity = '';
+    }
+  };
+
+  // Animated collapse called from the collapse button
+  // Pattern: hide fullPlayer instantly, then cover+title clones fly to mini positions
+  self.animateCollapse = function() {
+    if (playerTransitionActive) return;
+    playerTransitionActive = true;
+    var full = document.getElementById('fullPlayer'), coverEl = document.getElementById('playerCover');
+    var trackTitleEl = document.getElementById('playerTrackTitle');
+    var coverRect = coverEl ? coverEl.getBoundingClientRect() : null;
+    var titleRect = trackTitleEl ? trackTitleEl.getBoundingClientRect() : null;
+    // Show mini player immediately but HIDE mini cover & title (avoid dual-image)
+    var miniCv = document.getElementById('miniCover');
+    var miniTtl = document.getElementById('miniTitle');
+    if (Player.currentTrack) {
+      var mini = document.getElementById('miniPlayer');
+      mini.classList.remove('hidden');
+      mini.style.transition = 'none';
+      mini.style.opacity = '1';
+      mini.style.transform = '';
+      if (miniCv) { miniCv.style.transition = 'none'; miniCv.style.opacity = '0'; }
+      if (miniTtl) { miniTtl.style.transition = 'none'; miniTtl.style.opacity = '0'; }
+    }
+    // Get live mini positions (mini is now visible but cover/title are hidden)
+    var miniRect = (function() { if (miniCv) { var r = miniCv.getBoundingClientRect(); if (r && r.width > 0) return r; } return savedMiniRect; })();
+    var miniTitleRect = (function() { if (miniTtl) { var r = miniTtl.getBoundingClientRect(); if (r && r.width > 0) return r; } return savedMiniTitleRect; })();
+    // Hide full player immediately (no fade delay)
+    full.classList.add('hidden');
+    resetDismissElements({ preserveCoverSize: true });
+    // Create cover clone
+    var coverClone = null;
+    if (coverRect && miniRect && miniRect.width > 0) {
+      coverClone = coverEl.cloneNode(true);
+      coverClone.style.position = 'fixed'; coverClone.style.left = coverRect.left + 'px'; coverClone.style.top = coverRect.top + 'px';
+      coverClone.style.width = coverRect.width + 'px'; coverClone.style.height = coverRect.height + 'px';
+      coverClone.style.backgroundSize = 'cover'; coverClone.style.overflow = 'hidden';
+      coverClone.style.borderRadius = '18px'; coverClone.style.margin = '0'; coverClone.style.zIndex = '10001';
+      coverClone.style.pointerEvents = 'none';
+      coverClone.style.transition = 'none';
+      document.body.appendChild(coverClone);
+    }
+    // Create title clone
+    var titleClone = null;
+    if (titleRect && miniTitleRect && miniTitleRect.width > 0 && trackTitleEl) {
+      titleClone = document.createElement('div');
+      titleClone.textContent = trackTitleEl.dataset.title || trackTitleEl.textContent;
+      titleClone.style.position = 'fixed';
+      titleClone.style.left = titleRect.left + 'px'; titleClone.style.top = titleRect.top + 'px';
+      titleClone.style.width = titleRect.width + 'px';
+      titleClone.style.fontSize = '0.92rem';
+      titleClone.style.color = 'var(--text)';
+      titleClone.style.fontWeight = '500';
+      titleClone.style.lineHeight = '1.3';
+      titleClone.style.textAlign = 'left';
+      titleClone.style.whiteSpace = 'nowrap';
+      titleClone.style.overflow = 'hidden';
+      titleClone.style.textOverflow = 'ellipsis';
+      titleClone.style.zIndex = '10001';
+      titleClone.style.pointerEvents = 'none';
+      titleClone.style.transition = 'none';
+      document.body.appendChild(titleClone);
+    }
+    // Animate both clones to mini positions simultaneously
+    var flyDur = '0.28s cubic-bezier(0.2, 0, 0, 1)';
+    if (coverClone && miniRect && miniRect.width > 0) {
+      coverClone.offsetHeight;
+      coverClone.style.transition = 'left ' + flyDur + ', top ' + flyDur + ', width ' + flyDur + ', height ' + flyDur + ', border-radius 0.28s ease, box-shadow 0.28s ease';
+      coverClone.style.left = miniRect.left + 'px';
+      coverClone.style.top = miniRect.top + 'px';
+      coverClone.style.width = miniRect.width + 'px';
+      coverClone.style.height = miniRect.height + 'px';
+      coverClone.style.borderRadius = '8px';
+      coverClone.style.boxShadow = 'none';
+    }
+    if (titleClone && miniTitleRect && miniTitleRect.width > 0) {
+      titleClone.offsetHeight;
+      titleClone.style.transition = 'left ' + flyDur + ', top ' + flyDur + ', width ' + flyDur + ', font-size 0.28s ease';
+      titleClone.style.left = miniTitleRect.left + 'px';
+      titleClone.style.top = miniTitleRect.top + 'px';
+      titleClone.style.fontSize = '0.92rem';
+      titleClone.style.width = miniTitleRect.width + 'px';
+    }
+    // After clones land, fade them out and reveal real mini elements
+    setTimeout(function() {
+      if (coverClone) { coverClone.style.transition = 'opacity 0.10s ease'; coverClone.style.opacity = '0'; }
+      if (titleClone) { titleClone.style.transition = 'opacity 0.10s ease'; titleClone.style.opacity = '0'; }
+      if (miniCv) { miniCv.style.transition = 'opacity 0.10s ease'; miniCv.style.opacity = ''; }
+      if (miniTtl) { miniTtl.style.transition = 'opacity 0.10s ease'; miniTtl.style.opacity = ''; }
+    }, 200);
+    // Cleanup
+    setTimeout(function() {
+      coverClone && coverClone.remove();
+      titleClone && titleClone.remove();
+      refreshTitleScrollers();
+      playerTransitionActive = false;
+    }, 320);
+  };
+
+  var titleMarqueeGap = 32;
+  function setTitleText(el, text) {
+    if (!el) return;
+    text = text || '';
+    el.dataset.title = text;
+    el.classList.remove('marquee');
+    el.textContent = '';
+    var inner = document.createElement('span');
+    inner.className = 'title-scroll-inner';
+    var seg = document.createElement('span');
+    seg.className = 'title-seg';
+    seg.textContent = text;
+    inner.appendChild(seg);
+    el.appendChild(inner);
+    requestAnimationFrame(function() { updateTitleScroller(el); });
+  }
+
+  function updateTitleScroller(el) {
+    if (!el || !document.body.contains(el)) return;
+    var inner = el.querySelector('.title-scroll-inner');
+    if (!inner) return;
+    var seg = inner.querySelector('.title-seg');
+    if (!seg) return;
+    var width = el.clientWidth;
+    if (width <= 0) return; // hidden; refresh again when the player is shown
+    var textWidth = Math.max(seg.scrollWidth, seg.getBoundingClientRect().width);
+    var duplicate = inner.querySelector('.title-seg[aria-hidden="true"]');
+    if (textWidth <= width + 1) {
+      if (duplicate) duplicate.remove();
+      el.classList.remove('marquee');
+      inner.style.removeProperty('--marquee-distance');
+      inner.style.removeProperty('--marquee-duration');
+      return;
+    }
+    if (!duplicate) {
+      duplicate = seg.cloneNode(true);
+      duplicate.setAttribute('aria-hidden', 'true');
+      inner.appendChild(duplicate);
+    }
+    var distance = textWidth + titleMarqueeGap;
+    inner.style.setProperty('--marquee-distance', distance + 'px');
+    inner.style.setProperty('--marquee-duration', Math.max(8, distance / 28) + 's');
+    // Restart so a newly changed long title starts from the beginning.
+    el.classList.remove('marquee');
+    void el.offsetWidth;
+    el.classList.add('marquee');
+  }
+
+  function refreshTitleScrollers() {
+    ['playerTopTitle', 'playerTrackTitle', 'miniTitle'].forEach(function(id) {
+      updateTitleScroller(document.getElementById(id));
+    });
+  }
+
+  self.onTrackChange = function(t) {
+    endCoverFlight();
+    setTitleText(document.getElementById('playerTrackTitle'), t.title || '');
+    setTitleText(document.getElementById('miniTitle'), t.title || '');
+    setTitleText(document.getElementById('playerTopTitle'), t.workTitle || t.title || '');
+    if (t.coverUrl) {
+      var coverCss = 'url(' + t.coverUrl + ')';
+      document.getElementById('playerCover').style.backgroundImage = coverCss;
+      document.getElementById('playerBg').style.backgroundImage = coverCss;
+      document.getElementById('miniCover').style.backgroundImage = coverCss;
+      // Detect natural aspect ratio, compute dimensions with hard constraints (smooth CSS transition)
+      var probe = new Image();
+      probe.onload = function() {
+        var coverEl = document.getElementById('playerCover');
+        if (!coverEl) return;
+        var vw = window.innerWidth, vh = window.innerHeight;
+        var maxW = Math.min(vw * 0.88, 380);
+        var maxH = Math.min(vh * 0.44, 420, vh - 300);
+        var ar = this.naturalWidth / this.naturalHeight;
+        var w, h;
+        if (ar * maxH <= maxW) { h = maxH; w = h * ar; }
+        else { w = maxW; h = w / ar; }
+        coverEl.style.width = Math.round(w) + 'px';
+        coverEl.style.height = Math.round(h) + 'px';
+        coverEl.style.aspectRatio = String(ar);
+        // Precompute full-player cover & title target rects for mini expand gesture
+        (function presaveFull() {
+          var fp = document.getElementById('fullPlayer');
+          if (!fp) return;
+          var wasHidden = fp.classList.contains('hidden');
+          if (wasHidden) { fp.classList.remove('hidden'); fp.style.opacity = '0'; fp.offsetHeight; }
+          // Disable CSS transition before reading rect — otherwise the ongoing transition gives stale / intermediate geometry
+          var origTrans = coverEl.style.transition;
+          coverEl.style.transition = 'none';
+          coverEl.offsetHeight;
+          savedFullCoverRect = coverEl.getBoundingClientRect();
+          var ttEl = document.getElementById('playerTrackTitle');
+          if (ttEl) savedFullTitleRect = ttEl.getBoundingClientRect();
+          coverEl.style.transition = origTrans;
+          if (wasHidden) { fp.classList.add('hidden'); fp.style.opacity = ''; }
+        })();
+      };
+      probe.src = t.coverUrl;
+    }
+    document.getElementById('miniPlayer').classList.remove('hidden');
+    var icon = Player.isPlaying ? 'pause' : 'play_arrow';
+    document.getElementById('playerPlay').querySelector('span').textContent = icon;
+    document.getElementById('miniPlay').querySelector('span').textContent = icon;
+    requestAnimationFrame(refreshTitleScrollers);
+    currentLyric = []; lyricActiveIndex = -1;
+    document.getElementById('playerSubtitle').classList.remove('show');
+    document.getElementById('miniSubtitle').classList.remove('show');
+    if (t.lyricHash) { loadSubtitle(t.lyricHash); }
+    // Reset progress bar to 0 for the new track
+    self.updateProgress(0, 0, 0);
+    syncTrackPlayingState();
+  };
+
+  self.onPlayStateChange = function(p) {
+    var ic = p ? 'pause' : 'play_arrow';
+    var fullPlay = document.getElementById('playerPlay');
+    var miniPlay = document.getElementById('miniPlay');
+    if (fullPlay) fullPlay.querySelector('span').textContent = ic;
+    if (miniPlay) miniPlay.querySelector('span').textContent = ic;
+    [fullPlay, miniPlay].forEach(function(btn) {
+      if (!btn) return;
+      btn.classList.remove('play-pop');
+      void btn.offsetWidth;
+      btn.classList.add('play-pop');
+      if (btn._playPopTimer) clearTimeout(btn._playPopTimer);
+      btn._playPopTimer = setTimeout(function() { btn.classList.remove('play-pop'); }, 320);
+    });
+  };
+
+  self.setPlayerLoading = function(active, text) {
+    // The "loading" state is represented by the buffered (lighter) part of the
+    // progress bar; no separate overlay or spinner.
+    self.updateBuffer();
+  };
+
+  var lastProgressRaf = 0, lastProgressPct = -1, lastProgressCur = 0, lastProgressDur = 0;
+  var seekHoldUntil = 0;
+
+  function bufferGradient(color, ranges, dur) {
+    if (!dur || !ranges || !ranges.length) {
+      return 'linear-gradient(to right, transparent, transparent)';
+    }
+    var list = [];
+    ranges.forEach(function(r) {
+      var a = Math.max(0, Math.min(100, (r.start / dur) * 100));
+      var b = Math.max(0, Math.min(100, (r.end / dur) * 100));
+      if (b > a) list.push([a, b]);
+    });
+    if (!list.length) return 'linear-gradient(to right, transparent, transparent)';
+    list.sort(function(a, b) { return a[0] - b[0]; });
+    var merged = [];
+    list.forEach(function(r) {
+      var last = merged[merged.length - 1];
+      if (last && r[0] <= last[1] + 0.2) last[1] = Math.max(last[1], r[1]);
+      else merged.push([r[0], r[1]]);
+    });
+    var stops = [];
+    var cursor = 0;
+    merged.forEach(function(r) {
+      var a = r[0].toFixed(2);
+      var b = r[1].toFixed(2);
+      if (r[0] > cursor + 0.05) {
+        stops.push('transparent ' + cursor.toFixed(2) + '%');
+        stops.push('transparent ' + a + '%');
+      }
+      stops.push(color + ' ' + a + '%');
+      stops.push(color + ' ' + b + '%');
+      cursor = r[1];
+    });
+    if (cursor < 99.95) stops.push('transparent ' + cursor.toFixed(2) + '%');
+    stops.push('transparent 100%');
+    return 'linear-gradient(to right, ' + stops.join(', ') + ')';
+  }
+
+  var bufferRangeCache = [];
+  var bufferRangeCacheHash = '';
+
+  function mergeBufferRanges(base, extra) {
+    var all = [];
+    (base || []).concat(extra || []).forEach(function(r) {
+      if (!r || !isFinite(r.start) || !isFinite(r.end) || r.end <= r.start) return;
+      all.push({ start: r.start, end: r.end });
+    });
+    all.sort(function(a, b) { return a.start - b.start; });
+    var merged = [];
+    all.forEach(function(r) {
+      var last = merged[merged.length - 1];
+      if (last && r.start <= last.end + 0.15) last.end = Math.max(last.end, r.end);
+      else merged.push(r);
+    });
+    return merged.slice(-80);
+  }
+
+  function paintBuffer(pct, dur) {
+    var seekEl = document.getElementById('playerSeek');
+    var miniBuf = document.getElementById('miniBufferFill');
+    var track = Player && Player.currentTrack;
+    var hash = track && track.hash != null ? String(track.hash) : '';
+    if (hash !== bufferRangeCacheHash) {
+      bufferRangeCache = [];
+      bufferRangeCacheHash = hash;
+    }
+    var actual = (Player && Player.bufferedRanges) || [];
+    // Keep previously observed ranges for this track. A seek can make the
+    // element's buffered list momentarily empty or drop older ranges; showing
+    // the union prevents the loaded fill from flashing away during a drag.
+    if (actual.length) bufferRangeCache = mergeBufferRanges(bufferRangeCache, actual);
+    var ranges = bufferRangeCache;
+    if (seekEl) seekEl.style.setProperty('--buffer-gradient', bufferGradient('var(--buffer-color)', ranges, dur));
+    if (miniBuf) {
+      miniBuf.style.setProperty('--mini-buffer-gradient', bufferGradient('var(--primary-light)', ranges, dur));
+      miniBuf.style.setProperty('--mini-progress-pct', Math.max(0, Math.min(100, pct || 0)) + '%');
+    }
+  }
+
+  self.updateBuffer = function() {
+    var dur = Player.duration || (Player.currentTrack && Player.currentTrack.duration) || 0;
+    var cur = Player.currentTime || 0;
+    paintBuffer(dur ? (cur / dur) * 100 : 0, dur);
+  };
+
+  self.updateProgress = function(pct, cur, dur) {
+    if (miniDragged || seekDragging || Date.now() < seekHoldUntil) return;
+    lastProgressPct = pct; lastProgressCur = cur; lastProgressDur = dur;
+    if (lastProgressRaf) return; // already queued
+    lastProgressRaf = requestAnimationFrame(function() {
+      lastProgressRaf = 0;
+      var p = lastProgressPct, c = lastProgressCur, d = lastProgressDur;
+      var seekEl = document.getElementById('playerSeek');
+      if (seekEl) { seekEl.value = p; seekEl.style.setProperty('--progress-pct', p + '%'); }
+      paintBuffer(p, d);
+      var mf = document.getElementById('miniProgressFill');
+      if (mf) mf.style.width = p + '%';
+      var ct = document.getElementById('playerCurTime');
+      if (ct) ct.textContent = formatTime(c);
+      var dt = document.getElementById('playerDurTime');
+      if (dt) dt.textContent = formatTime(-(d - c));
+      syncLyric(c);
+    });
+  };
+
+  (function initSeekDrag() {
+    var seekEl = document.getElementById('playerSeek');
+    if (!seekEl) return;
+    var seekDragRect = null;
+    function onSeekMove(e) {
+      if (!seekDragging || !seekDragRect) return;
+      var pct = Math.max(0, Math.min(100, ((e.clientX - seekDragRect.left) / seekDragRect.width) * 100));
+      seekDragLastPct = pct;
+      cancelAnimationFrame(seekDragRaf);
+      seekDragRaf = requestAnimationFrame(function() {
+        seekEl.value = pct;
+        seekEl.style.setProperty('--progress-pct', pct + '%');
+      });
+    }
+    seekEl.addEventListener('pointerdown', function(e) {
+      seekDragging = true;
+      seekEl.classList.add('dragging');
+      seekDragRect = seekEl.getBoundingClientRect();
+      seekDragLastPct = Math.max(0, Math.min(100, ((e.clientX - seekDragRect.left) / seekDragRect.width) * 100));
+      seekEl.value = seekDragLastPct;
+      seekEl.style.setProperty('--progress-pct', seekDragLastPct + '%');
+      document.addEventListener('pointermove', onSeekMove);
+    });
+    document.addEventListener('pointerup', function(e) {
+      if (!seekDragging) return;
+      seekDragging = false;
+      seekEl.classList.remove('dragging');
+      document.removeEventListener('pointermove', onSeekMove);
+      cancelAnimationFrame(seekDragRaf);
+      seekDragRect = null;
+      self.seek(seekDragLastPct);
+    });
+  })();
+  self.togglePlay = function() { Player.togglePlay(); };
+
+  // Unified mouse/touch play button handling. A small finger movement should
+  // still count as a tap instead of being swallowed by the full-player drag
+  // gesture; actual drags are ignored.
+  function bindPlayButton(btn) {
+    if (!btn || btn.dataset.playBound) return;
+    btn.dataset.playBound = '1';
+    var down = false, moved = false, startX = 0, startY = 0, lastTouchToggle = 0;
+    btn.addEventListener('pointerdown', function(e) {
+      e.stopPropagation();
+      down = true;
+      moved = false;
+      startX = e.clientX;
+      startY = e.clientY;
+    });
+    btn.addEventListener('pointermove', function(e) {
+      if (!down) return;
+      if (Math.abs(e.clientX - startX) + Math.abs(e.clientY - startY) > 8) moved = true;
+    });
+    btn.addEventListener('pointerup', function(e) {
+      e.stopPropagation();
+      if (!down) return;
+      down = false;
+      if (e.pointerType === 'mouse') return; // native click handles mouse
+      lastTouchToggle = Date.now();
+      if (!moved) self.togglePlay();
+    });
+    btn.addEventListener('pointercancel', function() {
+      down = false;
+      lastTouchToggle = Date.now();
+    });
+    btn.addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (Date.now() - lastTouchToggle < 600) return;
+      self.togglePlay();
+    });
+    btn.addEventListener('touchstart', function(e) { e.stopPropagation(); }, { passive: true });
+    btn.addEventListener('touchend', function(e) { e.stopPropagation(); }, { passive: true });
+  }
+  bindPlayButton(document.getElementById('miniPlay'));
+  bindPlayButton(document.getElementById('playerPlay'));
+
+  function bindPressFeedback(btn) {
+    if (!btn || btn.dataset.pressBound) return;
+    btn.dataset.pressBound = '1';
+    function on() {
+      if (btn._pressTimer) { clearTimeout(btn._pressTimer); btn._pressTimer = 0; }
+      btn.classList.add('press-highlight');
+    }
+    function off() {
+      if (btn._pressTimer) clearTimeout(btn._pressTimer);
+      btn._pressTimer = setTimeout(function() {
+        btn._pressTimer = 0;
+        btn.classList.remove('press-highlight');
+      }, 90);
+    }
+    btn.addEventListener('pointerdown', on);
+    btn.addEventListener('pointerup', off);
+    btn.addEventListener('pointercancel', off);
+    btn.addEventListener('pointerleave', off);
+    btn.addEventListener('blur', off);
+  }
+  bindPressFeedback(document.getElementById('miniPlay'));
+  document.querySelectorAll('#fullPlayer button').forEach(bindPressFeedback);
+  self.prevTrack = function() { Player.prevTrack(); };
+  self.nextTrack = function() { Player.nextTrack(); };
+  self.seek = function(v) {
+    seekHoldUntil = Date.now() + 500;
+    Player.seek(v);
+  };
+  self.skipBackward = function() { var sec = self.getRewindSeek(); seekHoldUntil = Date.now() + 500; Player.seekToTime(Player.currentTime - sec); };
+  self.skipForward = function() { var sec = self.getForwardSeek(); seekHoldUntil = Date.now() + 500; Player.seekToTime(Player.currentTime + sec); };
+  self.togglePlayerMoreMenu = function() {
+    var menu = document.getElementById('playerMoreMenu');
+    if (!menu) return;
+    menu.classList.toggle('show');
+    if (menu.classList.contains('show')) {
+      setTimeout(function() { document.addEventListener('click', self.closePlayerMoreMenu); }, 10);
+    }
+  };
+  self.closePlayerMoreMenu = function(e) {
+    var menu = document.getElementById('playerMoreMenu');
+    var btn = document.getElementById('playerMoreBtn');
+    if (!menu) return;
+    if (!menu.contains(e.target) && e.target !== btn && !(btn && btn.contains(e.target))) {
+      menu.classList.remove('show');
+      document.removeEventListener('click', self.closePlayerMoreMenu);
+    }
+  };
+  self.togglePlayerLyrics = function() {
+    var sub = document.getElementById('playerSubtitle');
+    if (!sub) return;
+    if (sub.classList.contains('lyrics-hidden')) {
+      sub.classList.remove('lyrics-hidden');
+      toast('已显示歌词');
+      return;
+    }
+    if (!sub.textContent.trim()) {
+      toast('当前没有可显示的歌词');
+      return;
+    }
+    sub.classList.add('lyrics-hidden');
+    toast('已隐藏歌词');
+  };
+  self.goToCurrentWork = function() {
+    if (Player.currentTrack && Player.currentTrack.workId) {
+      self.collapsePlayer();
+      navigate('/work/' + Player.currentTrack.workId);
+    }
+  };
+  // GPU cover flight: one full-size clone is moved/scaled with transform only
+  // (no per-frame width/height writes). The title still crossfades with the rest
+  // of the chrome.
+  var coverFlightEl = null;
+
+  function coverFlightRects() {
+    var cover = document.getElementById('playerCover');
+    var miniCover = document.getElementById('miniCover');
+    var full = savedFullCoverRect;
+    if ((!full || !full.width) && cover) full = cover.getBoundingClientRect();
+    var mini = miniCover ? miniCover.getBoundingClientRect() : null;
+    if (!mini || !mini.width) mini = savedMiniRect;
+    if (!full || !full.width || !mini || !mini.width) return null;
+    return { full: full, mini: mini };
+  }
+
+  function startCoverFlight() {
+    if (coverFlightEl) return coverFlightEl;
+    var rects = coverFlightRects();
+    var cover = document.getElementById('playerCover');
+    var miniCover = document.getElementById('miniCover');
+    if (!rects || !cover) return null;
+    var el = document.createElement('div');
+    el.id = 'playerCoverFlight';
+    el.style.position = 'fixed';
+    el.style.left = rects.full.left + 'px';
+    el.style.top = rects.full.top + 'px';
+    el.style.width = rects.full.width + 'px';
+    el.style.height = rects.full.height + 'px';
+    el.style.backgroundImage = getComputedStyle(cover).backgroundImage;
+    el.style.backgroundSize = 'cover';
+    el.style.backgroundPosition = 'center';
+    el.style.backgroundColor = getComputedStyle(cover).backgroundColor;
+    el.style.borderRadius = '12px';
+    el.style.boxShadow = getComputedStyle(cover).boxShadow;
+    el.style.transformOrigin = '0 0';
+    el.style.pointerEvents = 'none';
+    el.style.zIndex = '10001';
+    el.style.willChange = 'transform';
+    document.body.appendChild(el);
+    coverFlightEl = el;
+    cover.style.opacity = '0';
+    if (miniCover) miniCover.style.opacity = '0';
+    return el;
+  }
+
+  function setCoverFlightProgress(p) {
+    var el = coverFlightEl;
+    var rects = coverFlightRects();
+    if (!el || !rects) return;
+    p = Math.max(0, Math.min(1, p));
+    var sx = rects.mini.width / rects.full.width;
+    var sy = rects.mini.height / rects.full.height;
+    var dx = rects.mini.left - rects.full.left;
+    var dy = rects.mini.top - rects.full.top;
+    var scaleX = sx + (1 - sx) * p;
+    var scaleY = sy + (1 - sy) * p;
+    el.style.transform = 'translate(' + (dx * (1 - p)) + 'px,' + (dy * (1 - p)) + 'px) scale(' + scaleX + ',' + scaleY + ')';
+  }
+
+  function endCoverFlight() {
+    if (coverFlightEl) {
+      coverFlightEl.remove();
+      coverFlightEl = null;
+    }
+    var cover = document.getElementById('playerCover');
+    var miniCover = document.getElementById('miniCover');
+    if (cover) cover.style.opacity = '';
+    if (miniCover) miniCover.style.opacity = '';
+  }
+
+  // Cover flies via one transform-only clone; the title and chrome only fade.
+  expandPlayer = function(fromDrag) {
+    if (playerTransitionActive) return;
+    var full = document.getElementById('fullPlayer');
+    var mini = document.getElementById('miniPlayer');
+    var coverWrap = document.getElementById('playerCoverWrap');
+    var coverEl = document.getElementById('playerCover');
+    var titleEl = document.getElementById('playerTrackTitle');
+    if (!full) return;
+    if (!fromDrag && !full.classList.contains('hidden')) return;
+    var miniCoverForRect = document.getElementById('miniCover');
+    if (miniCoverForRect) {
+      var miniRectNow = miniCoverForRect.getBoundingClientRect();
+      if (miniRectNow && miniRectNow.width > 0) savedMiniRect = miniRectNow;
+    }
+    playerTransitionActive = true;
+    full.classList.remove('hidden');
+    full.style.transition = 'none';
+    full.style.pointerEvents = 'none';
+    var flight = startCoverFlight();
+    if (flight) {
+      var currentP = fromDrag ? (parseFloat(full.style.opacity) || 0) : 0;
+      setCoverFlightProgress(currentP);
+    }
+    if (titleEl) titleEl.style.opacity = '';
+    if (coverWrap) {
+      coverWrap.style.transition = 'none';
+      if (!fromDrag) coverWrap.style.transform = 'scale(0.94)';
+    }
+    if (mini && Player.currentTrack) {
+      mini.classList.remove('hidden');
+      mini.style.transition = 'none';
+      if (fromDrag) {
+        var cur = parseFloat(full.style.opacity);
+        if (!isFinite(cur)) cur = 1;
+        mini.style.opacity = String(Math.max(0, 1 - cur));
+      } else {
+        full.style.opacity = '0';
+        mini.style.opacity = '1';
+      }
+    } else if (!fromDrag) {
+      full.style.opacity = '0';
+    }
+    full.offsetHeight;
+    requestAnimationFrame(function() {
+      full.style.transition = 'opacity 0.26s cubic-bezier(0.4,0,0.2,1)';
+      full.style.opacity = '1';
+      full.style.pointerEvents = '';
+      if (flight) {
+        flight.style.transition = 'transform 0.3s cubic-bezier(0.4,0,0.2,1)';
+        setCoverFlightProgress(1);
+      }
+      if (coverWrap) {
+        coverWrap.style.transition = 'transform 0.28s cubic-bezier(0.4,0,0.2,1)';
+        coverWrap.style.transform = 'scale(1)';
+      }
+      if (mini) {
+        mini.style.transition = 'opacity 0.20s ease';
+        mini.style.opacity = '0';
+      }
+    });
+    setTimeout(function() {
+      endCoverFlight();
+      if (mini && Player.currentTrack) mini.classList.add('hidden');
+      if (mini) { mini.style.transition = ''; mini.style.opacity = ''; }
+      full.style.transition = '';
+      full.style.opacity = '';
+      full.style.pointerEvents = '';
+      if (coverWrap) { coverWrap.style.transition = ''; coverWrap.style.transform = ''; }
+      document.getElementById('playerSubtitle').classList.remove('show');
+      refreshTitleScrollers();
+      playerTransitionActive = false;
+    }, 320);
+  };
+
+  applyDismissProgress = function(dy) {
+    var p = Math.max(0, Math.min(1, dy / dismissThreshold));
+    var full = document.getElementById('fullPlayer');
+    var mini = document.getElementById('miniPlayer');
+    var coverWrap = document.getElementById('playerCoverWrap');
+    if (full) {
+      full.style.transition = 'none';
+      full.style.opacity = String(1 - p);
+    }
+    if (coverFlightEl || startCoverFlight()) setCoverFlightProgress(1 - p);
+    if (coverWrap) {
+      coverWrap.style.transition = 'none';
+      coverWrap.style.transform = 'scale(1)';
+    }
+    if (mini && Player.currentTrack) {
+      mini.classList.remove('hidden');
+      mini.style.transition = 'none';
+      mini.style.opacity = String(p);
+    }
+  };
+
+  finishDismiss = function(confirmed) {
+    if (!dismissMoved) return;
+    var full = document.getElementById('fullPlayer');
+    var mini = document.getElementById('miniPlayer');
+    var coverWrap = document.getElementById('playerCoverWrap');
+    playerTransitionActive = true;
+    if (confirmed) {
+      if (full) {
+        full.style.transition = 'opacity 0.18s ease';
+        full.style.opacity = '0';
+      }
+      if (coverFlightEl) {
+        coverFlightEl.style.transition = 'transform 0.2s ease';
+        setCoverFlightProgress(0);
+      }
+      if (mini && Player.currentTrack) {
+        mini.classList.remove('hidden');
+        mini.style.transition = 'opacity 0.16s ease';
+        mini.style.opacity = '1';
+      }
+      setTimeout(function() {
+        endCoverFlight();
+        if (full) {
+          full.classList.add('hidden');
+          full.style.transition = '';
+          full.style.opacity = '';
+          full.style.pointerEvents = '';
+        }
+        if (coverWrap) { coverWrap.style.transition = ''; coverWrap.style.transform = ''; }
+        if (mini) { mini.style.transition = ''; mini.style.opacity = ''; }
+        document.getElementById('playerSubtitle').classList.remove('show');
+        lyricActiveIndex = -1;
+        refreshTitleScrollers();
+        playerTransitionActive = false;
+      }, 210);
+    } else {
+      if (full) {
+        full.style.transition = 'opacity 0.18s ease';
+        full.style.opacity = '1';
+      }
+      if (coverFlightEl) {
+        coverFlightEl.style.transition = 'transform 0.2s ease';
+        setCoverFlightProgress(1);
+      }
+      if (coverWrap) {
+        coverWrap.style.transition = 'transform 0.2s ease';
+        coverWrap.style.transform = 'scale(1)';
+      }
+      if (mini) {
+        mini.style.transition = 'opacity 0.14s ease';
+        mini.style.opacity = '0';
+        setTimeout(function() {
+          mini.classList.add('hidden');
+          mini.style.transition = '';
+          mini.style.opacity = '';
+        }, 150);
+      }
+      setTimeout(function() {
+        endCoverFlight();
+        if (full) { full.style.transition = ''; full.style.opacity = ''; }
+        if (coverWrap) { coverWrap.style.transition = ''; coverWrap.style.transform = ''; }
+        playerTransitionActive = false;
+      }, 210);
+    }
+  };
+
+  self.animateCollapse = function() {
+    if (playerTransitionActive) return;
+    playerTransitionActive = true;
+    var full = document.getElementById('fullPlayer');
+    var mini = document.getElementById('miniPlayer');
+    var coverWrap = document.getElementById('playerCoverWrap');
+    if (!full) { playerTransitionActive = false; return; }
+    full.style.transition = 'none';
+    full.style.opacity = '1';
+    full.style.pointerEvents = 'none';
+    if (mini && Player.currentTrack) {
+      mini.classList.remove('hidden');
+      mini.style.transition = 'none';
+      mini.style.opacity = '0';
+    }
+    if (coverWrap) {
+      coverWrap.style.transition = 'none';
+      coverWrap.style.transform = 'scale(1)';
+    }
+    var flight = startCoverFlight();
+    if (flight) setCoverFlightProgress(1);
+    full.offsetHeight;
+    requestAnimationFrame(function() {
+      full.style.transition = 'opacity 0.24s ease';
+      full.style.opacity = '0';
+      if (flight) {
+        flight.style.transition = 'transform 0.24s ease';
+        setCoverFlightProgress(0);
+      }
+      if (coverWrap) {
+        coverWrap.style.transition = 'transform 0.24s ease';
+        coverWrap.style.transform = 'scale(0.94)';
+      }
+      if (mini) {
+        mini.style.transition = 'opacity 0.2s ease';
+        mini.style.opacity = '1';
+      }
+    });
+    setTimeout(function() {
+      endCoverFlight();
+      full.classList.add('hidden');
+      full.style.transition = '';
+      full.style.opacity = '';
+      full.style.pointerEvents = '';
+      if (coverWrap) { coverWrap.style.transition = ''; coverWrap.style.transform = ''; }
+      if (mini) { mini.style.transition = ''; mini.style.opacity = ''; }
+      document.getElementById('playerSubtitle').classList.remove('show');
+      lyricActiveIndex = -1;
+      refreshTitleScrollers();
+      playerTransitionActive = false;
+    }, 280);
+  };
+
+  self.expandPlayer = expandPlayer;
+
+  var miniDragged = false, miniSeekActive = false, miniRectCache = null, miniSeekRaf = 0, miniLastPct = 0, miniStartPct = 0, miniStartX = 0, miniStartY = 0, miniStartSeconds = 0;
+  var miniExpandGesture = false, miniExpandDy = 0, miniExpandThreshold = 120;
+  var miniExpandRaf = 0, miniExpandPendingDy = 0;
+  var miniGestureEverActive = false; // tracks whether expand gesture was ever active, to prevent accidental expandPlayer on cancel
+  var miniCoverExpandStart = null, miniTitleExpandStart = null;
+  var MINI_GESTURE_DEAD_ZONE = 10;
+  self.miniSeekDown = function(e) {
+    if (e.target.closest('#miniPlay')) return;
+    var miniEl = document.getElementById('miniPlayer');
+    if (!miniEl) return;
+    var rect = miniEl.getBoundingClientRect();
+    var safeBottom = parseFloat(getComputedStyle(miniEl).paddingBottom) || 0;
+    // Keep the iPhone home-indicator / bottom safe area outside the seek surface.
+    var deadBottom = Math.max(safeBottom + 8, 16);
+    if (e.clientY >= rect.bottom - deadBottom) return;
+    e.preventDefault();
+    miniDragged = false; miniExpandGesture = false; miniGestureEverActive = false; miniSeekActive = true;
+    miniRectCache = rect;
+    miniStartX = e.clientX;
+    miniStartY = e.clientY;
+    miniStartSeconds = Player.currentTime || 0;
+    miniExpandDy = 0;
+    miniExpandPendingDy = 0;
+    if (miniExpandRaf) { cancelAnimationFrame(miniExpandRaf); miniExpandRaf = 0; }
+    miniStartPct = (Player.currentTrack && Player.currentTrack.duration)
+      ? (Player.currentTime / Player.currentTrack.duration) * 100 : 0;
+    miniLastPct = miniStartPct;
+    // Save original (untransformed) mini cover & title rects for expandPlayer to use
+    var mc = document.getElementById('miniCover');
+    miniCoverOriginalRect = mc ? mc.getBoundingClientRect() : null;
+    var mt = document.getElementById('miniTitle');
+    miniTitleOriginalRect = mt ? mt.getBoundingClientRect() : null;
+    document.addEventListener('pointermove', onMiniSeekMove);
+    document.addEventListener('pointerup', onMiniSeekUp);
+    document.addEventListener('pointercancel', onMiniSeekUp);
+    document.addEventListener('touchcancel', onMiniSeekUp);
+  };
+  function onMiniSeekMove(e) {
+    if (!miniSeekActive || !miniRectCache) return;
+    var dy = miniStartY - e.clientY; // positive = upward
+    var dx = e.clientX - miniStartX;
+    var absX = Math.abs(dx), absY = Math.abs(dy);
+    // Lock to one gesture after a small dead zone. Without this, a vertical
+    // mini->full drag can start seeking as soon as the finger moves sideways.
+    if (!miniDragged && !miniExpandGesture) {
+      if (absX < MINI_GESTURE_DEAD_ZONE && absY < MINI_GESTURE_DEAD_ZONE) return;
+      var wantsExpand = dy > 12 && dy > absX * 1.1;
+      var wantsSeek = absX > MINI_GESTURE_DEAD_ZONE && absX > absY * 1.1;
+      if (!wantsExpand && !wantsSeek) return;
+    }
+    // Detect expand gesture: mainly vertical, upward > 12px, and not already seeking
+    if (!miniDragged && !miniExpandGesture && dy > 12 && dy > absX * 1.1) {
+      miniExpandGesture = true; miniGestureEverActive = true;
+      // Keep the gesture GPU-only: the whole mini and full player crossfade.
+      var fpSetup = document.getElementById('fullPlayer');
+      if (fpSetup) { fpSetup.style.transition = 'none'; fpSetup.style.pointerEvents = 'none'; }
+      var mCvSetup = document.getElementById('miniCover');
+      if (mCvSetup) { mCvSetup.style.transition = 'none'; }
+      var mTtlSetup = document.getElementById('miniTitle');
+      if (mTtlSetup) { mTtlSetup.style.transition = 'none'; }
+      var miniG = document.getElementById('miniPlayer');
+      if (miniG) {
+        miniG._origBg = miniG.style.background;
+        miniG.style.transition = 'none';
+      }
+    }
+    if (miniExpandGesture) {
+      // Cancel gesture when user drags back near original position (dy < 8px):
+      // restore mini player visuals and fullPlayer hidden so a simple tap remains possible.
+      if (dy < 8) {
+        miniExpandGesture = false; miniExpandDy = 0;
+        miniExpandPendingDy = 0;
+        if (miniExpandRaf) { cancelAnimationFrame(miniExpandRaf); miniExpandRaf = 0; }
+        var miniCancel = document.getElementById('miniPlayer');
+        var fpCancel = document.getElementById('fullPlayer');
+        if (fpCancel) { fpCancel.classList.add('hidden'); fpCancel.style.opacity = ''; fpCancel.style.transition = ''; fpCancel.style.pointerEvents = ''; fpCancel.style.removeProperty('--player-bg-solid-opacity'); }
+        miniCancel.style.transition = 'none';
+        miniCancel.style.opacity = '1';
+        miniCancel.style.transform = '';
+        miniCancel.style.zIndex = '';
+        if (miniCancel._origBg !== undefined) miniCancel.style.background = miniCancel._origBg;
+        var mCvCancel = document.getElementById('miniCover');
+        if (mCvCancel) { mCvCancel.style.transition = 'none'; mCvCancel.style.transform = ''; mCvCancel.style.width = ''; mCvCancel.style.height = ''; mCvCancel.style.backgroundSize = ''; mCvCancel.style.overflow = ''; mCvCancel.style.borderRadius = ''; }
+        var mTtlCancel = document.getElementById('miniTitle');
+        if (mTtlCancel) { mTtlCancel.style.transition = 'none'; mTtlCancel.style.transform = ''; }
+        var mTextCancel = document.getElementById('miniText');
+        if (mTextCancel) {
+          mTextCancel.style.overflow = '';
+          if (mTextCancel._origPos !== undefined) mTextCancel.style.position = mTextCancel._origPos;
+          if (mTextCancel._origLeft !== undefined) mTextCancel.style.left = mTextCancel._origLeft;
+          if (mTextCancel._origTop !== undefined) mTextCancel.style.top = mTextCancel._origTop;
+          if (mTextCancel._origWidth !== undefined) mTextCancel.style.width = mTextCancel._origWidth;
+        }
+        // Restore fullPlayer cover/title opacity hidden during gesture
+        var fpCoverRestore = document.getElementById('playerCover');
+        if (fpCoverRestore && fpCoverRestore._gestureOpacity !== undefined) { fpCoverRestore.style.opacity = fpCoverRestore._gestureOpacity; fpCoverRestore.style.transition = ''; }
+        var fpTitleRestore = document.getElementById('playerTrackTitle');
+        if (fpTitleRestore && fpTitleRestore._gestureOpacity !== undefined) { fpTitleRestore.style.opacity = fpTitleRestore._gestureOpacity; fpTitleRestore.style.transition = ''; }
+        return;
+      }
+      miniExpandDy = dy;
+      miniExpandPendingDy = dy;
+      if (!miniExpandRaf) {
+        miniExpandRaf = requestAnimationFrame(function() {
+          miniExpandRaf = 0;
+          applyMiniExpandProgress(miniExpandPendingDy);
+        });
+      }
+      return;
+    }
+    if (!miniDragged && absX > MINI_GESTURE_DEAD_ZONE) {
+      miniDragged = true;
+      document.getElementById('miniPlayer').classList.add('dragging');
+    }
+    if (miniDragged) {
+      cancelAnimationFrame(miniSeekRaf);
+      var deltaX = dx;
+      var dur = Player.currentTrack ? Player.currentTrack.duration : 0;
+      var deltaPct = dur && miniRectCache.width ? (deltaX / miniRectCache.width) * 100 : 0;
+      miniLastPct = Math.max(0, Math.min(100, miniStartPct + deltaPct));
+      var p = miniLastPct;
+      miniSeekRaf = requestAnimationFrame(function() {
+        document.getElementById('miniProgressFill').style.width = p + '%';
+        var mbClip = document.getElementById('miniBufferFill');
+        if (mbClip) mbClip.style.setProperty('--mini-progress-pct', p + '%');
+        document.getElementById('playerSeek').value = p;
+        var bumpEl = document.getElementById('miniBumpTime');
+        bumpEl.style.left = p + '%';
+        var now = dur ? (p / 100) * dur : 0;
+        var delta = Math.round(now - miniStartSeconds);
+        var sign = delta > 0 ? '+' : (delta < 0 ? '-' : '');
+        var absDelta = Math.abs(delta);
+        bumpEl.textContent = sign + Math.floor(absDelta / 60) + ':' + String(absDelta % 60).padStart(2, '0');
+        bumpEl.classList.toggle('behind', delta < 0);
+        bumpEl.title = fmt(now) || '0:00';
+      });
+    }
+  }
+  function applyMiniExpandProgress(dy) {
+    var prog = Math.max(0, Math.min(1, dy / miniExpandThreshold));
+    var full = document.getElementById('fullPlayer');
+    var mini = document.getElementById('miniPlayer');
+    var coverWrap = document.getElementById('playerCoverWrap');
+    if (full) {
+      full.classList.remove('hidden');
+      full.style.transition = 'none';
+      full.style.opacity = String(prog);
+      full.style.pointerEvents = 'none';
+    }
+    if (coverFlightEl || startCoverFlight()) setCoverFlightProgress(prog);
+    if (coverWrap) {
+      coverWrap.style.transition = 'none';
+      coverWrap.style.transform = 'scale(' + (0.94 + prog * 0.06) + ')';
+    }
+    if (mini && Player.currentTrack) {
+      mini.classList.remove('hidden');
+      mini.style.transition = 'none';
+      mini.style.opacity = String(Math.max(0, 1 - prog));
+    }
+  }
+  function onMiniSeekUp(e) {
+    document.removeEventListener('pointermove', onMiniSeekMove);
+    document.removeEventListener('pointerup', onMiniSeekUp);
+    document.removeEventListener('pointercancel', onMiniSeekUp);
+    document.removeEventListener('touchcancel', onMiniSeekUp);
+    if (miniExpandRaf) { cancelAnimationFrame(miniExpandRaf); miniExpandRaf = 0; }
+    miniExpandPendingDy = 0;
+    miniSeekActive = false;
+    miniRectCache = null;
+    document.getElementById('miniPlayer').classList.remove('dragging');
+    // Prevent accidental expandPlayer onclick when a gesture was ever active (canceled or spring-back)
+    if (miniGestureEverActive) {
+      document.addEventListener('click', function(ev) { ev.stopPropagation(); ev.preventDefault(); }, { once: true, capture: true });
+    }
+    if (miniExpandGesture) {
+      var miniEl = document.getElementById('miniPlayer');
+      if (miniExpandDy > miniExpandThreshold * 0.55) {
+        // Reset mini cover/title inline styles so expandPlayer can read their true native positions
+        var mCvR = document.getElementById('miniCover');
+        var mTtlR = document.getElementById('miniTitle');
+        var expandCoverStart = mCvR ? mCvR.getBoundingClientRect() : null;
+        var expandTitleStart = mTtlR ? mTtlR.getBoundingClientRect() : null;
+        if (mCvR) { mCvR.style.transition = 'none'; mCvR.style.transform = ''; mCvR.style.width = ''; mCvR.style.height = ''; mCvR.style.backgroundSize = ''; mCvR.style.overflow = ''; mCvR.style.borderRadius = ''; }
+        if (mTtlR) { mTtlR.style.transition = 'none'; mTtlR.style.transform = ''; }
+        var mTextR2 = document.getElementById('miniText');
+        if (mTextR2) {
+          mTextR2.style.overflow = '';
+          if (mTextR2._origPos !== undefined) mTextR2.style.position = mTextR2._origPos;
+          if (mTextR2._origLeft !== undefined) mTextR2.style.left = mTextR2._origLeft;
+          if (mTextR2._origTop !== undefined) mTextR2.style.top = mTextR2._origTop;
+          if (mTextR2._origWidth !== undefined) mTextR2.style.width = mTextR2._origWidth;
+        }
+        // Override savedMiniRect/savedMiniTitleRect with original (untransformed) positions
+        if (miniCoverOriginalRect && miniCoverOriginalRect.width > 0) savedMiniRect = miniCoverOriginalRect;
+        if (miniTitleOriginalRect && miniTitleOriginalRect.width > 0) savedMiniTitleRect = miniTitleOriginalRect;
+        // Clear fullPlayer inline transition/pointerEvents (keep opacity — expandPlayer will animate it)
+        var fp = document.getElementById('fullPlayer');
+        if (fp) { fp.style.transition = ''; fp.style.pointerEvents = ''; }
+        if (miniEl._origBg !== undefined) miniEl.style.background = miniEl._origBg;
+        miniEl.style.transition = 'none';
+        miniEl.style.transform = '';
+        miniEl.style.opacity = '';
+        miniEl.style.zIndex = '';
+        expandPlayer(true, expandCoverStart, expandTitleStart);
+      } else {
+        // Spring back: hide fullPlayer immediately so its opaque background (z-index 300)
+        // does not cover the mini player (z-index 200) during the spring-back animation.
+        var fp2 = document.getElementById('fullPlayer');
+        if (fp2) {
+          fp2.classList.add('hidden');
+          fp2.style.transition = ''; fp2.style.opacity = ''; fp2.style.pointerEvents = '';
+          var fpWrapRestore = document.getElementById('playerCoverWrap');
+          if (fpWrapRestore) { fpWrapRestore.style.transition = ''; fpWrapRestore.style.transform = ''; }
+          endCoverFlight();
+          // Reset inline styles on fullPlayer children written during the drag gesture
+          var fadeIds = ['playerTopBar', 'playerProgress', 'playerControls', 'playerMoreBtnWrap'];
+          fadeIds.forEach(function(id) {
+            var el2 = document.getElementById(id);
+            if (el2) { el2.style.transition = ''; el2.style.opacity = ''; }
+          });
+          // Restore fullPlayer cover/title opacity hidden during gesture
+          var fpCoverRestore2 = document.getElementById('playerCover');
+          if (fpCoverRestore2 && fpCoverRestore2._gestureOpacity !== undefined) { fpCoverRestore2.style.opacity = fpCoverRestore2._gestureOpacity; fpCoverRestore2.style.transition = ''; }
+          var fpTitleRestore2 = document.getElementById('playerTrackTitle');
+          if (fpTitleRestore2 && fpTitleRestore2._gestureOpacity !== undefined) { fpTitleRestore2.style.opacity = fpTitleRestore2._gestureOpacity; fpTitleRestore2.style.transition = ''; }
+        }
+        var mCv2 = document.getElementById('miniCover');
+        if (mCv2) { mCv2.style.transition = 'transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), border-radius 0.3s ease, width 0.3s ease, height 0.3s ease, opacity 0.25s ease'; mCv2.style.transform = ''; mCv2.style.borderRadius = ''; mCv2.style.width = ''; mCv2.style.height = ''; mCv2.style.backgroundSize = ''; mCv2.style.overflow = ''; mCv2.style.opacity = '1'; }
+        var mTtl2 = document.getElementById('miniTitle');
+        if (mTtl2) { mTtl2.style.transition = 'transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.25s ease'; mTtl2.style.transform = ''; mTtl2.style.opacity = '1'; }
+        if (miniEl._origBg !== undefined) miniEl.style.background = miniEl._origBg;
+        miniEl.style.transition = 'transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.25s ease';
+        miniEl.style.transform = '';
+        miniEl.style.opacity = '1';
+        miniEl.style.zIndex = '';
+        var mTextS = document.getElementById('miniText');
+        if (mTextS) {
+          mTextS.style.overflow = '';
+          if (mTextS._origPos !== undefined) mTextS.style.position = mTextS._origPos;
+          if (mTextS._origLeft !== undefined) mTextS.style.left = mTextS._origLeft;
+          if (mTextS._origTop !== undefined) mTextS.style.top = mTextS._origTop;
+          if (mTextS._origWidth !== undefined) mTextS.style.width = mTextS._origWidth;
+        }
+      }
+      miniExpandGesture = false; miniExpandDy = 0; miniExpandPendingDy = 0;
+    } else if (miniDragged) {
+      self.seek(miniLastPct);
+      document.addEventListener('click', function(e) { e.stopPropagation(); e.preventDefault(); }, { once: true, capture: true });
+    } else if (!miniGestureEverActive) {
+      // Only expand if no gesture was ever active (simple tap, no drag at all)
+      expandPlayer();
+    }
+    miniDragged = false;
+  }
+
+  self.logout = function() {
+    API.clearToken();
+    homeSnapshot = null;
+    homeViewMode = 'feed';
+    if (Player.stop) Player.stop();
+    var miniEl = document.getElementById('miniPlayer');
+    if (miniEl) miniEl.classList.add('hidden');
+    var fullEl = document.getElementById('fullPlayer');
+    if (fullEl) fullEl.classList.add('hidden');
+    navigate('/login');
+    toggleMenu();
+    toast('已退出');
+  };
+  var menuOpen = false, menuCloseTimer = 0;
+  self.toggleMenu = function() {
+    clearTimeout(menuCloseTimer);
+    menuOpen = !menuOpen;
+    $('#sideMenu').classList.toggle('closed', !menuOpen);
+    if (menuOpen) { updateSideMenu(); renderThemeSwitchers(); renderMenuColSlider(); renderMenuTagSlider(); renderFullZhToggle(); }
+  };
+  self.openMenu = function() {
+    clearTimeout(menuCloseTimer);
+    menuOpen = true;
+    $('#sideMenu').classList.remove('closed');
+    updateSideMenu(); renderThemeSwitchers(); renderMenuColSlider(); renderMenuTagSlider(); renderFullZhToggle();
+  };
+  self.stayMenu = function() { clearTimeout(menuCloseTimer); };
+  function closeMenuNow() {
+    if (menuCloseTimer) { clearTimeout(menuCloseTimer); menuCloseTimer = 0; }
+    menuOpen = false;
+    var side = document.getElementById('sideMenu');
+    if (side) side.classList.add('closed');
+  }
+  self.closeMenuNow = closeMenuNow;
+  self.closeMenu = function() {
+    menuCloseTimer = setTimeout(function() {
+      menuOpen = false;
+      $('#sideMenu').classList.add('closed');
+    }, 200);
+  };
+  // Any tap outside the panel closes the menu, regardless of which page layer
+  // happens to sit above the visual overlay.
+  document.addEventListener('pointerdown', function(e) {
+    if (!menuOpen) return;
+    if (e.target && e.target.closest && (e.target.closest('#menuBtn') || e.target.closest('.menu-panel'))) return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeMenuNow();
+  }, true);
+
+  function renderMenuColSlider() {
+    var wrap = document.getElementById('menuColSliderWrap');
+    if (!wrap) return;
+    var pct = ((currentCols - 1) / 7) * 100;
+    var sliderHTML = '<div class="menu-slider-label">列数</div><div class="menu-col-slider"><span class="material-symbols-rounded" style="font-size:20px">grid_view</span><input type="range" min="1" max="8" value="' + currentCols + '" style="--col-pct:' + pct + '%" oninput="this.style.setProperty(\'--col-pct\',((this.value-1)/7)*100+\'%\');window.app.setCols(this.value)"><span id="menuColLabel">' + currentCols + '</span></div>';
+    wrap.innerHTML = sliderHTML;
+  }
+
+  function renderMenuTagSlider() {
+    var wrap = document.getElementById('menuTagSliderWrap');
+    if (!wrap) return;
+    var limit = parseInt(currentTagLimit);
+    var disp = limit === 0 ? 13 : limit;
+    var pct = ((disp - 3) / 10) * 100;
+    var sliderHTML = '<div class="menu-slider-label">标签数</div><div class="menu-col-slider"><span class="material-symbols-rounded" style="font-size:20px">label</span><input type="range" min="3" max="13" value="' + disp + '" style="--col-pct:' + pct + '%" oninput="var v=parseInt(this.value);var tagVal=v===13?0:v;this.style.setProperty(\'--col-pct\',((v-3)/10)*100+\'%\');window.app.setTagLimit(tagVal)"><span id="menuTagLabel">' + (limit === 0 ? '全部' : limit) + '</span></div>';
+    wrap.innerHTML = sliderHTML;
+  }
+
+  var toastTimer;
+  function toast(msg, type) { clearTimeout(toastTimer); var el = $('#toast'); el.textContent = msg; el.className = 'show ' + (type || ''); toastTimer = setTimeout(function() { el.className = ''; }, 3000); }
+  self.toast = toast;
+
+  function idNumberToCode(num) {
+    var idCodeList = ['RJ', 'BJ', 'VJ', 'CC'];
+    var idSplitter = 1000000000000;
+    var idDigit = Math.floor(num % idSplitter);
+    var idType = Math.floor(num / idSplitter);
+    var prefix = idCodeList[idType] || 'RJ';
+    var str;
+    if (idDigit >= 1000000) { str = ('0' + idDigit).slice(-8); }
+    else { str = ('000000' + idDigit).slice(-6); }
+    return prefix + str;
+  }
+  function esc(s) { if (!s) return ''; var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+  function fmt(s) { if (!s || isNaN(s)) return ''; var m = Math.floor(s / 60); return m + ':' + String(Math.floor(s % 60)).padStart(2, '0'); }
+  function formatHours(s) { if (!s || s <= 0) return ''; var h = s / 3600; return h >= 10 ? Math.round(h) + 'h' : h.toFixed(1) + 'h'; }
+
+  initTheme(); updateSideMenu(); renderThemeSwitchers(); renderFullZhToggle();
+  if (fullChinese) startFullChinese();
+  function flushZhBeforeExit() {
+    if (fullChinese && zhPrefetchQueue.size) flushZhPrefetch();
+  }
+  window.addEventListener('pagehide', flushZhBeforeExit);
+  document.addEventListener('visibilitychange', function() {
+    if (document.visibilityState === 'hidden') flushZhBeforeExit();
+  });
+  window.addEventListener('popstate', function(e) {
+    if (fullChinese) flushZhPrefetch();
+    forceWorkRoot = !!(e.state && e.state.workRoot);
+    // Keep the previous page's scroll proximity when moving between paths of the
+    // same work, so returning to a parent folder does not jump behind the cover
+    // and hide the path browser. Do not carry home-feed scroll into a work page.
+    var fromWork = /^\/work\/\d+/.test(currentViewPath || '');
+    var toWork = /^\/work\/\d+/.test(location.pathname);
+    render(location.pathname + location.search, { restore: true, preserveScroll: fromWork && toWork });
+  });
+  var titleResizeTimer = 0;
+  window.addEventListener('resize', function() {
+    clearTimeout(titleResizeTimer);
+    titleResizeTimer = setTimeout(refreshTitleScrollers, 150);
+  });
+  // Reset ALL gesture state when page is hidden (system gesture swipes up from bottom, etc.)
+  document.addEventListener('visibilitychange', function() {
+    var miniEl = document.getElementById('miniPlayer');
+    var fp = document.getElementById('fullPlayer');
+    if (document.hidden) {
+      var fullWasOpen = !!(fp && !fp.classList.contains('hidden'));
+      var dismissWasActive = dismissActive;
+      var expandWasActive = miniExpandGesture;
+      // Unconditionally clean up — pointerup may have already fired, leaving half-done transitions
+      miniSeekActive = false;
+      miniExpandGesture = false;
+      miniExpandDy = 0;
+      miniDragged = false;
+      miniGestureEverActive = false;
+      dismissActive = false;
+      dismissMoved = false;
+      seekDragging = false;
+      cancelAnimationFrame(seekDragRaf);
+      if (dismissRaf) { cancelAnimationFrame(dismissRaf); dismissRaf = 0; }
+      if (typeof miniExpandRaf !== 'undefined' && miniExpandRaf) { cancelAnimationFrame(miniExpandRaf); miniExpandRaf = 0; }
+      document.removeEventListener('pointermove', onMiniSeekMove);
+      document.removeEventListener('pointerup', onMiniSeekUp);
+      document.removeEventListener('pointercancel', onMiniSeekUp);
+      document.removeEventListener('touchcancel', onMiniSeekUp);
+      if (miniEl) miniEl.classList.remove('dragging');
+      var seekElHidden = document.getElementById('playerSeek');
+      if (seekElHidden) seekElHidden.classList.remove('dragging');
+      // Interrupted dismiss drag: restore the full player instead of closing it.
+      if (dismissWasActive) resetDismissElements();
+      // Interrupted mini->full expand: roll back to the mini player.
+      if (expandWasActive) fullWasOpen = false;
+      if (fp) {
+        fp.style.transition = 'none';
+        fp.style.transform = '';
+        fp.style.opacity = '';
+        fp.style.pointerEvents = '';
+        fp.style.removeProperty('--player-bg-solid-opacity');
+        if (fullWasOpen) fp.classList.remove('hidden');
+        else fp.classList.add('hidden');
+      }
+      if (miniEl) {
+        miniEl.style.transition = 'none';
+        miniEl.style.opacity = '1';
+        miniEl.style.transform = '';
+        miniEl.style.zIndex = '';
+        if (miniEl._origBg !== undefined) miniEl.style.background = miniEl._origBg;
+        if (Player.currentTrack && !fullWasOpen) miniEl.classList.remove('hidden');
+      }
+    var mCv = document.getElementById('miniCover');
+    if (mCv) { mCv.style.transition = 'none'; mCv.style.transform = ''; mCv.style.width = ''; mCv.style.height = ''; mCv.style.backgroundSize = ''; mCv.style.overflow = ''; mCv.style.borderRadius = ''; mCv.style.opacity = '1'; }
+    var mTtl = document.getElementById('miniTitle');
+    if (mTtl) { mTtl.style.transition = 'none'; mTtl.style.transform = ''; mTtl.style.opacity = '1'; }
+    var mText = document.getElementById('miniText');
+    if (mText) {
+      mText.style.overflow = '';
+      if (mText._origPos !== undefined) mText.style.position = mText._origPos;
+      if (mText._origLeft !== undefined) mText.style.left = mText._origLeft;
+      if (mText._origTop !== undefined) mText.style.top = mText._origTop;
+      if (mText._origWidth !== undefined) mText.style.width = mText._origWidth;
+    }
+    var fpCover = document.getElementById('playerCover');
+    if (fpCover) { fpCover.style.transition = 'none'; fpCover.style.opacity = '1'; if (fpCover._gestureOpacity !== undefined) { fpCover.style.opacity = fpCover._gestureOpacity; } }
+    var fpTitle = document.getElementById('playerTrackTitle');
+    if (fpTitle) { fpTitle.style.transition = 'none'; fpTitle.style.opacity = '1'; fpTitle.style.transform = ''; if (fpTitle._gestureOpacity !== undefined) { fpTitle.style.opacity = fpTitle._gestureOpacity; } }
+      return;
+    }
+    // Visible again: show exactly one player surface and sync the UI with the audio element.
+    if (!Player.currentTrack) {
+      if (fp) fp.classList.add('hidden');
+      if (miniEl) miniEl.classList.add('hidden');
+      return;
+    }
+    var fullOpen = !!(fp && !fp.classList.contains('hidden'));
+    if (fp) {
+      fp.style.transition = '';
+      fp.style.transform = '';
+      fp.style.opacity = '';
+      fp.style.pointerEvents = '';
+    }
+    if (miniEl) {
+      miniEl.style.transition = '';
+      miniEl.style.opacity = '';
+      miniEl.style.transform = '';
+      miniEl.style.zIndex = '';
+    }
+    var fpCoverV = document.getElementById('playerCover');
+    if (fpCoverV) fpCoverV.style.transition = '';
+    var fpTitleV = document.getElementById('playerTrackTitle');
+    if (fpTitleV) fpTitleV.style.transition = '';
+    var mCvV = document.getElementById('miniCover');
+    if (mCvV) mCvV.style.transition = '';
+    var mTtlV = document.getElementById('miniTitle');
+    if (mTtlV) mTtlV.style.transition = '';
+    if (fullOpen) {
+      if (miniEl) miniEl.classList.add('hidden');
+      if (fp) fp.classList.remove('hidden');
+    } else {
+      if (fp) fp.classList.add('hidden');
+      if (miniEl) miniEl.classList.remove('hidden');
+    }
+    self.onPlayStateChange(Player.isPlaying);
+    var trackDur = Player.currentTrack.duration || 0;
+    self.updateProgress(trackDur ? (Player.currentTime / trackDur) * 100 : 0, Player.currentTime, trackDur);
+  });
+  self.navigate = navigate; self.render = render;
+  return self;
+})();
+window.app = App;
+App.render(location.pathname + location.search, { restore: false }).then(function() {
+  if (location.pathname === '/login' || location.pathname === '/register') return;
+  if (typeof Player.restoreSession === 'function') Player.restoreSession();
+}, function() {});

@@ -132,7 +132,7 @@ kikoeru-source/
 ├── scraper/                   # 元数据抓取
 ├── utils/                     # 工具函数
 ├── dist-new/                  # 本项目自定义前端源文件（纯 HTML/CSS/JS）
-├── dist/                      # 部署运行时前端（通常由 dist-new 同步）
+├── dist/                      # 可直接部署的运行时前端，与 dist-new 同步
 ├── translate-helper/          # 本地翻译 helper
 │   ├── server.js
 │   ├── config.json
@@ -152,7 +152,8 @@ kikoeru-source/
 
 ### 后端
 
-- Node.js 18+（本项目验证环境为新版 Node）
+- 后端 Node.js 18+；
+- translate-helper 需要 Node.js 22+（使用内置 `node:sqlite`；本项目验证环境为新版 Node）；
 - SQLite
 - FFmpeg / ffprobe
 - 可选 Docker
@@ -184,7 +185,7 @@ node app.js
 
 ### 6.2 前端
 
-前端源文件位于 `dist-new/`。部署时同步到运行时 `dist/`：
+前端源文件位于 `dist-new/`，可直接部署的运行时副本位于 `dist/`（已包含在仓库中）。修改 `dist-new/` 后重新同步：
 
 ```powershell
 robocopy .\dist-new .\dist /MIR
