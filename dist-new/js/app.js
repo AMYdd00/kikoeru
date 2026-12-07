@@ -35,13 +35,13 @@ var allWorks = [];
   var zhLoadingHoldUntil = 0;
   var zhServiceWarned = false;
   var zhLoadingHideTimer = 0;
-  var ZH_FLASH_SELECTOR = '.work-title, .work-detail-info h1, .track-title, .file-name, .folder-name, .collection-title, .tag-search-value, #pageTitle, .title-seg, #playerSubtitle, #miniSubtitle';
+  var ZH_FLASH_SELECTOR = '.work-title, .work-detail-info h1, .track-title, .file-name, .folder-name, .collection-title, #pageTitle, .title-seg, #playerSubtitle, #miniSubtitle';
   var ZH_SELECTOR = [
-    '.work-title', '.work-circle-line', '.tag-chip', '.tag',
+    '.work-title', '.work-circle-line',
     '.work-detail-info h1', '.work-detail-info .meta > a',
     '.track-title', '.file-name', '.folder-name', '.path-crumb',
-    '.collection-title', '.collection-circle', '.collection-va-chip', '.collection-tag-chip',
-    '.tag-search-value', '#pageTitle', '#playerTopTitle', '#playerTrackTitle', '#miniTitle', '.title-seg'
+    '.collection-title', '.collection-circle',
+    '#pageTitle', '#playerTopTitle', '#playerTrackTitle', '#miniTitle', '.title-seg'
   ].join(',');
 
   function zhEndpoint() {
@@ -163,7 +163,7 @@ var allWorks = [];
     var priority = 20;
     if (host && host.closest) {
       if (host.closest('.track-title')) priority = 100;
-      else if (host.closest('.work-detail-info h1, #pageTitle, #playerTopTitle, #playerTrackTitle, #miniTitle, .title-seg, #playerSubtitle, #miniSubtitle, .tag-search-value')) priority = 90;
+      else if (host.closest('.work-detail-info h1, #pageTitle, #playerTopTitle, #playerTrackTitle, #miniTitle, .title-seg, #playerSubtitle, #miniSubtitle')) priority = 90;
       else if (host.closest('.work-title, .collection-title, .folder-name, .file-name')) priority = 70;
       else if (host.closest('.work-circle-line, .collection-circle')) priority = 50;
     }
@@ -1911,7 +1911,7 @@ self.setCols = function(n) {
       translateUpdatePanel(data.job || { state: 'starting', message: '翻译已启动' });
       translatePoll();
     } catch (err) {
-      var msg2 = '无法连接翻译服务（' + endpoint + '）。请先运行 /path/to/kikoeru\\translate-helper\\start-helper.bat，并允许端口 28900。';
+      var msg2 = '无法连接翻译服务（' + endpoint + '）。请先运行 D:\\server\\kikoeru\\translate-helper\\start-helper.bat，并允许端口 28900。';
       if (err && err.message && err.message.indexOf('HTTP ') !== 0) {
         msg2 += '\n' + err.message;
       }

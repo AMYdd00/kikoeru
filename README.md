@@ -1,9 +1,9 @@
 # Kikoeru 自托管音声媒体库（定制版）
 
-一个面向 DLsite 同人音声收藏的 self-hosted 媒体库。项目基于 Kikoeru 后端，使用原生 HTML/CSS/JS 重写了前端，并额外提供本地 Gemma 全面汉化、Faster-Whisper 字幕翻译和 Windows 计划任务守护。
+一个面向 DLsite 同人音声收藏的 self-hosted 媒体库。项目基于 Kikoeru 后端，使用原生 HTML/CSS/JS 重写了前端，并额外提供本地模型全面汉化、Faster-Whisper 字幕翻译和 Windows 计划任务守护。
 
 - 仓库：<https://github.com/<your-account>/kikoeru>
-- 前端静态资源版本：`v77`
+- 前端静态资源版本：`v78`
 - 许可证：GPL-3.0
 
 ---
@@ -16,7 +16,7 @@ Kikoeru 原本是一套用于管理、检索和播放 DLsite 音声作品的自�
 - 可拖动进度条、播放缓冲/缓存分段显示；
 - 作品详情页、全局搜索、我的收藏、管理后台；
 - 本地 Faster-Whisper 字幕翻译；
-- 本地 LM Studio / Gemma 全面汉化；
+- 本地 LM Studio 全面汉化；
 - 汉化结果持久化缓存，页面关闭后仍可由服务端继续完成。
 
 所有翻译都使用本机模型，不依赖在线翻译服务。
@@ -70,8 +70,8 @@ Kikoeru 原本是一套用于管理、检索和播放 DLsite 音声作品的自�
 ### 全面汉化
 
 - 菜单开关；
-- 本地 LM Studio 的 `google/gemma-4-e2b`；
-- 翻译作品标题、社团、声优、标签、音轨名、文件名、目录名、播放器标题和字幕；
+- 本地 LM Studio 的 `hy-mt3-1.8b`；
+- 翻译作品标题、社团、音轨名、文件名、目录名、播放器标题和字幕；声优名和标签保持原文；
 - 简体化已有中文；
 - 标题/音轨优先，小批次增量更新；
 - 彩虹扫光动画、加载提示；
@@ -167,7 +167,7 @@ kikoeru-source/
 - Windows 10/11；
 - Node.js；
 - LM Studio，本地服务器默认 `http://127.0.0.1:31234/v1`；
-- 模型：`google/gemma-4-e2b`；
+- 模型：`hy-mt3-1.8b`；
 - 若使用字幕转写，还需要 `<Faster-Whisper 目录>` 和 NVIDIA GPU 环境。
 
 ---
@@ -191,7 +191,7 @@ node app.js
 robocopy .\dist-new .\dist /MIR
 ```
 
-`dist/index.html` 中静态资源带有版本号（当前 `v77`）。修改 CSS/JS 后需要同步提升 `?v=`，避免浏览器缓存旧文件。
+`dist/index.html` 中静态资源带有版本号（当前 `v78`）。修改 CSS/JS 后需要同步提升 `?v=`，避免浏览器缓存旧文件。
 
 ### 6.3 Docker
 
@@ -231,7 +231,7 @@ node install-autostart.js
 
 ### 6.5 LM Studio
 
-1. 在 LM Studio 中加载 `google/gemma-4-e2b`；
+1. 在 LM Studio 中加载 `hy-mt3-1.8b`；
 2. 启动 Local Server，OpenAI 兼容接口默认端口 `31234`；
 3. 确认：
 
@@ -244,7 +244,7 @@ Invoke-WebRequest http://127.0.0.1:31234/v1/models
 ```json
 {
   "llmBaseUrl": "http://127.0.0.1:31234/v1",
-  "llmModel": "google/gemma-4-e2b",
+  "llmModel": "hy-mt3-1.8b",
   "llmTimeoutMs": 120000,
   "zhCachePath": "./sqlite/zh-cache.sqlite3"
 }
@@ -260,10 +260,10 @@ Invoke-WebRequest http://127.0.0.1:31234/v1/models
 
 开启后：
 
-- 页面标题、作品标题、社团、声优、标签、音轨名、文件/目录名、播放器标题、字幕会逐步替换为简体中文；
+- 页面标题、作品标题、社团、音轨名、文件/目录名、播放器标题、字幕会逐步替换为简体中文；声优名和标签保留原文；
 - 标题和音轨名优先；
 - 每次只请求 6 条左右，先返回的批次立即更新；
-- 标签等低优先级内容随后处理；
+- 社团、文件等较低优先级内容随后处理；
 - 顶部显示「正在汉化…」；
 - 文本翻译完成时出现彩虹扫光动画；
 - 未完成翻译的文本不会提前显示彩虹；
@@ -273,9 +273,8 @@ Invoke-WebRequest http://127.0.0.1:31234/v1/models
 ### 翻译队列
 
 - 标题/音轨：每批最多 6 条；
-- 标签：每批最多 12 条；
-- helper 内部每批最多 6 条调用 Gemma；
-- Gemma 4 E2B 的 reasoning 通过 `reasoning_effort: "none"` 关闭，避免每条翻译先生成数百个思考 token；
+- helper 内部每批最多 6 条调用本地模型；
+- 本地翻译模型使用 LM Studio，不访问在线翻译服务；
 - 正常页面翻译优先级高于后台预翻译；
 - 离开页面时，前端把尚未处理的文本提交到 `/api/zh/prefetch`，helper 在后台低优先级继续翻译并写缓存。
 
@@ -351,7 +350,7 @@ POST /api/translate/cancel
 - 收藏页、菜单、搜索页都使用响应式布局；
 - 全面汉化使用 DOM MutationObserver + 文本任务队列，不修改 API 原始数据；
 - 标签点击仍使用原始日文值搜索，显示层汉化不影响检索；
-- 静态资源版本号统一维护在 `dist/index.html`，当前 `v77`。
+- 静态资源版本号统一维护在 `dist/index.html`，当前 `v78`。
 
 ---
 
@@ -395,7 +394,7 @@ Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
 
 ### 全面汉化没有反应
 
-1. 确认 LM Studio 已加载 `google/gemma-4-e2b`；
+1. 确认 LM Studio 已加载 `hy-mt3-1.8b`；
 2. 确认 Local Server 端口为 `31234`；
 3. 打开 `http://127.0.0.1:28900/api/zh/status`；
 4. 检查 `translate-helper` 是否在运行；
@@ -403,10 +402,10 @@ Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
 
 ### 翻译很慢
 
-- 本地 Gemma 速度取决于显卡和模型加载状态；
+- 本地模型速度取决于显卡和模型加载状态；
 - 首次请求可能需要加载模型；
 - 当前采用小批次增量翻译，先返回标题/音轨；
-- 标签等低优先级内容会稍后完成；
+- 社团、文件等低优先级内容会稍后完成；
 - 已翻译内容会从 SQLite 缓存直接返回。
 
 ### 关闭页面后翻译是否继续
