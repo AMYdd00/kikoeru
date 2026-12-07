@@ -3,7 +3,7 @@
 一个面向 DLsite 同人音声收藏的 self-hosted 媒体库。项目基于 Kikoeru 后端，使用原生 HTML/CSS/JS 重写了前端，并额外提供本地 Gemma 全面汉化、Faster-Whisper 字幕翻译和 Windows 计划任务守护。
 
 - 仓库：<https://github.com/<your-account>/kikoeru>
-- 前端静态资源版本：`v76`
+- 前端静态资源版本：`v77`
 - 许可证：GPL-3.0
 
 ---
@@ -266,6 +266,7 @@ Invoke-WebRequest http://127.0.0.1:31234/v1/models
 - 标签等低优先级内容随后处理；
 - 顶部显示「正在汉化…」；
 - 文本翻译完成时出现彩虹扫光动画；
+- 未完成翻译的文本不会提前显示彩虹；
 - 即使所有内容命中缓存，开启开关仍会显示加载与彩虹效果；
 - 关闭开关立即恢复原文。
 
@@ -274,6 +275,7 @@ Invoke-WebRequest http://127.0.0.1:31234/v1/models
 - 标题/音轨：每批最多 6 条；
 - 标签：每批最多 12 条；
 - helper 内部每批最多 6 条调用 Gemma；
+- Gemma 4 E2B 的 reasoning 通过 `reasoning_effort: "none"` 关闭，避免每条翻译先生成数百个思考 token；
 - 正常页面翻译优先级高于后台预翻译；
 - 离开页面时，前端把尚未处理的文本提交到 `/api/zh/prefetch`，helper 在后台低优先级继续翻译并写缓存。
 

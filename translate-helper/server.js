@@ -122,6 +122,7 @@ async function callLlm(messages, maxTokens) {
         temperature: 0.1,
         max_tokens: maxTokens,
         stream: false,
+        reasoning_effort: 'none',
         chat_template_kwargs: { enable_thinking: false },
       }),
       signal: AbortSignal.timeout(timeout),

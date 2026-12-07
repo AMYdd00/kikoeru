@@ -375,17 +375,6 @@ var allWorks = [];
       startFullChinese();
       scanZh(document.getElementById('app'));
       updateZhLoading();
-      setTimeout(function() {
-        updateZhLoading();
-        [document.getElementById('pageTitle'),
-         document.querySelector('.work-detail-info h1'),
-         document.querySelector('.work-title'),
-         document.querySelector('.track-title'),
-         document.querySelector('#playerTrackTitle .title-seg'),
-         document.querySelector('#miniTitle .title-seg')].forEach(function(el) {
-          if (el) zhFlash(el);
-        });
-      }, 180);
       if (currentLyric && currentLyric.length) zhPrefetchTexts(currentLyric.map(function(line) { return String(line.text || '').trim(); }));
       fetch(translateEndpoint() + '/api/zh/status').then(function(r) { return r.json(); }).then(function(s) {
         if (!s.ready) toast('LM Studio 的 Gemma 模型尚未就绪', 'error');
