@@ -20,15 +20,16 @@ Windows 计划任务：
   Kikoeru Translate Helper
 
 - 触发：当前 Windows 用户登录后 15 秒；
-- 动作：PowerShell 内联 watchdog，不依赖任何 .vbs/.ps1 watchdog 文件；
+- 动作：直接运行 node.exe watchdog.js，不使用 PowerShell，也不会生成 .ps1；
 - 每 30 秒检查 /health，helper 挂掉会自动重新拉起；
 - helper 已经在运行时不会重复启动；
-- 重新注册：双击 install-autostart.bat（Node 脚本生成任务 XML，无需落地 watchdog 脚本）；
+- 重新注册：双击 install-autostart.bat（Node 脚本生成任务 XML）；
 - 注销：双击 uninstall-autostart.bat。
 
 这样 Kikoeru 仍由 Docker 的 restart: unless-stopped 随系统启动，
 翻译 helper 跟随 Windows 用户登录启动（需要当前用户的 GPU/桌面会话）。
-不落地 watchdog 脚本也是为了避开火绒的脚本误杀。
+改用 Node watchdog 是为了避免杀毒软件把内联 PowerShell watchdog 误判为 TrojanDownloader/PS.NetLoader。
+如果杀毒软件报告 install-autostart.ps1：当前版本不会创建该文件，请先确认隔离区文件来源。
 
 查看/管理：
   schtasks /Query /TN "Kikoeru Translate Helper" /V /FO LIST

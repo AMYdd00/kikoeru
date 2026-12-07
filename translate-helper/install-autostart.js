@@ -7,7 +7,7 @@ const { execFileSync } = require('child_process');
 
 const helperDir = __dirname;
 const nodeExe = process.execPath;
-const serverJs = path.join(helperDir, 'server.js');
+const watchdogJs = path.join(helperDir, 'watchdog.js');
 const taskName = 'Kikoeru Translate Helper';
 const userId = (() => {
   try { return execFileSync('whoami.exe', { encoding: 'utf8' }).trim(); }
@@ -22,22 +22,14 @@ function xmlEscape(value) {
     .replace(/"/g, '&quot;');
 }
 
-function psQuote(value) {
-  return "'" + String(value).replace(/'/g, "''") + "'";
-}
-
-// The watchdog lives in the scheduled task's action, not in a .vbs/.ps1 file.
-// Huorong/antivirus file quarantine therefore cannot disable auto-start.
-const watchdog = "$ErrorActionPreference = 'SilentlyContinue'; while ($true) { $healthy = $false; try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:28900/health' -UseBasicParsing -TimeoutSec 2; if ($r.StatusCode -eq 200) { $healthy = $true } } catch {}; if (-not $healthy) { Start-Process -FilePath " +
-  psQuote(nodeExe) + ' -ArgumentList ' + psQuote(serverJs) + ' -WorkingDirectory ' + psQuote(helperDir) +
-  ' -WindowStyle Hidden; Start-Sleep -Seconds 5 }; Start-Sleep -Seconds 30 }';
-
-const argumentsLine = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command "' + watchdog + '"';
+// Use a normal Node watchdog task instead of an inline PowerShell loop.
+// The previous PowerShell action used Invoke-WebRequest + Start-Process, which
+// some antivirus heuristics classify as a downloader/loader.
 const xml = [
   '<?xml version="1.0" encoding="UTF-16"?>',
   '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
   '  <RegistrationInfo>',
-  '    <Description>Kikoeru translation helper. Fileless watchdog: no .vbs/.ps1 watchdog file on disk.</Description>',
+  '    <Description>Kikoeru translation helper. Node.js watchdog, no PowerShell or .ps1 file.</Description>',
   '  </RegistrationInfo>',
   '  <Triggers>',
   '    <LogonTrigger>',
@@ -63,15 +55,19 @@ const xml = [
   '    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>',
   '    <AllowStartOnDemand>true</AllowStartOnDemand>',
   '    <Enabled>true</Enabled>',
-  '    <Hidden>false</Hidden>',
+  '    <Hidden>true</Hidden>',
   '    <RunOnlyIfIdle>false</RunOnlyIfIdle>',
   '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>',
   '    <Priority>7</Priority>',
+  '    <RestartOnFailure>',
+  '      <Interval>PT1M</Interval>',
+  '      <Count>999</Count>',
+  '    </RestartOnFailure>',
   '  </Settings>',
   '  <Actions Context="Author">',
   '    <Exec>',
-  '      <Command>C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe</Command>',
-  '      <Arguments>' + xmlEscape(argumentsLine) + '</Arguments>',
+  '      <Command>' + xmlEscape(nodeExe) + '</Command>',
+  '      <Arguments>"' + xmlEscape(watchdogJs) + '"</Arguments>',
   '      <WorkingDirectory>' + xmlEscape(helperDir) + '</WorkingDirectory>',
   '    </Exec>',
   '  </Actions>',
@@ -93,7 +89,8 @@ try {
   console.log(createOut.trim());
   console.log(runOut.trim());
   console.log('Auto-start task:', taskName);
-  console.log('Action: fileless PowerShell watchdog (no watchdog file on disk)');
+  console.log('Action: Node.js watchdog (no PowerShell, no .ps1)');
+  console.log('Watchdog:', watchdogJs);
   console.log('User:', userId);
 } finally {
   try { fs.unlinkSync(xmlPath); } catch (e) {}

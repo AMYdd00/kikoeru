@@ -137,6 +137,7 @@ kikoeru-source/
 │   ├── server.js
 │   ├── config.example.json
 │   ├── install-autostart.js
+│   ├── watchdog.js
 │   └── README.txt
 ├── docker-compose.yml
 ├── Dockerfile
@@ -227,7 +228,9 @@ cd translate-helper
 node install-autostart.js
 ```
 
-计划任务名：`Kikoeru Translate Helper`。使用 fileless PowerShell watchdog，不落地 watchdog 脚本。
+计划任务名：`Kikoeru Translate Helper`。任务动作直接运行 `node.exe watchdog.js`，不依赖 PowerShell，也不会生成 `.ps1` 文件。
+
+`watchdog.js` 每 30 秒检查一次 `http://127.0.0.1:28900/health`，helper 异常退出时自动重新拉起。这样可避免杀毒软件把旧的“PowerShell + Invoke-WebRequest + Start-Process”内联 watchdog 误判为下载器/加载器。
 
 ### 6.5 LM Studio
 
