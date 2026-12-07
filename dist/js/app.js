@@ -32,6 +32,7 @@ var allWorks = [];
   var zhSubtitlePending = new Set();
   var zhSubtitleReveal = null;
   var zhSubtitlePrefetchCursor = 0;
+  var zhAnimateCached = false;
   var zhPrefetchQueue = new Set();
   var zhPrefetchTimer = 0;
   var zhScrollTimer = 0;
@@ -211,8 +212,9 @@ var allWorks = [];
     var cached = zhTextCache.get(prepared.base);
     if (cached) {
       // Reusing an already translated string (for example, the mini-player
-      // copy of a track title) should not replay the translation animation.
-      zhApplyNode(node, cached, true);
+      // copy of a track title) should not replay the animation. The exception
+      // is the initial scan when the user turns the feature on.
+      zhApplyNode(node, cached, !zhAnimateCached);
       return;
     }
     if (zhFailedTexts.has(prepared.base)) return;
@@ -480,8 +482,13 @@ var allWorks = [];
       zhFailedTexts.clear();
       zhServiceWarned = false;
       zhLoadingHoldUntil = Date.now() + 900;
-      startFullChinese();
-      scanZh(document.getElementById('app'));
+      zhAnimateCached = true;
+      try {
+        startFullChinese();
+        scanZh(document.getElementById('app'));
+      } finally {
+        zhAnimateCached = false;
+      }
       updateZhLoading();
       if (currentLyric && currentLyric.length) {
         zhSubtitlePrefetchCursor = Math.max(0, lyricActiveIndex);
