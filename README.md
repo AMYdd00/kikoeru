@@ -3,7 +3,7 @@
 一个面向 DLsite 同人音声收藏的 self-hosted 媒体库。项目基于 Kikoeru 后端，使用原生 HTML/CSS/JS 重写了前端，并额外提供本地模型全面汉化、Faster-Whisper 字幕翻译和 Windows 计划任务守护。
 
 - 仓库：<https://github.com/<your-account>/kikoeru>
-- 前端静态资源版本：`v88`
+- 前端静态资源版本：`v89`
 - 许可证：GPL-3.0
 
 ---
@@ -192,7 +192,7 @@ node app.js
 robocopy .\dist-new .\dist /MIR
 ```
 
-`dist/index.html` 中静态资源带有版本号（当前 `v88`）。修改 CSS/JS 后需要同步提升 `?v=`，避免浏览器缓存旧文件。
+`dist/index.html` 中静态资源带有版本号（当前 `v89`）。修改 CSS/JS 后需要同步提升 `?v=`，避免浏览器缓存旧文件。
 
 ### 6.3 Docker
 
@@ -293,6 +293,7 @@ Invoke-WebRequest http://127.0.0.1:31234/v1/models
 - 字幕彩虹动画缩短到约 0.36 秒，约 0.18 秒就替换译文，不影响阅读；
 - 全屏播放器使用更亮的彩虹渐变和轻微白色辉光，避免在深色背景上发黑。
 - 彩虹动画使用 forwards 填充，类名在动画结束后才移除，避免结束瞬间回到起始帧造成闪一下。
+- 彩虹类名由 animationend 事件清理，不再依赖可能早于/晚于动画的固定计时器。
 - 标题/音轨：每批最多 6 条；
 - helper 内部每批最多 6 条调用本地模型；
 - Gemma 4 E2B 通过 `reasoning_effort: "none"` 关闭思考，避免生成大量 reasoning token；
@@ -372,7 +373,7 @@ POST /api/translate/cancel
 - 收藏页、菜单、搜索页都使用响应式布局；
 - 全面汉化使用 DOM MutationObserver + 文本任务队列，不修改 API 原始数据；
 - 标签点击仍使用原始日文值搜索，显示层汉化不影响检索；
-- 静态资源版本号统一维护在 `dist/index.html`，当前 `v88`。
+- 静态资源版本号统一维护在 `dist/index.html`，当前 `v89`。
 
 ---
 

@@ -429,6 +429,10 @@ var allWorks = [];
     document.querySelectorAll('.zh-rainbow, .zh-rainbow-fast').forEach(function(el) {
       if (el._zhRainbowTimer) clearTimeout(el._zhRainbowTimer);
       el._zhRainbowTimer = 0;
+      if (el._zhRainbowEnd) {
+        el.removeEventListener('animationend', el._zhRainbowEnd);
+        el._zhRainbowEnd = null;
+      }
       el.classList.remove('zh-rainbow', 'zh-rainbow-fast');
     });
     var loadingEl = document.getElementById('zhLoading');
@@ -471,15 +475,29 @@ var allWorks = [];
 
   function zhFlash(el, fast) {
     if (!el || !fullChinese) return;
+    if (el._zhRainbowTimer) { clearTimeout(el._zhRainbowTimer); el._zhRainbowTimer = 0; }
+    if (el._zhRainbowEnd) { el.removeEventListener('animationend', el._zhRainbowEnd); el._zhRainbowEnd = null; }
     el.classList.remove('zh-rainbow', 'zh-rainbow-fast');
     void el.offsetWidth;
     el.classList.add('zh-rainbow');
     if (fast) el.classList.add('zh-rainbow-fast');
     if (el._zhRainbowTimer) clearTimeout(el._zhRainbowTimer);
-    el._zhRainbowTimer = setTimeout(function() {
-      el._zhRainbowTimer = 0;
+    function cleanup() {
+      if (el._zhRainbowTimer) { clearTimeout(el._zhRainbowTimer); el._zhRainbowTimer = 0; }
+      if (el._zhRainbowEnd) {
+        el.removeEventListener('animationend', el._zhRainbowEnd);
+        el._zhRainbowEnd = null;
+      }
       el.classList.remove('zh-rainbow', 'zh-rainbow-fast');
-    }, fast ? 380 : 910);
+    }
+    function onAnimationEnd(e) {
+      if (e.target !== el) return;
+      cleanup();
+    }
+    el._zhRainbowEnd = onAnimationEnd;
+    el.addEventListener('animationend', onAnimationEnd);
+    // Fallback only; normal cleanup happens exactly at animationend.
+    el._zhRainbowTimer = setTimeout(cleanup, fast ? 900 : 1600);
   }
 
   self.toggleFullChinese = function() {
