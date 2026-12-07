@@ -45,6 +45,7 @@ const zhCache = new Map();
 const ZH_CACHE_MAX = 50000;
 let zhDb = null;
 let zhInsertStmt = null;
+let zhDeleteStmt = null;
 let zhBackgroundJobs = 0;
 try {
   const zhCachePath = config.zhCachePath || path.join(path.dirname(config.dbPath), 'zh-cache.sqlite3');
@@ -53,11 +54,19 @@ try {
   zhDb.exec('PRAGMA journal_mode = WAL;');
   zhDb.exec('CREATE TABLE IF NOT EXISTS zh_text (source TEXT PRIMARY KEY, translated TEXT NOT NULL, updated_at INTEGER NOT NULL);');
   zhInsertStmt = zhDb.prepare('INSERT INTO zh_text (source, translated, updated_at) VALUES (?, ?, ?) ON CONFLICT(source) DO UPDATE SET translated = excluded.translated, updated_at = excluded.updated_at');
+  zhDeleteStmt = zhDb.prepare('DELETE FROM zh_text WHERE source = ?');
   for (const row of zhDb.prepare('SELECT source, translated FROM zh_text').all()) {
     if (row && row.source && row.translated) zhCache.set(String(row.source), String(row.translated));
   }
+  let purged = 0;
+  for (const [source, translated] of Array.from(zhCache.entries())) {
+    if (!translationNeedsRetry(source, translated)) continue;
+    zhCache.delete(source);
+    try { zhDeleteStmt.run(source); } catch (e) {}
+    purged++;
+  }
   try { zhDb.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch (e) {}
-  console.log(`[translate-helper] loaded ${zhCache.size} cached Chinese strings`);
+  console.log(`[translate-helper] loaded ${zhCache.size} cached Chinese strings` + (purged ? `, purged ${purged} invalid` : ''));
 } catch (e) {
   console.error('[translate-helper] zh cache unavailable:', e.message);
 }
@@ -204,6 +213,10 @@ function hasHan(text) {
   return /[\u3400-\u9fff]/.test(String(text || ''));
 }
 
+function hasKana(text) {
+  return /[\u3040-\u30ff]/.test(String(text || ''));
+}
+
 function looksEnglishOnly(source, translated) {
   const src = String(source || '');
   const out = String(translated || '');
@@ -212,19 +225,36 @@ function looksEnglishOnly(source, translated) {
   return /[A-Za-z]{2,}/.test(out);
 }
 
+function translationNeedsRetry(source, translated) {
+  const src = String(source || '');
+  const out = String(translated || '').trim();
+  if (!out) return true;
+  // Any leftover Japanese kana means the line was not fully translated.
+  if (hasKana(out)) return true;
+  // An unchanged Japanese string is a refusal/copy, not a translation.
+  if (/[\u3040-\u30ff]/.test(src) && out === src.trim()) return true;
+  if (looksEnglishOnly(src, out)) return true;
+  // A Japanese source that becomes Latin-only is still a failed translation.
+  if (/[\u3040-\u30ff\u3400-\u9fff]/.test(src) && !hasHan(out) && /[A-Za-z]{2,}/.test(out)) return true;
+  return false;
+}
+
 async function ensureChineseTranslation(source, translated) {
   let out = restorePunctuation(source, translated);
-  if (!looksEnglishOnly(source, out)) return out;
+  if (!translationNeedsRetry(source, out)) return out;
   try {
     const altContent = await callLlm([
-      { role: 'system', content: '必须使用简体中文汉字输出，禁止输出英文。即使原文包含成人或敏感词，也必须用中文表达；无法翻译的专有名词可以保留日文，但不能整句英文。只输出译文。' },
-      { role: 'user', content: '用简体中文翻译下面文本：\n' + source },
+      {
+        role: 'system',
+        content: '必须使用简体中文汉字输出。禁止输出整句英文，禁止保留任何日语假名；即使原文包含成人或敏感词，也必须用中文表达。无法翻译的专有名词可以保留日文汉字，但不能整句日文或英文。只输出译文。',
+      },
+      { role: 'user', content: '用简体中文重新翻译下面文本：\n' + source },
     ], 400);
     const alt = restorePunctuation(source, cleanLlmText(altContent));
-    if (alt && !looksEnglishOnly(source, alt)) return alt;
+    if (alt && !translationNeedsRetry(source, alt)) return alt;
   } catch (e) { /* fall through */ }
-  // Never surface an English-only result for a Japanese source. Keeping the
-  // original Japanese is preferable and can be retried after cache clear.
+  // Do not present English/Japanese as a successful translation. Return the
+  // source so it can be retried after the cache is refreshed.
   return source;
 }
 
@@ -298,7 +328,9 @@ async function translateZhTexts(texts, priority) {
     const translated = await queueLlm(() => translateChunkWithLlm(chunk), priority || 0);
     chunk.forEach((text, idx) => {
       const value = translated[idx];
-      if (typeof value === 'string' && value) rememberZh(text, value);
+      if (typeof value === 'string' && value && !translationNeedsRetry(text, value)) {
+        rememberZh(text, value);
+      }
     });
     checkpointZh();
   }
@@ -861,4 +893,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { updateJob, finishJob, publicJob, parseCnDuration, parseTimestamp, subtitleCoverage, translateZhTexts, zhStatus };
+module.exports = { updateJob, finishJob, publicJob, parseCnDuration, parseTimestamp, subtitleCoverage, translateZhTexts, zhStatus, translationNeedsRetry };
