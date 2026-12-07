@@ -88,7 +88,8 @@ function checkpointZh() {
 }
 
 const ZH_SYSTEM_PROMPT = '你是日语→简体中文翻译器。只把日语词句翻译成简体中文，不要改写、润色、总结或补充内容。' +
-  '所有日语假名和日语词都必须译出，不得保留日语原文。只输出译文，不解释，不输出 Markdown。';
+  '所有日语假名和日语词都必须译出，不得保留日语原文；如果原文已经是中文，只把繁体转成简体，不要翻译成英文或日文。' +
+  '只输出译文，不解释，不输出 Markdown。';
 let llmRunning = false;
 const llmTasks = [];
 function pumpLlm() {
@@ -214,7 +215,19 @@ function hasHan(text) {
 }
 
 function hasKana(text) {
-  return /[\u3040-\u30ff]/.test(String(text || ''));
+  // Exclude the punctuation marks ・ (U+30FB) and ー (U+30FC). Chinese
+  // subtitles commonly use them as separators/long vowels, and treating them
+  // as Japanese caused already-Simplified lines to be retried forever.
+  return /[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff]/.test(String(text || ''));
+}
+
+function looksAlreadyChinese(text) {
+  const s = String(text || '').trim();
+  if (!s || hasKana(s) || !hasHan(s)) return false;
+  if (/[，。！？；：“”‘’（）《》【】]/.test(s)) return true;
+  // Common Simplified Chinese particles and everyday characters. Japanese
+  // kanji-only lines rarely match these; kana-bearing Japanese is excluded.
+  return /[这说时么爱听觉让过还里后发实现开关门见话语声实对错样种点儿头脸眼手脚体经给为与从来去想知道能会要没很都也就的是了我你他她它们吗呢啊吧呀哦嗯哈嘿喂别再也才只把被使得着嘛啦好舒服继续该真太更最不有无]/.test(s);
 }
 
 function looksEnglishOnly(source, translated) {
@@ -232,8 +245,7 @@ function translationNeedsRetry(source, translated) {
   // Any leftover Japanese kana means the line was not fully translated.
   if (hasKana(out)) return true;
   // An unchanged Japanese string is a refusal/copy, not a translation.
-  if (/[\u3040-\u30ff]/.test(src) && out === src.trim()) return true;
-  if (looksEnglishOnly(src, out)) return true;
+  if (hasKana(src) && out === src.trim()) return true;  if (looksEnglishOnly(src, out)) return true;
   // A Japanese source that becomes Latin-only is still a failed translation.
   if (/[\u3040-\u30ff\u3400-\u9fff]/.test(src) && !hasHan(out) && /[A-Za-z]{2,}/.test(out)) return true;
   return false;
@@ -313,6 +325,9 @@ async function translateZhTexts(texts, priority) {
   for (const text of texts) {
     if (!text || seen.has(text) || zhCache.has(text)) continue;
     seen.add(text);
+    // Already-Simplified subtitle lines should not consume the model or enter
+    // the translation/retry pipeline at all.
+    if (looksAlreadyChinese(text)) continue;
     missing.push(text);
   }
   for (let i = 0; i < missing.length;) {
@@ -893,4 +908,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { updateJob, finishJob, publicJob, parseCnDuration, parseTimestamp, subtitleCoverage, translateZhTexts, zhStatus, translationNeedsRetry };
+module.exports = { updateJob, finishJob, publicJob, parseCnDuration, parseTimestamp, subtitleCoverage, translateZhTexts, zhStatus, translationNeedsRetry, looksAlreadyChinese };
