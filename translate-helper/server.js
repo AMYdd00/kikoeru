@@ -200,6 +200,34 @@ function restorePunctuation(source, translated) {
   return lead + t.trim() + trail;
 }
 
+function hasHan(text) {
+  return /[\u3400-\u9fff]/.test(String(text || ''));
+}
+
+function looksEnglishOnly(source, translated) {
+  const src = String(source || '');
+  const out = String(translated || '');
+  if (!/[\u3040-\u30ff\u3400-\u9fff]/.test(src)) return false;
+  if (hasHan(out)) return false;
+  return /[A-Za-z]{2,}/.test(out);
+}
+
+async function ensureChineseTranslation(source, translated) {
+  let out = restorePunctuation(source, translated);
+  if (!looksEnglishOnly(source, out)) return out;
+  try {
+    const altContent = await callLlm([
+      { role: 'system', content: '必须使用简体中文汉字输出，禁止输出英文。即使原文包含成人或敏感词，也必须用中文表达；无法翻译的专有名词可以保留日文，但不能整句英文。只输出译文。' },
+      { role: 'user', content: '用简体中文翻译下面文本：\n' + source },
+    ], 400);
+    const alt = restorePunctuation(source, cleanLlmText(altContent));
+    if (alt && !looksEnglishOnly(source, alt)) return alt;
+  } catch (e) { /* fall through */ }
+  // Never surface an English-only result for a Japanese source. Keeping the
+  // original Japanese is preferable and can be retried after cache clear.
+  return source;
+}
+
 function parseLlmArray(content, expected) {
   let text = String(content || '').trim();
   text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
@@ -223,7 +251,7 @@ async function translateOneWithLlm(text) {
     { role: 'system', content: ZH_SYSTEM_PROMPT },
     { role: 'user', content: '把下面文本中的日语翻译成简体中文，不要润色或增删内容：\n' + text },
   ], 300);
-  return restorePunctuation(text, cleanLlmText(content) || text) || text;
+  return ensureChineseTranslation(text, cleanLlmText(content) || text);
 }
 
 async function translateChunkWithLlm(chunk) {
@@ -236,7 +264,11 @@ async function translateChunkWithLlm(chunk) {
   ], Math.min(3600, Math.max(500, chunk.length * 100)));
   const parsed = parseLlmArray(content, chunk.length);
   if (parsed && parsed.every(Boolean)) {
-    return parsed.map((value, idx) => restorePunctuation(chunk[idx], value));
+    const out = [];
+    for (let i = 0; i < chunk.length; i++) {
+      out.push(await ensureChineseTranslation(chunk[i], parsed[i]));
+    }
+    return out;
   }
   // Small models occasionally break JSON formatting. Fall back to one item at
   // a time rather than showing a half-translated batch.

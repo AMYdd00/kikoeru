@@ -892,6 +892,11 @@ body {
 }
 @keyframes zhSpin { to { transform:rotate(360deg); } }
 @keyframes zhBreathe { 0%,100%{opacity:.65;} 50%{opacity:1;} }
+.zh-pending {
+  color:var(--text-dim) !important;
+  opacity:0.78;
+  transition:color 0.18s ease, opacity 0.18s ease;
+}
 .zh-rainbow {
   background-image:linear-gradient(100deg, #0a84ff, #bf5af2, #ff375f, #ff9f0a, #30d158, #0a84ff) !important;
   background-size:240% 100% !important;

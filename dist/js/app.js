@@ -30,6 +30,7 @@ var allWorks = [];
   var zhOriginalNodes = new Map();
   var zhFailedTexts = new Set();
   var zhSubtitlePending = new Set();
+  var zhSubtitleReveal = null;
   var zhPrefetchQueue = new Set();
   var zhPrefetchTimer = 0;
   var zhScrollTimer = 0;
@@ -121,20 +122,46 @@ var allWorks = [];
     var ext = node.__zhExt || '';
     var full = (ext && translated.slice(-ext.length).toLowerCase() === ext.toLowerCase())
       ? translated : translated + ext;
-    node.nodeValue = full;
-    node.__zhTranslated = full;
-    if (full !== node.__zhOriginal) {
-      var flashHost = node.parentElement && node.parentElement.closest
-        ? node.parentElement.closest(ZH_FLASH_SELECTOR) : null;
-      if (flashHost) zhFlash(flashHost);
-    }
+    if (node._zhApplyPending === full) return;
+    if (node._zhApplyTimer) { clearTimeout(node._zhApplyTimer); node._zhApplyTimer = 0; }
+
     var host = node.parentElement;
-    if (host && host.closest && host.closest('#playerTopTitle, #playerTrackTitle, #miniTitle')) {
-      var titleHost = host.closest('#playerTopTitle, #playerTrackTitle, #miniTitle');
+    var flashHost = host && host.closest ? host.closest(ZH_FLASH_SELECTOR) : null;
+    var titleHost = host && host.closest ? host.closest('#playerTopTitle, #playerTrackTitle, #miniTitle') : null;
+    var changed = full !== (node.__zhOriginal || node.nodeValue);
+
+    if (host) host.classList.remove('zh-pending');
+
+    function commit() {
+      if (!node.isConnected || !fullChinese) return;
+      node.nodeValue = full;
+      node.__zhTranslated = full;
+      node._zhApplyPending = '';
+      if (titleHost) {
+        var inner = titleHost.querySelector('.title-scroll-inner');
+        if (inner) inner.querySelectorAll('.title-seg[aria-hidden="true"]').forEach(function(el) { el.remove(); });
+        requestAnimationFrame(function() { refreshTitleScrollers(); });
+      }
+    }
+
+    if (!changed || !flashHost) {
+      node._zhApplyPending = '';
+      commit();
+      return;
+    }
+
+    // Play the rainbow animation on the original text first; replace the text
+    // at roughly the halfway point so the transition isn't simultaneous.
+    node._zhApplyPending = full;
+    if (titleHost) {
       var inner = titleHost.querySelector('.title-scroll-inner');
       if (inner) inner.querySelectorAll('.title-seg[aria-hidden="true"]').forEach(function(el) { el.remove(); });
-      requestAnimationFrame(function() { refreshTitleScrollers(); });
     }
+    zhFlash(flashHost);
+    node._zhApplyTimer = setTimeout(function() {
+      node._zhApplyTimer = 0;
+      commit();
+    }, 450);
   }
 
   function zhEnqueueTextNode(node) {
@@ -157,6 +184,7 @@ var allWorks = [];
       return;
     }
     if (zhFailedTexts.has(prepared.base)) return;
+    if (node.parentElement) node.parentElement.classList.add('zh-pending');
     var set = zhPending.get(prepared.base);
     if (!set) { set = new Set(); zhPending.set(prepared.base, set); }
     set.add(node);
@@ -247,6 +275,8 @@ var allWorks = [];
           if (zhTextCache.size > 3000) zhTextCache.delete(zhTextCache.keys().next().value);
         } else {
           zhFailedTexts.add(text);
+          var failedNodes = zhPending.get(text);
+          if (failedNodes) failedNodes.forEach(function(n) { if (n.parentElement) n.parentElement.classList.remove('zh-pending'); });
           zhPending.delete(text);
           zhPriority.delete(text);
         }
@@ -261,6 +291,8 @@ var allWorks = [];
       texts.forEach(function(t) {
         zhInFlight.delete(t);
         zhFailedTexts.add(t);
+        var nodes = zhPending.get(t);
+        if (nodes) nodes.forEach(function(n) { if (n.parentElement) n.parentElement.classList.remove('zh-pending'); });
         zhPending.delete(t);
         zhPriority.delete(t);
       });
@@ -340,13 +372,17 @@ var allWorks = [];
     zhPending.clear();
     zhPriority.clear();
     zhInFlight.clear();
+    zhSubtitleReveal = null;
     zhPrefetchQueue.clear();
     if (zhPrefetchTimer) { clearTimeout(zhPrefetchTimer); zhPrefetchTimer = 0; }
     zhOriginalNodes.forEach(function(original, node) {
+      if (node._zhApplyTimer) { clearTimeout(node._zhApplyTimer); node._zhApplyTimer = 0; }
+      node._zhApplyPending = '';
       if (node.isConnected) node.nodeValue = original;
       node.__zhTranslated = '';
     });
     zhOriginalNodes.clear();
+    document.querySelectorAll('.zh-pending').forEach(function(el) { el.classList.remove('zh-pending'); });
     document.querySelectorAll('.zh-rainbow').forEach(function(el) {
       if (el._zhRainbowTimer) clearTimeout(el._zhRainbowTimer);
       el._zhRainbowTimer = 0;
@@ -442,12 +478,22 @@ var allWorks = [];
       if (!currentLyric[activeIndex] || currentLyric[activeIndex].text !== text) return;
       var subEl = document.getElementById('playerSubtitle');
       var miniSubEl = document.getElementById('miniSubtitle');
-      if (subEl) { subEl.textContent = translated + prepared.ext; subEl.classList.add('show'); }
-      if (miniSubEl) { miniSubEl.textContent = translated + prepared.ext; miniSubEl.classList.add('show'); }
-      if (translated !== text) {
-        zhFlash(subEl);
-        zhFlash(miniSubEl);
+      if (translated === text) {
+        if (subEl) { subEl.textContent = translated + prepared.ext; subEl.classList.add('show'); }
+        if (miniSubEl) { miniSubEl.textContent = translated + prepared.ext; miniSubEl.classList.add('show'); }
+        return;
       }
+      // Keep the original line visible while the rainbow animation starts,
+      // then reveal the translated line at roughly the halfway point.
+      zhFlash(subEl);
+      zhFlash(miniSubEl);
+      var reveal = { index: activeIndex, text: text, translated: translated + prepared.ext, until: Date.now() + 450 };
+      zhSubtitleReveal = reveal;
+      setTimeout(function() {
+        if (zhSubtitleReveal !== reveal) return;
+        zhSubtitleReveal = null;
+        syncLyric(Player.currentTime);
+      }, 460);
     }).catch(function() {
       zhSubtitlePending.delete(text);
       zhFailedTexts.add(text);
@@ -2773,11 +2819,21 @@ var seekOpts = [5,10,15,30,60];
       zhPrefetchTexts(upcoming);
     }
     var text=active>=0?currentLyric[active].text:''; text=text.replace(/\[[\d:.,]+\]\s*/g,'').replace(/^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*/, '').trim();
-    if (text && fullChinese) text = zhSubtitleText(text, active);
-    if (text) {
+    if (zhSubtitleReveal && (zhSubtitleReveal.index !== active || zhSubtitleReveal.text !== text)) {
+      zhSubtitleReveal = null;
+    }
+    var displayText = text;
+    if (text && fullChinese) {
+      if (zhSubtitleReveal && zhSubtitleReveal.index === active && zhSubtitleReveal.text === text && Date.now() < zhSubtitleReveal.until) {
+        displayText = text;
+      } else {
+        displayText = zhSubtitleText(text, active);
+      }
+    }
+    if (displayText) {
       // Has a matched lyric line — show it
-      if (subEl){subEl.textContent=text;subEl.classList.add('show');}
-      if (miniSubEl){miniSubEl.textContent=text;miniSubEl.classList.add('show');}
+      if (subEl){subEl.textContent=displayText;subEl.classList.add('show');}
+      if (miniSubEl){miniSubEl.textContent=displayText;miniSubEl.classList.add('show');}
     } else {
       // No line matched (e.g. silence / gap) — hide to avoid empty dark background bar
       if (subEl){subEl.classList.remove('show');subEl.textContent='';}
