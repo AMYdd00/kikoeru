@@ -141,6 +141,7 @@ var allWorks = [];
 
   function zhApplyNode(node, translated, immediate) {
     if (!node || !node.isConnected) return;
+    if (node.parentElement && node.parentElement.closest && node.parentElement.closest('.title-seg[aria-hidden="true"]')) return;
     var base = node.__zhBase || '';
     var ext = node.__zhExt || '';
     var full = (ext && translated.slice(-ext.length).toLowerCase() === ext.toLowerCase())
@@ -196,6 +197,9 @@ var allWorks = [];
 
   function zhEnqueueTextNode(node) {
     if (!node || node.nodeType !== 3 || !node.isConnected) return;
+    // The marquee scroller clones .title-seg with aria-hidden. Translating the
+    // clone causes: remove clone -> refresh scroller -> clone again -> repeat.
+    if (node.parentElement && node.parentElement.closest && node.parentElement.closest('.title-seg[aria-hidden="true"]')) return;
     var raw = node.nodeValue;
     if (!raw || !raw.trim()) return;
     if (isZhUiText(node.parentElement, raw)) return;
@@ -3724,6 +3728,7 @@ var seekOpts = [5,10,15,30,60];
       duplicate.setAttribute('aria-hidden', 'true');
       inner.appendChild(duplicate);
     }
+    duplicate.classList.remove('zh-rainbow', 'zh-rainbow-fast', 'zh-pending');
     var distance = textWidth + titleMarqueeGap;
     inner.style.setProperty('--marquee-distance', distance + 'px');
     inner.style.setProperty('--marquee-duration', Math.max(8, distance / 28) + 's');
