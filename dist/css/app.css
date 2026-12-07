@@ -905,9 +905,9 @@ body {
   -webkit-text-fill-color:transparent !important;
   color:transparent !important;
   text-shadow:none !important;
-  animation:zhRainbowText 0.9s ease-out;
+  animation:zhRainbowText 0.9s ease-out forwards;
 }
-.zh-rainbow.zh-rainbow-fast { animation-duration:0.36s; }
+.zh-rainbow.zh-rainbow-fast { animation-duration:0.36s; animation-fill-mode:forwards; }
 #fullPlayer .zh-rainbow {
   background-image:linear-gradient(100deg, #5ac8fa, #d6a6ff, #ff9fc6, #ffd60a, #7dffb0, #5ac8fa) !important;
   background-size:260% 100% !important;

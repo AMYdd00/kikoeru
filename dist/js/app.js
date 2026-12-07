@@ -19,8 +19,12 @@ var allWorks = [];
   var currentViewPath = null;
   var forceWorkRoot = false; // one-shot: show /work/:id root even when smart-path is enabled
   var activeRenderSeq = 0; // ignore stale async renders after a newer navigation
-  var FULL_ZH_KEY = 'kikoeru-full-chinese';
-  var fullChinese = localStorage.getItem(FULL_ZH_KEY) === '1';
+  var FULL_ZH_KEY = 'kikoeru-full-chinese-v2';
+  var storedFullChinese = localStorage.getItem(FULL_ZH_KEY);
+  var fullChinese = storedFullChinese === '1';
+  // First visit: cache an explicit "off" choice. After that the toggle is
+  // remembered exactly like the homepage sort preference.
+  if (storedFullChinese === null) localStorage.setItem(FULL_ZH_KEY, '0');
   var zhObserver = null;
   var zhFlushTimer = 0;
   var zhPending = new Map();      // base text -> Set<Text>
@@ -475,7 +479,7 @@ var allWorks = [];
     el._zhRainbowTimer = setTimeout(function() {
       el._zhRainbowTimer = 0;
       el.classList.remove('zh-rainbow', 'zh-rainbow-fast');
-    }, fast ? 420 : 950);
+    }, fast ? 380 : 910);
   }
 
   self.toggleFullChinese = function() {
