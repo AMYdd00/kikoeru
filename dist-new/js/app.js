@@ -32,6 +32,7 @@ var allWorks = [];
   var zhSubtitlePending = new Set();
   var zhPrefetchQueue = new Set();
   var zhPrefetchTimer = 0;
+  var zhScrollTimer = 0;
   var zhLoadingHoldUntil = 0;
   var zhServiceWarned = false;
   var zhLoadingHideTimer = 0;
@@ -68,6 +69,7 @@ var allWorks = [];
       if (!prepared) return;
       var base = prepared.base;
       if (zhTextCache.has(base) || zhFailedTexts.has(base)) return;
+      if (zhPrefetchQueue.size >= 240) return;
       zhPrefetchQueue.add(base);
     });
     if (zhPrefetchQueue.size && !zhPrefetchTimer) {
@@ -155,7 +157,6 @@ var allWorks = [];
       return;
     }
     if (zhFailedTexts.has(prepared.base)) return;
-    zhPrefetchTexts([prepared.base]);
     var set = zhPending.get(prepared.base);
     if (!set) { set = new Set(); zhPending.set(prepared.base, set); }
     set.add(node);
@@ -185,6 +186,21 @@ var allWorks = [];
   function flushZhQueue() {
     zhFlushTimer = 0;
     if (!fullChinese) return;
+    // The observer may run before masonry layout is complete. Re-check the
+    // viewport here, after layout, and drop far-away nodes from this batch;
+    // scrolling will enqueue them again when they come near the viewport.
+    zhPending.forEach(function(nodes, text) {
+      var near = new Set();
+      nodes.forEach(function(node) {
+        if (node.isConnected && node.parentElement && zhNearViewport(node.parentElement)) near.add(node);
+      });
+      if (!near.size) {
+        zhPending.delete(text);
+        zhPriority.delete(text);
+      } else {
+        zhPending.set(text, near);
+      }
+    });
     applyCachedToPending();
     updateZhLoading();
     var texts = [];
@@ -192,6 +208,7 @@ var allWorks = [];
       if (!zhTextCache.has(text) && !zhInFlight.has(text) && !zhFailedTexts.has(text)) texts.push(text);
     });
     if (!texts.length) { updateZhLoading(); return; }
+    zhPrefetchTexts(texts);
     function sortInfo(text) {
       var nodes = zhPending.get(text);
       var top = 1e9, left = 1e9;
@@ -255,11 +272,32 @@ var allWorks = [];
     });
   }
 
+  function zhNearViewport(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.closest('[data-zh-skip]')) return false;
+    // Player chrome and the top bar may be hidden or transformed; always
+    // translate those because they are immediately relevant when shown.
+    if (el.closest('#topbar, #fullPlayer, #miniPlayer')) return true;
+    var rect = el.getBoundingClientRect();
+    var vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    // Translate the viewport plus at most ~1.5 screens below it. When the user
+    // scrolls, this window follows them; content far below is left untouched.
+    return rect.bottom >= -vh * 0.5 && rect.top <= vh * 1.5;
+  }
+
   function translateZhElement(el) {
-    if (!el || !el.childNodes) return;
+    if (!el || !el.childNodes || !zhNearViewport(el)) return;
     for (var i = 0; i < el.childNodes.length; i++) {
       if (el.childNodes[i].nodeType === 3) zhEnqueueTextNode(el.childNodes[i]);
     }
+  }
+
+  function scheduleZhVisibleScan() {
+    if (!fullChinese || zhScrollTimer) return;
+    zhScrollTimer = setTimeout(function() {
+      zhScrollTimer = 0;
+      scanZh(document.getElementById('content'));
+    }, 120);
   }
 
   function scanZh(root) {
@@ -821,6 +859,7 @@ self.setCols = function(n) {
     var colW = 'calc((100% - ' + (currentCols - 1) + ' * 14px) / ' + currentCols + ')';
     var testEl = document.createElement('div');
     testEl.style.cssText = 'position:absolute;visibility:hidden;width:' + colW + ';pointer-events:none;top:0;left:0;';
+    testEl.setAttribute('data-zh-skip', '1');
     container.appendChild(testEl);
 
     var row = document.createElement('div');
@@ -861,6 +900,7 @@ self.setCols = function(n) {
     var colW2 = 'calc((100% - ' + (currentCols - 1) + ' * 14px) / ' + currentCols + ')';
     var testEl = document.createElement('div');
     testEl.style.cssText = 'position:absolute;visibility:hidden;width:' + colW2 + ';pointer-events:none;top:0;left:0;';
+    testEl.setAttribute('data-zh-skip', '1');
     document.getElementById('content').appendChild(testEl);
 
     works.forEach(function(w, i) {
@@ -2708,7 +2748,7 @@ var seekOpts = [5,10,15,30,60];
             .replace(/^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*/, '')
             .trim();
         }).filter(Boolean);
-        zhPrefetchTexts(subtitleTexts);
+        zhPrefetchTexts(subtitleTexts.slice(0, 8));
       }
       syncLyric(Player.currentTime);
       // Force mini subtitle visible immediately if syncLyric already set text
@@ -2726,6 +2766,12 @@ var seekOpts = [5,10,15,30,60];
     var active=-1;
     for (var i=0;i<currentLyric.length;i++) { if (curTime>=currentLyric[i].start && curTime<(currentLyric[i].end||currentLyric[i].start+10)) { active=i; break; } }
     if (active===-1 && currentLyric.length>0 && curTime>=currentLyric[currentLyric.length-1].start) active=currentLyric.length-1;
+    if (fullChinese && active>=0) {
+      var upcoming = currentLyric.slice(active, active + 8).map(function(line) {
+        return String(line.text || '').replace(/\[[\d:.,]+\]\s*/g,'').replace(/^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*/, '').trim();
+      }).filter(Boolean);
+      zhPrefetchTexts(upcoming);
+    }
     var text=active>=0?currentLyric[active].text:''; text=text.replace(/\[[\d:.,]+\]\s*/g,'').replace(/^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*/, '').trim();
     if (text && fullChinese) text = zhSubtitleText(text, active);
     if (text) {
@@ -4538,6 +4584,8 @@ var seekOpts = [5,10,15,30,60];
 
   initTheme(); updateSideMenu(); renderThemeSwitchers(); renderFullZhToggle();
   if (fullChinese) startFullChinese();
+  document.addEventListener('scroll', scheduleZhVisibleScan, true);
+  window.addEventListener('resize', scheduleZhVisibleScan);
   function flushZhBeforeExit() {
     if (fullChinese && zhPrefetchQueue.size) flushZhPrefetch();
   }
