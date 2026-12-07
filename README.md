@@ -1,4 +1,4 @@
-# Kikoeru 自托管音声媒体库（<your-account> 定制版）
+# Kikoeru 自托管音声媒体库（定制版）
 
 一个面向 DLsite 同人音声收藏的 self-hosted 媒体库。项目基于 Kikoeru 后端，使用原生 HTML/CSS/JS 重写了前端，并额外提供本地 Gemma 全面汉化、Faster-Whisper 字幕翻译和 Windows 计划任务守护。
 
@@ -110,11 +110,11 @@ Kikoeru 原本是一套用于管理、检索和播放 DLsite 音声作品的自�
 原始音声、字幕和封面属于用户媒体文件，不应该被应用写回。Kikoeru 自身也把 AI 歌词、转码等派生数据放在 `sqlite` / `lyricFolderDir`，因此全面汉化缓存遵循同样结构：
 
 ```text
-/path/to/kikoeru\sqlite\zh-cache.sqlite3
+./sqlite/zh-cache.sqlite3
 容器内：/usr/src/kikoeru/sqlite/zh-cache.sqlite3
 ```
 
-不会写入 `<media-root>\<作品目录>`，也不会改写原始字幕文件。
+不会写入 `<你的音声库目录>\<作品目录>`，也不会改写原始字幕文件。
 
 ---
 
@@ -135,7 +135,7 @@ kikoeru-source/
 ├── dist/                      # 可直接部署的运行时前端，与 dist-new 同步
 ├── translate-helper/          # 本地翻译 helper
 │   ├── server.js
-│   ├── config.json
+│   ├── config.example.json
 │   ├── install-autostart.js
 │   └── README.txt
 ├── docker-compose.yml
@@ -168,7 +168,7 @@ kikoeru-source/
 - Node.js；
 - LM Studio，本地服务器默认 `http://127.0.0.1:31234/v1`；
 - 模型：`google/gemma-4-e2b`；
-- 若使用字幕转写，还需要 `<faster-whisper-dir>` 和 NVIDIA GPU 环境。
+- 若使用字幕转写，还需要 `<Faster-Whisper 目录>` 和 NVIDIA GPU 环境。
 
 ---
 
@@ -191,7 +191,7 @@ node app.js
 robocopy .\dist-new .\dist /MIR
 ```
 
-`dist/index.html` 中静态资源带有版本号（当前 `v76`）。修改 CSS/JS 后需要同步提升 `?v=`，避免浏览器缓存旧文件。
+`dist/index.html` 中静态资源带有版本号（当前 `v77`）。修改 CSS/JS 后需要同步提升 `?v=`，避免浏览器缓存旧文件。
 
 ### 6.3 Docker
 
@@ -239,14 +239,14 @@ node install-autostart.js
 Invoke-WebRequest http://127.0.0.1:31234/v1/models
 ```
 
-如果端口/模型不同，修改 `translate-helper/config.json`：
+首次使用先复制 `translate-helper/config.example.json` 为 `translate-helper/config.json`，再按下面修改：
 
 ```json
 {
   "llmBaseUrl": "http://127.0.0.1:31234/v1",
   "llmModel": "google/gemma-4-e2b",
   "llmTimeoutMs": 120000,
-  "zhCachePath": "/path/to/kikoeru\\sqlite\\zh-cache.sqlite3"
+  "zhCachePath": "./sqlite/zh-cache.sqlite3"
 }
 ```
 
@@ -282,7 +282,7 @@ Invoke-WebRequest http://127.0.0.1:31234/v1/models
 ### 缓存
 
 ```text
-/path/to/kikoeru\sqlite\zh-cache.sqlite3
+./sqlite/zh-cache.sqlite3
 ```
 
 表：
@@ -351,7 +351,7 @@ POST /api/translate/cancel
 - 收藏页、菜单、搜索页都使用响应式布局；
 - 全面汉化使用 DOM MutationObserver + 文本任务队列，不修改 API 原始数据；
 - 标签点击仍使用原始日文值搜索，显示层汉化不影响检索；
-- 静态资源版本号统一维护在 `dist/index.html`，当前 `v76`。
+- 静态资源版本号统一维护在 `dist/index.html`，当前 `v77`。
 
 ---
 
@@ -418,7 +418,7 @@ Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
 不会。缓存只写入：
 
 ```text
-/path/to/kikoeru\sqlite\zh-cache.sqlite3
+./sqlite/zh-cache.sqlite3
 ```
 
 ### 字幕会被改写吗

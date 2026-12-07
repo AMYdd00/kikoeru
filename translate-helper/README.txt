@@ -4,10 +4,13 @@ Kikoeru 字幕翻译 helper
 用途
 ----
 给 Kikoeru 详情页的「翻译本目录」按钮提供本机接口，调用：
-<faster-whisper-dir>\运行(GPU,低显存模式).bat
+<Faster-Whisper 目录>\运行(GPU,低显存模式).bat
 
 启动
 ----
+首次使用先复制配置文件，再填写本机路径：
+  copy config.example.json config.json
+
 手动启动（调试用）：双击 start-helper.bat，保持窗口打开。
 默认监听 0.0.0.0:28900，端口可在 config.json 修改。
 
@@ -37,8 +40,8 @@ Windows 计划任务：
 页面会自动请求：
 http://<当前页面主机名>:28900
 
-如果 Kikoeru 是通过局域网 IP 打开的（例如 http://<LAN-IP>:28888），
-手机会请求 http://<LAN-IP>:28900，需要在 Windows 防火墙放行 28900 端口。
+如果 Kikoeru 是通过局域网 IP 打开的（例如 http://<你的局域网IP>:28888），
+手机会请求 http://<你的局域网IP>:28900，需要在 Windows 防火墙放行 28900 端口。
 
 如果 helper 不在同一台机器，可在浏览器控制台设置：
 localStorage.setItem('kikoeru-translate-endpoint', 'http://机器IP:28900')
@@ -72,7 +75,7 @@ POST 返回：
 --------------
 写入 Kikoeru 的 sqlite 缓存目录，而不是每个音声作品文件夹：
 
-  /path/to/kikoeru\sqlite\zh-cache.sqlite3
+  ./sqlite/zh-cache.sqlite3
 
 容器内对应：
   /usr/src/kikoeru/sqlite/zh-cache.sqlite3
@@ -80,7 +83,7 @@ POST 返回：
 表结构：
   zh_text(source TEXT PRIMARY KEY, translated TEXT, updated_at INTEGER)
 
-这样不会改动 <media-root> 下的原始音声目录，也不会污染扫描器/文件监控。
+这样不会改动 <你的音声库目录> 下的原始音声目录，也不会污染扫描器/文件监控。
 Kikoeru 本身也把 AI 歌词等派生数据放在 sqlite（lyricFolderDir）中，遵循同样结构。
 
 页面退出后继续汉化

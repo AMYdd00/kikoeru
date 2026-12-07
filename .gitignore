@@ -138,3 +138,5 @@ graph.svg
 dist/
 dist_*/
 temp/
+# Local translation-helper configuration (contains machine paths)
+translate-helper/config.json

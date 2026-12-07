@@ -1,0 +1,17 @@
+{
+  "port": 28900,
+  "dbPath": "C:\\path\\to\\kikoeru\\sqlite\\db.sqlite3",
+  "libraryRoots": {
+    "DLsite": "D:\\path\\to\\your\\media\\library"
+  },
+  "whisperDir": "C:\\path\\to\\Faster-Whisper",
+  "batFile": "运行(GPU,低显存模式).bat",
+  "logFile": "latest.log",
+  "ffprobe": "C:\\path\\to\\ffmpeg\\bin\\ffprobe.exe",
+  "llmBaseUrl": "http://127.0.0.1:31234/v1",
+  "llmModel": "google/gemma-4-e2b",
+  "llmTimeoutMs": 120000,
+  "zhCachePath": "C:\\path\\to\\kikoeru\\sqlite\\zh-cache.sqlite3",
+  "audioExtensions": ["mp3", "wav", "flac", "m4a", "aac", "ogg", "wma", "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv"],
+  "subtitleExtensions": ["srt", "lrc", "vtt", "ass", "ssa"]
+}
