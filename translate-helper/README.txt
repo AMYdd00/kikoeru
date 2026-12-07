@@ -1,0 +1,112 @@
+Kikoeru 字幕翻译 helper
+========================
+
+用途
+----
+给 Kikoeru 详情页的「翻译本目录」按钮提供本机接口，调用：
+<faster-whisper-dir>\运行(GPU,低显存模式).bat
+
+启动
+----
+手动启动（调试用）：双击 start-helper.bat，保持窗口打开。
+默认监听 0.0.0.0:28900，端口可在 config.json 修改。
+
+自动启动（已安装）
+------------------
+Windows 计划任务：
+  Kikoeru Translate Helper
+
+- 触发：当前 Windows 用户登录后 15 秒；
+- 动作：PowerShell 内联 watchdog，不依赖任何 .vbs/.ps1 watchdog 文件；
+- 每 30 秒检查 /health，helper 挂掉会自动重新拉起；
+- helper 已经在运行时不会重复启动；
+- 重新注册：双击 install-autostart.bat（Node 脚本生成任务 XML，无需落地 watchdog 脚本）；
+- 注销：双击 uninstall-autostart.bat。
+
+这样 Kikoeru 仍由 Docker 的 restart: unless-stopped 随系统启动，
+翻译 helper 跟随 Windows 用户登录启动（需要当前用户的 GPU/桌面会话）。
+不落地 watchdog 脚本也是为了避开火绒的脚本误杀。
+
+查看/管理：
+  schtasks /Query /TN "Kikoeru Translate Helper" /V /FO LIST
+  schtasks /Run   /TN "Kikoeru Translate Helper"
+  schtasks /End   /TN "Kikoeru Translate Helper"
+
+浏览器访问
+----------
+页面会自动请求：
+http://<当前页面主机名>:28900
+
+如果 Kikoeru 是通过局域网 IP 打开的（例如 http://<LAN-IP>:28888），
+手机会请求 http://<LAN-IP>:28900，需要在 Windows 防火墙放行 28900 端口。
+
+如果 helper 不在同一台机器，可在浏览器控制台设置：
+localStorage.setItem('kikoeru-translate-endpoint', 'http://机器IP:28900')
+
+接口
+----
+GET  /health
+GET  /api/translate/status
+POST /api/translate        {"workId": 123, "folders": ["子目录", "孙目录"]}
+POST /api/translate/cancel
+
+全面汉化（本地 Gemma）
+--------------------
+菜单中的「全面汉化」会把作品标题、社团、声优、标签、音轨名和字幕
+交给本机 LM Studio 的 gemma 模型翻译成简体中文，不访问任何在线翻译服务。
+
+使用前：
+1. 在 LM Studio 中加载 google/gemma-4-e2b；
+2. 启动 LM Studio 的本地服务器（默认 31234 端口，OpenAI 兼容接口）；
+3. config.json 中的 llmBaseUrl / llmModel 保持与 LM Studio 一致。
+
+接口：
+GET  /api/zh/status
+POST /api/zh/translate    {"texts": ["夏の日", "..."]}
+POST /api/zh/prefetch     {"texts": ["...", "..."]}
+
+POST 返回：
+{"ok":true,"translations":["夏日", "..."]}
+
+翻译缓存位置
+--------------
+写入 Kikoeru 的 sqlite 缓存目录，而不是每个音声作品文件夹：
+
+  /path/to/kikoeru\sqlite\zh-cache.sqlite3
+
+容器内对应：
+  /usr/src/kikoeru/sqlite/zh-cache.sqlite3
+
+表结构：
+  zh_text(source TEXT PRIMARY KEY, translated TEXT, updated_at INTEGER)
+
+这样不会改动 <media-root> 下的原始音声目录，也不会污染扫描器/文件监控。
+Kikoeru 本身也把 AI 歌词等派生数据放在 sqlite（lyricFolderDir）中，遵循同样结构。
+
+页面退出后继续汉化
+------------------
+前端会在离开页面（SPA 导航、pagehide、切到后台）时，把本次页面中尚未处理
+的文本通过 /api/zh/prefetch 提交给 helper。helper 立即返回 202，然后在
+后台继续调用 LM Studio 翻译并逐条写入 zh-cache.sqlite3。
+因此关闭页面、切换 SPA 页面不会中断已经提交的汉化任务。
+再次进入页面时，/api/zh/translate 会直接读缓存，不再重新调用模型。
+
+字幕翻译也写入同一张文本缓存表；不会改写磁盘上的原始字幕文件。
+如果 LM Studio 端口或模型名不同，修改 config.json 中的：
+  llmBaseUrl, llmModel, llmTimeoutMs, zhCachePath
+
+行为
+----
+- 递归检查当前目录；已有 .srt/.lrc/.vtt/.ass/.ssa 时直接报错，不启动翻译。
+- 没有字幕且有音频时，启动低显存 GPU 模式。
+- 翻译进程通过隐藏的 PowerShell/cmd 控制台运行，不会弹出 cmd 窗口。
+- 进度来自 Faster-Whisper 的 latest.log：当前文件、已转录到的时间点、已探到的音频总时长。
+- 预估剩余时间会随进度更新；开始阶段显示“预计剩余计算中…”。
+- 翻译完成后，详情页会自动重新加载并关联新字幕。
+
+注意
+----
+- 自动启动是“用户登录时”而不是 Windows 内核启动时；这是为了保留当前用户的 NVIDIA/桌面会话。
+  如果机器会开机自动登录，效果等同于随系统启动。
+- 不要把 28900 端口暴露到公网。
+- 只允许翻译 config.json 中 libraryRoots 映射到的作品目录。

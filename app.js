@@ -67,6 +67,10 @@ app.use(history({
     {
       from: /^\/api\/.*$/,
       to: context => context.parsedUrl.path
+    },
+    {
+      from: /^\/work\/.*$/,
+      to: '/index.html'
     }
   ]
 }));

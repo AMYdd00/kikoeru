@@ -1,0 +1,779 @@
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { spawn, execFileSync } = require('child_process');
+const { DatabaseSync } = require('node:sqlite');
+
+const BASE = __dirname;
+const config = JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8'));
+const db = new DatabaseSync(config.dbPath);
+
+const AUDIO_EXT = new Set(config.audioExtensions.map(x => x.toLowerCase()));
+const SUB_EXT = new Set(config.subtitleExtensions.map(x => x.toLowerCase()));
+const RUNNING_STATES = new Set(['starting', 'running']);
+
+let currentJob = null;
+
+function httpError(status, code, message, extra) {
+  const err = new Error(message);
+  err.status = status;
+  err.code = code;
+  err.extra = extra || null;
+  return err;
+}
+
+function sendJson(res, status, body) {
+  const data = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(data),
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Cache-Control': 'no-store',
+  });
+  res.end(data);
+}
+
+// Local LLM translation for the UI's "全面汉化" mode. Uses LM Studio's
+// OpenAI-compatible API (gemma-4-e2b by default); no external translation
+// service is contacted. Results are cached in memory and persisted to a
+// separate SQLite cache under Kikoeru's sqlite directory.
+const zhCache = new Map();
+const ZH_CACHE_MAX = 50000;
+let zhDb = null;
+let zhInsertStmt = null;
+let zhBackgroundJobs = 0;
+try {
+  const zhCachePath = config.zhCachePath || path.join(path.dirname(config.dbPath), 'zh-cache.sqlite3');
+  fs.mkdirSync(path.dirname(zhCachePath), { recursive: true });
+  zhDb = new DatabaseSync(zhCachePath);
+  zhDb.exec('PRAGMA journal_mode = WAL;');
+  zhDb.exec('CREATE TABLE IF NOT EXISTS zh_text (source TEXT PRIMARY KEY, translated TEXT NOT NULL, updated_at INTEGER NOT NULL);');
+  zhInsertStmt = zhDb.prepare('INSERT INTO zh_text (source, translated, updated_at) VALUES (?, ?, ?) ON CONFLICT(source) DO UPDATE SET translated = excluded.translated, updated_at = excluded.updated_at');
+  for (const row of zhDb.prepare('SELECT source, translated FROM zh_text').all()) {
+    if (row && row.source && row.translated) zhCache.set(String(row.source), String(row.translated));
+  }
+  try { zhDb.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch (e) {}
+  console.log(`[translate-helper] loaded ${zhCache.size} cached Chinese strings`);
+} catch (e) {
+  console.error('[translate-helper] zh cache unavailable:', e.message);
+}
+
+function rememberZh(source, translated) {
+  if (!source || !translated) return;
+  zhCache.set(source, translated);
+  if (zhCache.size > ZH_CACHE_MAX) zhCache.delete(zhCache.keys().next().value);
+  if (zhInsertStmt) {
+    try { zhInsertStmt.run(source, translated, Date.now()); }
+    catch (e) { console.error('[translate-helper] cannot persist Chinese string:', e.message); }
+  }
+}
+
+function checkpointZh() {
+  if (!zhDb) return;
+  try { zhDb.exec('PRAGMA wal_checkpoint(PASSIVE);'); }
+  catch (e) { /* busy readers may postpone the checkpoint; data is still in WAL */ }
+}
+
+const ZH_SYSTEM_PROMPT = '你是专业的日语→简体中文翻译。把用户给出的文本翻译成自然、简洁的简体中文。' +
+  '所有日语内容都必须译成中文，不得保留日语假名；如果原文已经是中文，只转换成简体中文。' +
+  '人名、作品名、拟声词和文件扩展名保持原样。只输出译文，不解释，不输出 Markdown。';
+let llmRunning = false;
+const llmTasks = [];
+function pumpLlm() {
+  if (llmRunning) return;
+  const item = llmTasks.shift();
+  if (!item) return;
+  llmRunning = true;
+  Promise.resolve()
+    .then(item.task)
+    .then(item.resolve, item.reject)
+    .finally(function() {
+      llmRunning = false;
+      pumpLlm();
+    });
+}
+function queueLlm(task, priority) {
+  return new Promise(function(resolve, reject) {
+    llmTasks.push({ task: task, priority: priority || 0, resolve: resolve, reject: reject });
+    // UI/foreground translations (10) always run before background prefetch (1).
+    llmTasks.sort(function(a, b) { return b.priority - a.priority; });
+    pumpLlm();
+  });
+}
+
+function llmBaseUrl() {
+  return String(config.llmBaseUrl || 'http://127.0.0.1:31234/v1').replace(/\/+$/, '');
+}
+
+async function callLlm(messages, maxTokens) {
+  const timeout = Number(config.llmTimeoutMs) || 120000;
+  let res;
+  try {
+    res = await fetch(llmBaseUrl() + '/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: config.llmModel || 'google/gemma-4-e2b',
+        messages,
+        temperature: 0.1,
+        max_tokens: maxTokens,
+        stream: false,
+        chat_template_kwargs: { enable_thinking: false },
+      }),
+      signal: AbortSignal.timeout(timeout),
+    });
+  } catch (e) {
+    throw httpError(502, 'LLM_UNAVAILABLE', '无法连接 LM Studio（' + llmBaseUrl() + '）: ' + e.message);
+  }
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw httpError(502, 'LLM_ERROR', 'LM Studio 翻译失败: HTTP ' + res.status + (body ? ' ' + body.slice(0, 200) : ''));
+  }
+  const data = await res.json();
+  const content = data && data.choices && data.choices[0] && data.choices[0].message
+    ? data.choices[0].message.content : '';
+  return typeof content === 'string' ? content : '';
+}
+
+function cleanLlmText(text) {
+  let out = String(text || '').trim();
+  out = out.replace(/^```(?:json|text)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  out = out.replace(/^(?:译文|翻译|简体中文)\s*[：:]\s*/i, '').trim();
+  if ((out.startsWith('"') && out.endsWith('"')) || (out.startsWith('“') && out.endsWith('”'))) {
+    try { out = JSON.parse(out); } catch (e) { out = out.slice(1, -1); }
+  }
+  return out.trim();
+}
+
+function parseLlmArray(content, expected) {
+  let text = String(content || '').trim();
+  text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  const start = text.indexOf('[');
+  const end = text.lastIndexOf(']');
+  if (start < 0 || end <= start) return null;
+  try {
+    const arr = JSON.parse(text.slice(start, end + 1));
+    if (!Array.isArray(arr) || arr.length !== expected) return null;
+    return arr.map((item, i) => {
+      if (typeof item !== 'string' || !item.trim()) return null;
+      return cleanLlmText(item);
+    });
+  } catch (e) {
+    return null;
+  }
+}
+
+async function translateOneWithLlm(text) {
+  const content = await callLlm([
+    { role: 'system', content: ZH_SYSTEM_PROMPT },
+    { role: 'user', content: '把下面的文本翻译成简体中文，只输出译文：\n' + text },
+  ], 300);
+  return cleanLlmText(content) || text;
+}
+
+async function translateChunkWithLlm(chunk) {
+  const content = await callLlm([
+    { role: 'system', content: ZH_SYSTEM_PROMPT },
+    {
+      role: 'user',
+      content: '将以下 JSON 数组中的每一项翻译成简体中文。只返回同样长度的 JSON 字符串数组，不要 Markdown，不要解释：\n' + JSON.stringify(chunk),
+    },
+  ], Math.min(3600, Math.max(500, chunk.length * 100)));
+  const parsed = parseLlmArray(content, chunk.length);
+  if (parsed && parsed.every(Boolean)) return parsed;
+  // Small models occasionally break JSON formatting. Fall back to one item at
+  // a time rather than showing a half-translated batch.
+  const out = [];
+  for (const text of chunk) out.push(await translateOneWithLlm(text));
+  return out;
+}
+
+async function translateZhTexts(texts, priority) {
+  const missing = [];
+  const seen = new Set();
+  for (const text of texts) {
+    if (!text || seen.has(text) || zhCache.has(text)) continue;
+    seen.add(text);
+    missing.push(text);
+  }
+  for (let i = 0; i < missing.length;) {
+    const chunk = [];
+    let chars = 0;
+    while (i < missing.length && chunk.length < 6) {
+      const next = missing[i];
+      if (chunk.length && chars + next.length > 6000) break;
+      chunk.push(next);
+      chars += next.length;
+      i++;
+    }
+    const translated = await queueLlm(() => translateChunkWithLlm(chunk), priority || 0);
+    chunk.forEach((text, idx) => {
+      const value = translated[idx];
+      if (typeof value === 'string' && value) rememberZh(text, value);
+    });
+    checkpointZh();
+  }
+  return texts.map(t => zhCache.get(t) || t);
+}
+
+async function zhStatus() {
+  let ready = false, error = '', models = [];
+  try {
+    const res = await fetch(llmBaseUrl() + '/models', { signal: AbortSignal.timeout(3000) });
+    if (!res.ok) error = 'HTTP ' + res.status;
+    else {
+      const data = await res.json();
+      models = (data.data || []).map(m => m.id);
+      const model = config.llmModel || 'google/gemma-4-e2b';
+      ready = models.indexOf(model) !== -1;
+    }
+  } catch (e) {
+    error = e.message;
+  }
+  return {
+    ready,
+    model: config.llmModel || 'google/gemma-4-e2b',
+    models,
+    error,
+    cacheCount: zhCache.size,
+    cachePath: config.zhCachePath || '',
+    backgroundJobs: zhBackgroundJobs,
+  };
+}
+
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    let size = 0;
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > 1024 * 1024) { reject(httpError(413, 'TOO_LARGE', '请求过大')); req.destroy(); return; }
+      raw += chunk;
+    });
+    req.on('end', () => {
+      if (!raw) return resolve({});
+      try { resolve(JSON.parse(raw)); } catch (e) { reject(httpError(400, 'BAD_JSON', '请求格式错误')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function extOf(file) {
+  return path.extname(file).slice(1).toLowerCase();
+}
+
+function walk(dir) {
+  const files = [];
+  const stack = [dir];
+  while (stack.length) {
+    const d = stack.pop();
+    let entries;
+    try { entries = fs.readdirSync(d, { withFileTypes: true }); }
+    catch (e) { throw httpError(500, 'READ_FAILED', '读取目录失败: ' + e.message); }
+    for (const entry of entries) {
+      const full = path.join(d, entry.name);
+      if (entry.isDirectory()) stack.push(full);
+      else if (entry.isFile()) files.push(full);
+    }
+  }
+  files.sort((a, b) => a.localeCompare(b, 'zh-CN', { numeric: true }));
+  return files;
+}
+
+function resolveWorkFolder(workId, folders) {
+  const id = Number(workId);
+  if (!Number.isInteger(id) || id <= 0) throw httpError(400, 'BAD_WORK', '作品 ID 无效');
+  if (!Array.isArray(folders)) throw httpError(400, 'BAD_PATH', '目录参数无效');
+  const row = db.prepare('SELECT dir, root_folder FROM t_work WHERE id = ?').get(id);
+  if (!row) throw httpError(404, 'WORK_NOT_FOUND', '作品不存在');
+  const root = config.libraryRoots[row.root_folder];
+  if (!root) throw httpError(500, 'ROOT_NOT_MAPPED', '没有配置根目录映射: ' + row.root_folder);
+  const base = path.resolve(root, row.dir);
+  let target = base;
+  for (const raw of folders) {
+    if (typeof raw !== 'string' || !raw || raw === '.' || raw === '..' || /[\\/]/.test(raw) || raw.includes('\0')) {
+      throw httpError(400, 'BAD_PATH', '目录名无效');
+    }
+    target = path.join(target, raw);
+  }
+  if (target !== base && !target.startsWith(base + path.sep)) throw httpError(400, 'BAD_PATH', '目录超出作品范围');
+  let stat;
+  try { stat = fs.statSync(target); } catch (e) { throw httpError(404, 'FOLDER_NOT_FOUND', '目录不存在'); }
+  if (!stat.isDirectory()) throw httpError(400, 'NOT_FOLDER', '目标不是目录');
+  return { folder: target, workDir: row.dir, rootFolder: row.root_folder };
+}
+
+function probeDuration(file) {
+  return new Promise(resolve => {
+    let done = false;
+    const finish = value => { if (!done) { done = true; resolve(value); } };
+    let child;
+    try {
+      child = spawn(config.ffprobe, [
+        '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', file,
+      ], { windowsHide: true });
+    } catch (e) { finish(null); return; }
+    let out = '';
+    child.stdout.on('data', d => { out += d.toString(); });
+    child.on('error', () => finish(null));
+    child.on('close', () => {
+      const n = Number(String(out).trim());
+      finish(Number.isFinite(n) && n > 0 ? n : null);
+    });
+    setTimeout(() => { try { child.kill(); } catch (e) {} finish(null); }, 10000).unref();
+  });
+}
+
+function parseLogTime(line) {
+  const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}),\d+/.exec(line);
+  if (!m) return null;
+  return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime();
+}
+
+function parseCnDuration(text) {
+  const s = String(text || '').trim();
+  const h = /(\d+)\s*小时/.exec(s);
+  const m = /(\d+)\s*分/.exec(s);
+  const sec = /([\d.]+)\s*秒/.exec(s);
+  let total = 0;
+  if (h) total += +h[1] * 3600;
+  if (m) total += +m[1] * 60;
+  if (sec) total += +sec[1];
+  return total > 0 ? total : null;
+}
+
+function parseTimestamp(text) {
+  // [mm:ss.xx --> mm:ss.xx] or [h:mm:ss.xx --> ...]
+  const m = /\[(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)\s*-->\s*(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)\]/.exec(text);
+  if (!m) return null;
+  const end = (+(m[4] || 0)) * 3600 + (+m[5]) * 60 + (+m[6]);
+  return Number.isFinite(end) ? end : null;
+}
+
+function jobElapsed(job) {
+  return Math.max(0, ((job.finishedAt || Date.now()) - job.startedAt) / 1000);
+}
+
+function refreshDurations(job) {
+  job.totalSeconds = job.files.reduce((sum, f) => sum + (job.durations.get(f) || 0), 0);
+}
+
+function probeAllDurations(job) {
+  let index = 0;
+  const worker = () => {
+    if (index >= job.files.length) return;
+    const file = job.files[index++];
+    probeDuration(file).then(seconds => {
+      if (seconds) {
+        job.durations.set(file, seconds);
+        refreshDurations(job);
+      }
+      worker();
+    });
+  };
+  for (let i = 0; i < 3; i++) worker();
+}
+
+function subtitleCoverage(files, audioFiles) {
+  const subtitles = files.filter(f => SUB_EXT.has(extOf(f)));
+  const covered = new Set();
+  for (const sub of subtitles) {
+    const subName = path.basename(sub).toLowerCase().replace(/\.(srt|lrc|vtt|ass|ssa)$/i, '');
+    const extMatch = subName.match(/\.([a-z0-9]+)$/);
+    const mediaExt = extMatch && AUDIO_EXT.has(extMatch[1]) ? extMatch[1] : '';
+    for (const audio of audioFiles) {
+      const audioName = path.basename(audio).toLowerCase();
+      const audioBase = audioName.replace(/\.[^.]+$/, '');
+      if (mediaExt) {
+        if (audioName === subName) covered.add(audio);
+      } else if (audioBase === subName) {
+        covered.add(audio);
+      }
+    }
+  }
+  return { subtitles, covered: covered.size, total: audioFiles.length };
+}
+
+function runningInferProcesses() {
+  try {
+    const out = execFileSync('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+      'Get-Process infer -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }',
+    ], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+    return out.trim().split(/\s+/).filter(Boolean).map(Number).filter(n => Number.isInteger(n) && n > 0);
+  } catch (e) {
+    return [];
+  }
+}
+
+function startJob(workId, folderInfo) {
+  if (currentJob && RUNNING_STATES.has(currentJob.state)) {
+    throw httpError(409, 'BUSY', '已有翻译任务正在进行', publicJob(currentJob));
+  }
+  const orphanPids = runningInferProcesses();
+  if (orphanPids.length) {
+    throw httpError(409, 'BUSY', '后台已有翻译进程正在运行，请等待完成', { pids: orphanPids });
+  }
+  const files = walk(folderInfo.folder);
+  const audioFiles = files.filter(f => AUDIO_EXT.has(extOf(f)));
+  if (!audioFiles.length) throw httpError(400, 'NO_AUDIO', '该目录没有可翻译的音频文件');
+  const coverage = subtitleCoverage(files, audioFiles);
+  if (coverage.subtitles.length && coverage.covered >= coverage.total) {
+    throw httpError(409, 'HAS_SUBTITLE', '该目录已有字幕文件，无需翻译', {
+      files: coverage.subtitles.map(f => path.relative(folderInfo.folder, f)).slice(0, 20),
+      total: coverage.subtitles.length,
+    });
+  }
+  const partialNote = coverage.covered > 0
+    ? `已有 ${coverage.covered}/${coverage.total} 个字幕，补译 ${coverage.total - coverage.covered} 个`
+    : '';
+
+  const job = {
+    id: Date.now().toString(36),
+    workId: Number(workId),
+    workDir: folderInfo.workDir,
+    folder: folderInfo.folder,
+    state: 'starting',
+    startedAt: Date.now(),
+    finishedAt: null,
+    files: audioFiles,
+    durations: new Map(),
+    totalSeconds: 0,
+    outputs: [],
+    currentIndex: 0,
+    filesTotal: audioFiles.length,
+    currentFile: '',
+    currentEnd: 0,
+    currentDuration: 0,
+    completedFiles: new Set(),
+    translateStartedAt: 0,
+    rateStartedAt: 0,
+    rateStartProcessed: 0,
+    progress: 0,
+    etaSeconds: null,
+    partialNote,
+    message: '正在启动翻译进程…',
+    error: '',
+    child: null,
+    timer: null,
+    logPath: path.join(config.whisperDir, config.logFile),
+  };
+
+  currentJob = job;
+  probeAllDurations(job);
+
+  const batPath = path.join(config.whisperDir, config.batFile);
+  // Run the batch in a hidden cmd console through a hidden PowerShell launcher.
+  // Keeping a real console is important: the bundled Python prints UTF-8 text and
+  // fails with a GBK UnicodeEncodeError when its stdout has no console at all.
+  const psExe = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const cmdArg = 'call "' + batPath + '" "' + folderInfo.folder + '" < NUL';
+  const psQuote = value => "'" + String(value).replace(/'/g, "''") + "'";
+  const psCommand = "$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/d','/s','/c'," +
+    psQuote(cmdArg) + ' -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode';
+  try {
+    job.child = spawn(psExe, [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
+      '-ExecutionPolicy', 'Bypass', '-Command', psCommand,
+    ], {
+      cwd: config.whisperDir,
+      detached: false,
+      stdio: 'ignore',
+      windowsHide: false,
+      env: Object.assign({}, process.env, { PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }),
+    });
+  } catch (e) {
+    job.state = 'error';
+    job.error = '无法启动翻译进程: ' + e.message;
+    job.message = job.error;
+    return job;
+  }
+
+  job.child.on('error', err => {
+    job.error = '翻译进程启动失败: ' + err.message;
+    finishJob(job, -1);
+  });
+  job.child.on('exit', code => finishJob(job, code));
+  job.timer = setInterval(() => updateJob(job), 1000);
+  updateJob(job);
+  return job;
+}
+
+function readRelevantLog(job) {
+  if (!fs.existsSync(job.logPath)) return '';
+  let text = '';
+  try { text = fs.readFileSync(job.logPath, 'utf8'); } catch (e) { return ''; }
+  const lines = text.split(/\r?\n/);
+  const threshold = job.startedAt - 5000;
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const t = parseLogTime(lines[i]);
+    if (t !== null && t >= threshold) { start = i; break; }
+  }
+  if (start < 0) return '';
+  return lines.slice(start).join('\n');
+}
+
+function updateJob(job) {
+  if (!job || job.state === 'done' || job.state === 'cancelled') return;
+  const text = readRelevantLog(job);
+
+  const found = [...text.matchAll(/找到\s*(\d+)\s*个文件待处理/g)];
+  if (found.length) job.filesTotal = Number(found[found.length - 1][1]) || job.files.length;
+
+  const translations = [...text.matchAll(/正在翻译（(\d+)\/(\d+)）：(.+)/g)];
+  const lastTranslation = translations[translations.length - 1];
+  if (lastTranslation) {
+    const file = lastTranslation[3].trim();
+    if (job.currentFile && file !== job.currentFile) {
+      // New file: commit the previous file's full duration once, and reset the
+      // within-file cursor. Without this reset the previous file's last segment
+      // was briefly counted against the new file, making progress/ETA jump.
+      job.completedFiles.add(job.currentFile);
+      job.currentEnd = 0;
+      job.currentDuration = job.durations.get(file) || 0;
+    }
+    job.currentIndex = Number(lastTranslation[1]);
+    job.filesTotal = Number(lastTranslation[2]) || job.filesTotal;
+    job.currentFile = file;
+    job.message = `正在翻译 ${job.currentIndex}/${job.filesTotal}` + (job.partialNote ? ' · ' + job.partialNote : '');
+    if (!job.translateStartedAt) job.translateStartedAt = Date.now();
+  } else if (/正在加载Whisper模型|正在初始化/.test(text)) {
+    job.state = 'running';
+    job.message = '正在加载 Whisper 模型…';
+  }
+
+  let tail = text;
+  if (lastTranslation) {
+    const marker = text.lastIndexOf('正在翻译（');
+    if (marker >= 0) tail = text.slice(marker);
+  }
+
+  const durationMatches = [...tail.matchAll(/时长：([^\r\n→]+)/g)];
+  if (durationMatches.length) {
+    job.currentDuration = parseCnDuration(durationMatches[durationMatches.length - 1][1]) || job.currentDuration;
+  }
+
+  const segments = [...tail.matchAll(/\[(?:\d+:)?\d+:\d+(?:\.\d+)?\s*-->\s*(?:\d+:)?\d+:\d+(?:\.\d+)?\]/g)];
+  if (segments.length) {
+    const end = parseTimestamp(segments[segments.length - 1][0]);
+    if (end !== null) job.currentEnd = end;
+  }
+
+  const knownDuration = job.currentDuration || (job.currentFile ? job.durations.get(job.currentFile) : 0) || 0;
+  const currentFraction = knownDuration > 0 ? Math.min(Math.max(job.currentEnd / knownDuration, 0), 1) : 0;
+
+  let progress = 0;
+  if (job.totalSeconds > 0) {
+    let doneSeconds = 0;
+    for (const file of job.completedFiles) doneSeconds += job.durations.get(file) || 0;
+    progress = (doneSeconds + currentFraction * knownDuration) / job.totalSeconds;
+  } else if (job.currentIndex > 0 && job.filesTotal > 0) {
+    progress = ((job.currentIndex - 1) + currentFraction) / job.filesTotal;
+  }
+  progress = Math.min(Math.max(progress, 0), 0.99);
+  // Progress must never go backwards, otherwise the ETA jumps around.
+  job.progress = Math.max(job.progress || 0, progress);
+
+  const now = Date.now();
+  const processed = job.progress * job.totalSeconds;
+  if (job.totalSeconds > 0 && processed > 1) {
+    if (!job.rateStartedAt) {
+      job.rateStartedAt = now;
+      job.rateStartProcessed = processed;
+    }
+    const rateElapsed = (now - job.rateStartedAt) / 1000;
+    if (rateElapsed >= 8 && processed > job.rateStartProcessed) {
+      const rate = (processed - job.rateStartProcessed) / rateElapsed;
+      if (rate > 0.01 && job.progress >= 0.03 && job.progress < 0.99) {
+        const rawEta = (job.totalSeconds - processed) / rate;
+        if (rawEta > 0 && rawEta < 12 * 3600) {
+          if (job.etaSeconds == null) {
+            job.etaSeconds = rawEta;
+          } else {
+            // Smooth out rate changes and file-boundary jumps; a ±12% (min 8s)
+            // change per update avoids the "3 minutes -> 1 minute" oscillation.
+            const maxDelta = Math.max(8, job.etaSeconds * 0.12);
+            const next = job.etaSeconds * 0.8 + rawEta * 0.2;
+            job.etaSeconds = Math.min(job.etaSeconds + maxDelta, Math.max(job.etaSeconds - maxDelta, next));
+          }
+        }
+      }
+    }
+  }
+
+  if (/未找到要翻译的文件/.test(text)) job.error = job.error || '没有找到可翻译的音频文件';
+  if (/字幕已存在/.test(text)) job.error = job.error || '目录中已存在字幕文件';
+  const err = /(?:UnicodeEncodeError|Traceback \(most recent call last\)|\[PYI-\d+:ERROR\][^\r\n]*)/.exec(text);
+  if (err) job.error = job.error || err[0];
+  if (job.error) {
+    job.message = job.error;
+    // Keep the job marked as running until the child exits. A log line may be
+    // from a transient phase, and the batch process itself must finish/clean up.
+    if (!job.child) job.state = 'error';
+  } else if (job.state === 'starting' && job.currentIndex === 0) {
+    job.message = job.message === '正在启动翻译进程…' ? '等待翻译进程输出…' : job.message;
+  } else {
+    job.state = 'running';
+  }
+}
+
+function finishJob(job, code) {
+  if (!job || job.state === 'cancelled' || job.finishedAt) return;
+  if (job.timer) { clearInterval(job.timer); job.timer = null; }
+  job.finishedAt = Date.now();
+  updateJob(job);
+  const all = walk(job.folder);
+  job.outputs = all
+    .filter(f => SUB_EXT.has(extOf(f)))
+    .map(f => path.relative(job.folder, f));
+  job.exitCode = code;
+  const coverage = subtitleCoverage(all, job.files);
+  job.coverage = { covered: coverage.covered, total: coverage.total };
+
+  // Some Faster-Whisper builds crash in their shutdown path (commonly
+  // 0xC0000409 / 3221226505) *after* writing every subtitle. Treat a fully
+  // covered folder as success instead of showing a false error.
+  if (coverage.total > 0 && coverage.covered >= coverage.total) {
+    job.state = 'done';
+    job.progress = 1;
+    job.etaSeconds = 0;
+    job.error = '';
+    job.message = `翻译完成，已生成 ${job.outputs.length} 个字幕`;
+    return;
+  }
+
+  if (job.error) {
+    job.state = 'error';
+    job.progress = Math.min(job.progress, 0.99);
+    job.message = job.error;
+    return;
+  }
+  if (code === 0) {
+    job.state = 'error';
+    job.message = job.outputs.length
+      ? `翻译进程已结束，但字幕不完整（${coverage.covered}/${coverage.total}）`
+      : '翻译进程已结束，但没有生成字幕';
+  } else {
+    job.state = 'error';
+    job.message = `翻译进程退出（代码 ${code}）` +
+      (coverage.covered ? `，字幕不完整（${coverage.covered}/${coverage.total}）` : '');
+  }
+}
+
+function publicJob(job) {
+  if (!job) return { state: 'idle' };
+  return {
+    id: job.id,
+    state: job.state,
+    workId: job.workId,
+    workDir: job.workDir,
+    folder: path.basename(job.folder),
+    filesTotal: job.filesTotal,
+    currentIndex: job.currentIndex,
+    currentFile: job.currentFile ? path.basename(job.currentFile) : '',
+    progress: Math.round(job.progress * 1000) / 1000,
+    percent: Math.round(job.progress * 100),
+    etaSeconds: job.etaSeconds == null ? null : Math.max(0, Math.round(job.etaSeconds / 5) * 5),
+    elapsedSeconds: Math.round(jobElapsed(job)),
+    processedSeconds: Math.round(job.currentEnd),
+    totalSeconds: Math.round(job.totalSeconds),
+    message: job.message,
+    error: job.error,
+    outputs: job.outputs,
+    exitCode: job.exitCode == null ? null : job.exitCode,
+    coverage: job.coverage || null,
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+  };
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+    });
+    return res.end();
+  }
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    if (req.method === 'GET' && url.pathname === '/health') {
+      return sendJson(res, 200, { ok: true, service: 'kikoeru-translate-helper', version: '1.0' });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/translate/status') {
+      return sendJson(res, 200, publicJob(currentJob));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/zh/status') {
+      return sendJson(res, 200, await zhStatus());
+    }
+    if (req.method === 'POST' && url.pathname === '/api/zh/prefetch') {
+      const body = await readJson(req);
+      const texts = Array.isArray(body.texts) ? body.texts : [];
+      if (!texts.length) return sendJson(res, 202, { ok: true, queued: 0, cached: zhCache.size });
+      if (texts.length > 500) throw httpError(400, 'TOO_MANY', '一次最多预翻译 500 条文本');
+      const clean = texts.map(t => String(t == null ? '' : t).slice(0, 2000));
+      zhBackgroundJobs++;
+      translateZhTexts(clean, 1).catch(e => {
+        console.error('[translate-helper] prefetch failed:', e.message);
+      }).finally(() => { zhBackgroundJobs = Math.max(0, zhBackgroundJobs - 1); });
+      return sendJson(res, 202, { ok: true, queued: clean.length, cached: zhCache.size });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/zh/translate') {
+      const body = await readJson(req);
+      const texts = Array.isArray(body.texts) ? body.texts : [];
+      if (!texts.length) return sendJson(res, 200, { ok: true, translations: [] });
+      if (texts.length > 80) throw httpError(400, 'TOO_MANY', '一次最多翻译 80 条文本');
+      const clean = texts.map(t => String(t == null ? '' : t).slice(0, 2000));
+      const translations = await translateZhTexts(clean, 10);
+      return sendJson(res, 200, { ok: true, translations });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/translate') {
+      const body = await readJson(req);
+      const folders = Array.isArray(body.folders) ? body.folders : [];
+      const folderInfo = resolveWorkFolder(body.workId, folders);
+      const job = startJob(body.workId, folderInfo);
+      return sendJson(res, 202, { ok: true, job: publicJob(job) });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/translate/cancel') {
+      if (!currentJob || !RUNNING_STATES.has(currentJob.state)) {
+        throw httpError(400, 'NOT_RUNNING', '当前没有正在运行的翻译任务');
+      }
+      const job = currentJob;
+      job.state = 'cancelled';
+      job.finishedAt = Date.now();
+      job.etaSeconds = null;
+      job.message = '已取消翻译';
+      if (job.timer) { clearInterval(job.timer); job.timer = null; }
+      if (job.child && job.child.pid) {
+        try { spawn('taskkill', ['/pid', String(job.child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch (e) {}
+      }
+      return sendJson(res, 200, { ok: true, job: publicJob(job) });
+    }
+    if (req.method === 'GET' && url.pathname === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Kikoeru translate helper is running.\nPOST /api/translate {workId, folders}\nPOST /api/zh/translate {texts}\nPOST /api/zh/prefetch {texts}\nGET /api/zh/status\nGET /api/translate/status\n');
+    }
+    return sendJson(res, 404, { error: 'Not found' });
+  } catch (err) {
+    const status = err.status || 500;
+    return sendJson(res, status, {
+      error: err.message || '服务器错误',
+      code: err.code || 'ERROR',
+      ...(err.extra || {}),
+    });
+  }
+});
+
+if (require.main === module) {
+  server.listen(config.port, '0.0.0.0', () => {
+    console.log(`[translate-helper] listening on http://0.0.0.0:${config.port}`);
+  });
+}
+
+module.exports = { updateJob, finishJob, publicJob, parseCnDuration, parseTimestamp, subtitleCoverage, translateZhTexts, zhStatus };
