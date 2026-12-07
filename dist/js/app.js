@@ -164,10 +164,18 @@ var allWorks = [];
     }, 450);
   }
 
+  function isZhUiText(el, text) {
+    if (!el || el.id !== 'pageTitle') return false;
+    var value = String(text || '').trim();
+    if (/^Kikoeru$/i.test(value)) return true;
+    return /^(我的收藏|搜索结果|管理后台|设置|登录|注册|首页|收藏)$/.test(value);
+  }
+
   function zhEnqueueTextNode(node) {
     if (!node || node.nodeType !== 3 || !node.isConnected) return;
     var raw = node.nodeValue;
     if (!raw || !raw.trim()) return;
+    if (isZhUiText(node.parentElement, raw)) return;
     if (node.__zhTranslated && raw === node.__zhTranslated) return;
     var prepared = zhPrepareText(raw);
     if (!prepared) return;
