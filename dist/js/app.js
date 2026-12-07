@@ -31,6 +31,7 @@ var allWorks = [];
   var zhFailedTexts = new Set();
   var zhSubtitlePending = new Set();
   var zhSubtitleReveal = null;
+  var zhSubtitlePrefetchCursor = 0;
   var zhPrefetchQueue = new Set();
   var zhPrefetchTimer = 0;
   var zhScrollTimer = 0;
@@ -77,6 +78,27 @@ var allWorks = [];
       // Do not compete with foreground translation while the page is open.
       // The queue is flushed when leaving the page (navigate/pagehide).
       zhPrefetchTimer = -1;
+    }
+  }
+
+  function zhPrefetchNow(texts) {
+    if (!fullChinese || !texts || !texts.length) return;
+    var bases = [];
+    var seen = new Set();
+    texts.forEach(function(text) {
+      var prepared = zhPrepareText(text);
+      if (!prepared) return;
+      var base = prepared.base;
+      if (seen.has(base) || zhTextCache.has(base) || zhFailedTexts.has(base)) return;
+      seen.add(base);
+      bases.push(base);
+    });
+    for (var i = 0; i < bases.length; i += 80) {
+      fetch(translateEndpoint() + '/api/zh/prefetch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ texts: bases.slice(i, i + 80) })
+      }).catch(function() {});
     }
   }
 
@@ -381,6 +403,7 @@ var allWorks = [];
     zhPriority.clear();
     zhInFlight.clear();
     zhSubtitleReveal = null;
+    zhSubtitlePrefetchCursor = 0;
     zhPrefetchQueue.clear();
     if (zhPrefetchTimer) { clearTimeout(zhPrefetchTimer); zhPrefetchTimer = 0; }
     zhOriginalNodes.forEach(function(original, node) {
@@ -391,10 +414,10 @@ var allWorks = [];
     });
     zhOriginalNodes.clear();
     document.querySelectorAll('.zh-pending').forEach(function(el) { el.classList.remove('zh-pending'); });
-    document.querySelectorAll('.zh-rainbow').forEach(function(el) {
+    document.querySelectorAll('.zh-rainbow, .zh-rainbow-fast').forEach(function(el) {
       if (el._zhRainbowTimer) clearTimeout(el._zhRainbowTimer);
       el._zhRainbowTimer = 0;
-      el.classList.remove('zh-rainbow');
+      el.classList.remove('zh-rainbow', 'zh-rainbow-fast');
     });
     var loadingEl = document.getElementById('zhLoading');
     if (loadingEl) loadingEl.classList.remove('show');
@@ -434,16 +457,17 @@ var allWorks = [];
     }, 220);
   }
 
-  function zhFlash(el) {
+  function zhFlash(el, fast) {
     if (!el || !fullChinese) return;
-    el.classList.remove('zh-rainbow');
+    el.classList.remove('zh-rainbow', 'zh-rainbow-fast');
     void el.offsetWidth;
     el.classList.add('zh-rainbow');
+    if (fast) el.classList.add('zh-rainbow-fast');
     if (el._zhRainbowTimer) clearTimeout(el._zhRainbowTimer);
     el._zhRainbowTimer = setTimeout(function() {
       el._zhRainbowTimer = 0;
-      el.classList.remove('zh-rainbow');
-    }, 950);
+      el.classList.remove('zh-rainbow', 'zh-rainbow-fast');
+    }, fast ? 420 : 950);
   }
 
   self.toggleFullChinese = function() {
@@ -457,7 +481,10 @@ var allWorks = [];
       startFullChinese();
       scanZh(document.getElementById('app'));
       updateZhLoading();
-      if (currentLyric && currentLyric.length) zhPrefetchTexts(currentLyric.map(function(line) { return String(line.text || '').trim(); }));
+      if (currentLyric && currentLyric.length) {
+        zhSubtitlePrefetchCursor = Math.max(0, lyricActiveIndex);
+        prefetchSubtitleWindow(zhSubtitlePrefetchCursor);
+      }
       fetch(translateEndpoint() + '/api/zh/status').then(function(r) { return r.json(); }).then(function(s) {
         if (!s.ready) toast('LM Studio 的 Gemma 模型尚未就绪', 'error');
       }).catch(function() {});
@@ -493,20 +520,40 @@ var allWorks = [];
       }
       // Keep the original line visible while the rainbow animation starts,
       // then reveal the translated line at roughly the halfway point.
-      zhFlash(subEl);
-      zhFlash(miniSubEl);
-      var reveal = { index: activeIndex, text: text, translated: translated + prepared.ext, until: Date.now() + 450 };
+      zhFlash(subEl, true);
+      zhFlash(miniSubEl, true);
+      var reveal = { index: activeIndex, text: text, translated: translated + prepared.ext, until: Date.now() + 180 };
       zhSubtitleReveal = reveal;
       setTimeout(function() {
         if (zhSubtitleReveal !== reveal) return;
         zhSubtitleReveal = null;
         syncLyric(Player.currentTime);
-      }, 460);
+      }, 190);
     }).catch(function() {
       zhSubtitlePending.delete(text);
       zhFailedTexts.add(text);
     });
     return text;
+  }
+
+  function zhCueText(line) {
+    return String((line && line.text) || '')
+      .replace(/\[[\d:.,]+\]\s*/g, '')
+      .replace(/^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*/, '')
+      .trim();
+  }
+
+  function prefetchSubtitleWindow(start) {
+    if (!fullChinese || !currentLyric || !currentLyric.length) return;
+    var from = Math.max(0, Math.min(currentLyric.length, start | 0));
+    var to = Math.min(currentLyric.length, from + 12);
+    var texts = [];
+    for (var i = from; i < to; i++) {
+      var text = zhCueText(currentLyric[i]);
+      if (text) texts.push(text);
+    }
+    if (texts.length) zhPrefetchNow(texts);
+    zhSubtitlePrefetchCursor = Math.max(zhSubtitlePrefetchCursor, to);
   }
 
   var themeColorMap = { light: '#f5f5f5', dark: '#1e1e1e', oled: '#1e1e1e' };
@@ -2796,13 +2843,8 @@ var seekOpts = [5,10,15,30,60];
     API.fetchText(subHash).then(function(text) {
       currentLyric = parseLyric(text);
       if (fullChinese) {
-        var subtitleTexts = currentLyric.map(function(line) {
-          return String(line.text || '')
-            .replace(/\[[\d:.,]+\]\s*/g, '')
-            .replace(/^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*/, '')
-            .trim();
-        }).filter(Boolean);
-        zhPrefetchTexts(subtitleTexts.slice(0, 8));
+        zhSubtitlePrefetchCursor = 0;
+        prefetchSubtitleWindow(0);
       }
       syncLyric(Player.currentTime);
       // Force mini subtitle visible immediately if syncLyric already set text
@@ -2820,6 +2862,9 @@ var seekOpts = [5,10,15,30,60];
     var active=-1;
     for (var i=0;i<currentLyric.length;i++) { if (curTime>=currentLyric[i].start && curTime<(currentLyric[i].end||currentLyric[i].start+10)) { active=i; break; } }
     if (active===-1 && currentLyric.length>0 && curTime>=currentLyric[currentLyric.length-1].start) active=currentLyric.length-1;
+    if (fullChinese && active>=0 && active + 4 >= zhSubtitlePrefetchCursor) {
+      prefetchSubtitleWindow(Math.max(active, zhSubtitlePrefetchCursor));
+    }
     if (fullChinese && active>=0) {
       var upcoming = currentLyric.slice(active, active + 8).map(function(line) {
         return String(line.text || '').replace(/\[[\d:.,]+\]\s*/g,'').replace(/^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*/, '').trim();
