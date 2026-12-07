@@ -138,7 +138,7 @@ var allWorks = [];
     return { base: base, ext: ext };
   }
 
-  function zhApplyNode(node, translated) {
+  function zhApplyNode(node, translated, immediate) {
     if (!node || !node.isConnected) return;
     var base = node.__zhBase || '';
     var ext = node.__zhExt || '';
@@ -166,7 +166,7 @@ var allWorks = [];
       }
     }
 
-    if (!changed || !flashHost) {
+    if (!changed || !flashHost || immediate) {
       node._zhApplyPending = '';
       commit();
       return;
@@ -210,7 +210,9 @@ var allWorks = [];
     }
     var cached = zhTextCache.get(prepared.base);
     if (cached) {
-      zhApplyNode(node, cached);
+      // Reusing an already translated string (for example, the mini-player
+      // copy of a track title) should not replay the translation animation.
+      zhApplyNode(node, cached, true);
       return;
     }
     if (zhFailedTexts.has(prepared.base)) return;
