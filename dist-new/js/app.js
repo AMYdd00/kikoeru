@@ -4680,9 +4680,10 @@ var seekOpts = [5,10,15,30,60];
       $('#sideMenu').classList.add('closed');
     }, 200);
   };
-  // Any tap outside the panel closes the menu, regardless of which page layer
-  // happens to sit above the visual overlay.
-  document.addEventListener('pointerdown', function(e) {
+  // Any click outside the panel closes the menu without reaching the page
+  // underneath. Closing on pointerdown made the overlay disappear before the
+  // click, so the click landed on a collection card and navigated immediately.
+  document.addEventListener('click', function(e) {
     if (!menuOpen) return;
     if (e.target && e.target.closest && (e.target.closest('#menuBtn') || e.target.closest('.menu-panel'))) return;
     e.preventDefault();
