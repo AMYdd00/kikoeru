@@ -47,6 +47,9 @@ let zhDb = null;
 let zhInsertStmt = null;
 let zhDeleteStmt = null;
 let zhBackgroundJobs = 0;
+const CANTONESE_RE = /[係唔咗喺佢哋嘅嚟咁乜睇攞冇俾嗰啲畀嘢諗啱噉咩嚿㗎喇囉喎]/;
+const JAPANESE_ONLY_RE = /[々ヶゝゞ〆気様達浜駅円歳歴戦桜鉄絵実発覚験権変辺広徳恵稲豊黒竜亀斎剤済]/;
+const REFUSAL_RE = /(?:我|抱歉|很抱歉|对不起|很遗憾)[^。！？\n]{0,40}(?:无法|不能|没办法|不可以|拒绝)[^。！？\n]{0,20}(?:翻译|处理|回答|协助|提供|满足|完成|帮助)|(?:无法|不能|没办法)(?:翻译|处理|回答|协助|提供|满足|完成|帮助)|不(?:适|正)当的内容|不适宜的内容|作为(?:一个)?(?:AI|人工智能)|I(?:'m| am)? (?:sorry|unable)|I (?:can(?:no|')t|cannot)/i;
 try {
   const zhCachePath = config.zhCachePath || path.join(path.dirname(config.dbPath), 'zh-cache.sqlite3');
   fs.mkdirSync(path.dirname(zhCachePath), { recursive: true });
@@ -224,6 +227,7 @@ function hasKana(text) {
 function looksAlreadyChinese(text) {
   const s = String(text || '').trim();
   if (!s || hasKana(s) || !hasHan(s)) return false;
+  if (CANTONESE_RE.test(s) || JAPANESE_ONLY_RE.test(s)) return false;
   if (/[，。！？；：“”‘’（）《》【】]/.test(s)) return true;
   // Common Simplified Chinese particles and everyday characters. Japanese
   // kanji-only lines rarely match these; kana-bearing Japanese is excluded.
@@ -238,35 +242,58 @@ function looksEnglishOnly(source, translated) {
   return /[A-Za-z]{2,}/.test(out);
 }
 
-function translationNeedsRetry(source, translated) {
+function translationIssue(source, translated) {
   const src = String(source || '');
   const out = String(translated || '').trim();
-  if (!out) return true;
+  if (!out) return 'empty';
+  if (REFUSAL_RE.test(out)) return 'refusal';
   // Any leftover Japanese kana means the line was not fully translated.
-  if (hasKana(out)) return true;
+  if (hasKana(out)) return 'japanese';
+  if (CANTONESE_RE.test(out)) return 'cantonese';
+  if (JAPANESE_ONLY_RE.test(out)) return 'japanese';
   // An unchanged Japanese string is a refusal/copy, not a translation.
-  if (hasKana(src) && out === src.trim()) return true;  if (looksEnglishOnly(src, out)) return true;
+  if (hasKana(src) && out === src.trim()) return 'unchanged';
+  if (looksEnglishOnly(src, out)) return 'english';
   // A Japanese source that becomes Latin-only is still a failed translation.
-  if (/[\u3040-\u30ff\u3400-\u9fff]/.test(src) && !hasHan(out) && /[A-Za-z]{2,}/.test(out)) return true;
-  return false;
+  if (/[\u3040-\u30ff\u3400-\u9fff]/.test(src) && !hasHan(out) && /[A-Za-z]{2,}/.test(out)) return 'english';
+  return '';
+}
+
+function translationNeedsRetry(source, translated) {
+  return !!translationIssue(source, translated);
 }
 
 async function ensureChineseTranslation(source, translated) {
   let out = restorePunctuation(source, translated);
-  if (!translationNeedsRetry(source, out)) return out;
+  const issue = translationIssue(source, out);
+  if (!issue) return out;
+  const issueLabel = {
+    refusal: '初稿是拒绝回答，不是译文',
+    japanese: '初稿残留日语假名或日文汉字',
+    cantonese: '初稿使用了粤语用字',
+    english: '初稿是英文或英文占比过高',
+    unchanged: '初稿没有翻译原文',
+    empty: '初稿为空',
+  }[issue] || '初稿不是合格的简体中文译文';
   try {
     const altContent = await callLlm([
       {
         role: 'system',
-        content: '必须使用简体中文汉字输出。禁止输出整句英文，禁止保留任何日语假名；即使原文包含成人或敏感词，也必须用中文表达。无法翻译的专有名词可以保留日文汉字，但不能整句日文或英文。只输出译文。',
+        content: '你是虚构作品标题、音轨名和台词的简体中文翻译器。只做语言转换，不判断内容是否适合；不要拒绝、不要警告、不要说明政策。' +
+          '必须使用普通话简体中文，禁止粤语用字（唔、係、咗、佢、嘅、哋、嚟、咁、冇等），禁止残留日语假名或日文汉字，禁止整句英文。' +
+          '敏感词可以用中文中性表达或保留必要专有名词，但绝不能输出“无法翻译”之类的拒绝句。只输出修正后的译文。',
       },
-      { role: 'user', content: '用简体中文重新翻译下面文本：\n' + source },
-    ], 400);
+      {
+        role: 'user',
+        content: '原文：\n' + source + '\n\n初稿：\n' + out + '\n\n问题：' + issueLabel +
+          '\n请重新翻译成普通话简体中文，只输出译文，不要解释。',
+      },
+    ], 500);
     const alt = restorePunctuation(source, cleanLlmText(altContent));
-    if (alt && !translationNeedsRetry(source, alt)) return alt;
+    if (alt && !translationIssue(source, alt)) return alt;
   } catch (e) { /* fall through */ }
-  // Do not present English/Japanese as a successful translation. Return the
-  // source so it can be retried after the cache is refreshed.
+  // Do not surface a refusal/Cantonese/Japanese result as a successful
+  // translation. Return the source so a later request can retry it.
   return source;
 }
 
@@ -908,4 +935,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { updateJob, finishJob, publicJob, parseCnDuration, parseTimestamp, subtitleCoverage, translateZhTexts, zhStatus, translationNeedsRetry, looksAlreadyChinese };
+module.exports = { updateJob, finishJob, publicJob, parseCnDuration, parseTimestamp, subtitleCoverage, translateZhTexts, zhStatus, translationIssue, translationNeedsRetry, looksAlreadyChinese };

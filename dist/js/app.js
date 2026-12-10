@@ -45,10 +45,10 @@ var allWorks = [];
   var zhLoadingHideTimer = 0;
   var ZH_FLASH_SELECTOR = '.work-title, .work-detail-info h1, .track-title, .file-name, .folder-name, .collection-title, #pageTitle, .title-seg, #playerSubtitle, #miniSubtitle';
   var ZH_SELECTOR = [
-    '.work-title', '.work-circle-line',
-    '.work-detail-info h1', '.work-detail-info .meta > a',
+    '.work-title',
+    '.work-detail-info h1',
     '.track-title', '.file-name', '.folder-name', '.path-crumb',
-    '.collection-title', '.collection-circle',
+    '.collection-title',
     '#pageTitle', '#playerTopTitle', '#playerTrackTitle', '#miniTitle', '.title-seg'
   ].join(',');
 
@@ -236,7 +236,6 @@ var allWorks = [];
       if (host.closest('.track-title')) priority = 100;
       else if (host.closest('.work-detail-info h1, #pageTitle, #playerTopTitle, #playerTrackTitle, #miniTitle, .title-seg, #playerSubtitle, #miniSubtitle')) priority = 90;
       else if (host.closest('.work-title, .collection-title, .folder-name, .file-name')) priority = 70;
-      else if (host.closest('.work-circle-line, .collection-circle')) priority = 50;
     }
     zhPriority.set(prepared.base, Math.max(priority, zhPriority.get(prepared.base) || 0));
     updateZhLoading();
