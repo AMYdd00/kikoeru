@@ -984,7 +984,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && url.pathname === '/api/translate/status') {
       const clientId = String(url.searchParams.get('clientId') || '');
-      if (!clientId) return sendJson(res, 200, publicJob(currentJob));
+      if (!clientId) return sendJson(res, 200, { state: 'idle' });
       if (currentJob && currentJob.owner === clientId) return sendJson(res, 200, publicJob(currentJob));
       const queued = jobQueue.find(j => j.owner === clientId);
       return sendJson(res, 200, queued ? publicJob(queued) : { state: 'idle' });
