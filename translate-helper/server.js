@@ -59,6 +59,7 @@ function normalizeJapaneseKanji(text) {
   return String(text || '').replace(/[々ヶ気様達浜駅円歳歴戦桜鉄絵実発覚験権変辺広徳恵稲豊黒竜亀斎剤済悪髪顔歯涙楽薬臓齢暦歓観顕険検剣獣猟縄繊聴読売続経対伝転軽]/g, ch => JP_TO_SIMPLIFIED[ch] || ch);
 }
 const REFUSAL_RE = /(?:我|抱歉|很抱歉|对不起|很遗憾)[^。！？\n]{0,40}(?:无法|不能|没办法|不可以|拒绝)[^。！？\n]{0,20}(?:翻译|处理|回答|协助|提供|满足|完成|帮助)|(?:无法|不能|没办法)(?:翻译|处理|回答|协助|提供|满足|完成|帮助)|不(?:适|正)当的内容|不适宜的内容|作为(?:一个)?(?:AI|人工智能)|I(?:'m| am)? (?:sorry|unable)|I (?:can(?:no|')t|cannot)/i;
+const PROMPT_LEAK_RE = /(?:^你上次(?:残留|输出|使用|没有|翻译|的译文)|质检退回|残留了日语假名|不合格项|必须将所有日语|这是(?:不可接受的|一次严重错误)|再次失败将|请重新翻译成|只输出修正后的译文|普通话简体中文翻译器)/;
 try {
   const zhCachePath = config.zhCachePath || path.join(path.dirname(config.dbPath), 'zh-cache.sqlite3');
   fs.mkdirSync(path.dirname(zhCachePath), { recursive: true });
@@ -256,6 +257,7 @@ function translationIssue(source, translated) {
   const out = String(translated || '').trim();
   if (!out) return 'empty';
   if (REFUSAL_RE.test(out)) return 'refusal';
+  if (PROMPT_LEAK_RE.test(out)) return 'prompt_leak';
   // Any leftover Japanese kana means the line was not fully translated.
   if (hasKana(out)) return 'japanese';
   if (CANTONESE_RE.test(out)) return 'cantonese';
@@ -279,6 +281,7 @@ async function ensureChineseTranslation(source, translated) {
   if (!issue) return out;
   const issueLabel = {
     refusal: '初稿是拒绝回答，不是译文',
+    prompt_leak: '初稿复述了提示词/质检说明，不是译文',
     japanese: '初稿残留日语假名或日文汉字',
     cantonese: '初稿使用了粤语用字',
     traditional: '初稿使用了繁体字',
@@ -331,6 +334,14 @@ async function ensureChineseTranslation(source, translated) {
   ];
   const second = await tryCorrective(primary, secondMessages);
   if (second) return second;
+  // The translation model can echo the correction instructions themselves.
+  // A plain translation request without the punitive wrapper usually recovers.
+  const plainMessages = [
+    { role: 'system', content: ZH_SYSTEM_PROMPT },
+    { role: 'user', content: '把下面文本翻译成简体中文，只输出译文：\n' + source },
+  ];
+  const plain = await tryCorrective(primary, plainMessages);
+  if (plain) return plain;
   // Do not surface a refusal/Traditional/Cantonese/Japanese result as a
   // successful translation. Return the source so a later request can retry it.
   return source;
