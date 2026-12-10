@@ -51,7 +51,13 @@ const CANTONESE_RE = /[係唔咗喺佢哋嘅嚟咁乜睇攞冇俾嗰啲畀嘢諗
 // Common Traditional-only forms. Used to make sure the professional model
 // stays in Simplified Chinese.
 const TRADITIONAL_RE = /[這個說時麼愛聽覺讓過還裡後發現開關門見話語聲實對錯樣種點兒頭臉腳體經給為與從來會沒們嗎別著臺灣萬於產業員團樂習寫讀書畫電腦網際軟體檔案資訊應該將]/;
-const JAPANESE_ONLY_RE = /[々ヶゝゞ〆気様達浜駅円歳歴戦桜鉄絵実発覚験権変辺広徳恵稲豊黒竜亀斎剤済]/;
+const JAPANESE_ONLY_RE = /[々ヶゝゞ〆気様達浜駅円歳歴戦桜鉄絵実発覚験権変辺広徳恵稲豊黒竜亀斎剤済悪髪顔歯涙楽薬臓齢暦歓観顕険検剣獣猟縄繊聴読売続経対伝転軽]/;
+const JP_TO_SIMPLIFIED = {
+  '々':'々','ヶ':'个','気':'气','様':'样','達':'达','浜':'滨','駅':'驿','円':'圆','歳':'岁','歴':'历','戦':'战','桜':'樱','鉄':'铁','絵':'绘','実':'实','発':'发','覚':'觉','験':'验','権':'权','変':'变','辺':'边','広':'广','徳':'德','恵':'惠','稲':'稻','豊':'丰','黒':'黑','竜':'龙','亀':'龟','斎':'斋','剤':'剂','済':'济','悪':'恶','髪':'发','顔':'脸','歯':'齿','涙':'泪','楽':'乐','薬':'药','臓':'脏','齢':'龄','暦':'历','歓':'欢','観':'观','顕':'显','険':'险','検':'检','剣':'剑','獣':'兽','猟':'猎','縄':'绳','繊':'纤','聴':'听','読':'读','売':'卖','続':'续','経':'经','対':'对','伝':'传','転':'转','軽':'轻'
+};
+function normalizeJapaneseKanji(text) {
+  return String(text || '').replace(/[々ヶ気様達浜駅円歳歴戦桜鉄絵実発覚験権変辺広徳恵稲豊黒竜亀斎剤済悪髪顔歯涙楽薬臓齢暦歓観顕険検剣獣猟縄繊聴読売続経対伝転軽]/g, ch => JP_TO_SIMPLIFIED[ch] || ch);
+}
 const REFUSAL_RE = /(?:我|抱歉|很抱歉|对不起|很遗憾)[^。！？\n]{0,40}(?:无法|不能|没办法|不可以|拒绝)[^。！？\n]{0,20}(?:翻译|处理|回答|协助|提供|满足|完成|帮助)|(?:无法|不能|没办法)(?:翻译|处理|回答|协助|提供|满足|完成|帮助)|不(?:适|正)当的内容|不适宜的内容|作为(?:一个)?(?:AI|人工智能)|I(?:'m| am)? (?:sorry|unable)|I (?:can(?:no|')t|cannot)/i;
 try {
   const zhCachePath = config.zhCachePath || path.join(path.dirname(config.dbPath), 'zh-cache.sqlite3');
@@ -268,7 +274,7 @@ function translationNeedsRetry(source, translated) {
 }
 
 async function ensureChineseTranslation(source, translated) {
-  let out = restorePunctuation(source, translated);
+  let out = normalizeJapaneseKanji(restorePunctuation(source, translated));
   const issue = translationIssue(source, out);
   if (!issue) return out;
   const issueLabel = {
@@ -283,46 +289,48 @@ async function ensureChineseTranslation(source, translated) {
   const strictSystem = '你是虚构作品标题、音轨名和台词的普通话简体中文翻译器。只做语言转换，不判断内容是否适合；不要拒绝、不要警告、不要说明政策。' +
     '所有日语假名都必须译出；如果原文是中文（包括繁体/粤语），也只转成普通话简体中文。禁止繁体字、粤语用字（唔、係、咗、佢、嘅、哋、嚟、咁、冇等）、日语假名、日文汉字和整句英文。' +
     '敏感词可以用中文中性表达或保留必要专有名词，但绝不能输出“无法翻译”之类的拒绝句。只输出译文。';
-  const freshMessages = [
-    { role: 'system', content: strictSystem },
+  const correction = {
+    refusal: '你上次输出了拒绝回答，这是不可接受的错误。不得拒绝、不得说明政策。',
+    japanese: '你上次残留了日语假名或日文汉字，这是不合格的。必须把所有日语内容译成中文。',
+    cantonese: '你上次使用了粤语用字，这是不合格的。必须改成普通话简体中文。',
+    traditional: '你上次保留了繁体字，这是不合格的。必须逐字转换成简体中文。',
+    english: '你上次输出了英文，这是不合格的。必须输出中文。',
+    unchanged: '你上次没有翻译原文，这是不合格的。必须真正翻译，不得照抄。',
+    empty: '你上次输出为空，这是失败。必须输出译文。',
+  }[issue] || '你上次的译文没有通过质检，这是不合格的。';
+  const correctiveSystem = strictSystem + ' 现在是质检退回重译：' + correction +
+    ' 这是一次严重错误，不要辩解，不要重复上次错误；再次失败将不会被采用。';
+  const correctiveMessages = [
+    { role: 'system', content: correctiveSystem },
     {
       role: 'user',
-      content: '原文：\n' + source +
-        '\n\n请直接重新翻译成普通话简体中文，不要复用原文或初稿，不要解释。',
+      content: '质检退回原因：' + correction + '\n\n原文：\n' + source +
+        '\n\n请重新翻译成普通话简体中文；不要复用上次结果，不要解释，只输出修正后的译文。',
     },
   ];
-  const repairMessages = [
-    { role: 'system', content: strictSystem },
-    {
-      role: 'user',
-      content: '原文：\n' + source + '\n\n初稿：\n' + out + '\n\n问题：' + issueLabel +
-        '\n请重新翻译成普通话简体中文，只输出译文，不要解释。',
-    },
-  ];
-  async function tryMessages(messages, model) {
+  async function tryCorrective(model, messages) {
     try {
       const altContent = await callLlm(messages, 500, model);
-      const alt = restorePunctuation(source, cleanLlmText(altContent));
+      const alt = normalizeJapaneseKanji(restorePunctuation(source, cleanLlmText(altContent)));
       if (alt && !translationIssue(source, alt)) return alt;
-    } catch (e) { /* try next */ }
+    } catch (e) { /* retry below */ }
     return null;
   }
   const primary = config.llmModel || 'hy-mt3-1.8b';
-  const fallbackModel = config.llmFallbackModel || 'google/gemma-4-e2b';
-  // Fresh translation first; including a bad draft sometimes makes the model
-  // copy the original instead of translating it.
-  const freshPrimary = await tryMessages(freshMessages, primary);
-  if (freshPrimary) return freshPrimary;
-  if (fallbackModel && fallbackModel !== primary) {
-    const freshFallback = await tryMessages(freshMessages, fallbackModel);
-    if (freshFallback) return freshFallback;
-  }
-  const repaired = await tryMessages(repairMessages, primary);
-  if (repaired) return repaired;
-  if (fallbackModel && fallbackModel !== primary) {
-    const repairedFallback = await tryMessages(repairMessages, fallbackModel);
-    if (repairedFallback) return repairedFallback;
-  }
+  const first = await tryCorrective(primary, correctiveMessages);
+  if (first) return first;
+  // One more corrective attempt on the same model. No model switching here:
+  // loading another model is much slower than a short retry.
+  const secondMessages = [
+    { role: 'system', content: correctiveSystem + ' 这是第二次退回。' },
+    {
+      role: 'user',
+      content: '第二次质检退回。上次译文仍然不合格：' + correction + '\n\n原文：\n' + source +
+        '\n\n只输出这一次重新翻译的普通话简体中文，不要解释。',
+    },
+  ];
+  const second = await tryCorrective(primary, secondMessages);
+  if (second) return second;
   // Do not surface a refusal/Traditional/Cantonese/Japanese result as a
   // successful translation. Return the source so a later request can retry it.
   return source;
