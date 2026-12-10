@@ -1113,6 +1113,9 @@ self.setCols = function(n) {
   };
 
   self.searchTag = function(field, value) {
+    // Keep the masonry feed and its scroll offset alive when leaving for a tag
+    // result page; the back button can then restore the exact position.
+    if (location.pathname === '/' && !location.search && homeViewMode === 'feed') saveHomeSnapshot();
     var key = field === 'tag' ? 'tag' : field === 'va' ? 'va' : 'keyword';
     navigate('/?' + key + '=' + encodeURIComponent(value));
   };
@@ -1122,7 +1125,6 @@ self.setCols = function(n) {
     var label = labels[field] || '搜索';
     $('#pageTitle').textContent = '搜索结果';
     homeViewMode = 'search';
-    homeSnapshot = null;
     var params = { page: 1 };
     params[field] = value;
     try {
