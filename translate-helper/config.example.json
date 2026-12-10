@@ -12,6 +12,27 @@
   "llmModel": "hy-mt3-1.8b",
   "llmTimeoutMs": 120000,
   "zhCachePath": "C:\\path\\to\\kikoeru\\sqlite\\zh-cache.sqlite3",
-  "audioExtensions": ["mp3", "wav", "flac", "m4a", "aac", "ogg", "wma", "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv"],
-  "subtitleExtensions": ["srt", "lrc", "vtt", "ass", "ssa"]
+  "audioExtensions": [
+    "mp3",
+    "wav",
+    "flac",
+    "m4a",
+    "aac",
+    "ogg",
+    "wma",
+    "mp4",
+    "mkv",
+    "avi",
+    "mov",
+    "webm",
+    "flv",
+    "wmv"
+  ],
+  "subtitleExtensions": [
+    "srt",
+    "lrc",
+    "vtt",
+    "ass",
+    "ssa"
+  ]
 }
