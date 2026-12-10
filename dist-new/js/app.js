@@ -37,6 +37,7 @@ var allWorks = [];
   var zhSubtitleReveal = null;
   var zhSubtitlePrefetchCursor = 0;
   var zhAnimateCached = false;
+  var zhRenderedTexts = new Set();
   var zhPrefetchQueue = new Set();
   var zhPrefetchTimer = 0;
   var zhScrollTimer = 0;
@@ -166,6 +167,7 @@ var allWorks = [];
       node.nodeValue = full;
       node.__zhTranslated = full;
       node._zhApplyPending = '';
+      if (node.__zhBase) zhRenderedTexts.add(node.__zhBase);
       if (titleHost) {
         var inner = titleHost.querySelector('.title-scroll-inner');
         if (inner) inner.querySelectorAll('.title-seg[aria-hidden="true"]').forEach(function(el) { el.remove(); });
@@ -221,10 +223,11 @@ var allWorks = [];
     }
     var cached = zhTextCache.get(prepared.base);
     if (cached) {
-      // Reusing an already translated string (for example, the mini-player
-      // copy of a track title) should not replay the animation. The exception
-      // is the initial scan when the user turns the feature on.
-      zhApplyNode(node, cached, !zhAnimateCached);
+      // First time a cached string is shown, animate it. A duplicate of the
+      // same string (for example Mini player copy of a track title) is shown
+      // immediately so it doesn't replay the animation.
+      var alreadyRendered = zhRenderedTexts.has(prepared.base);
+      zhApplyNode(node, cached, !zhAnimateCached && alreadyRendered);
       return;
     }
     if (zhFailedTexts.has(prepared.base)) return;
@@ -426,6 +429,7 @@ var allWorks = [];
       node.__zhTranslated = '';
     });
     zhOriginalNodes.clear();
+    zhRenderedTexts.clear();
     document.querySelectorAll('.zh-pending').forEach(function(el) { el.classList.remove('zh-pending'); });
     document.querySelectorAll('.zh-rainbow, .zh-rainbow-fast').forEach(function(el) {
       if (el._zhRainbowTimer) clearTimeout(el._zhRainbowTimer);
