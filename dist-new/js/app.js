@@ -1568,6 +1568,19 @@ self.setCols = function(n) {
   // ==================== 字幕翻译 ====================
   var translatePollTimer = 0;
   var translateJobRunning = false;
+  var translateClientId = (function() {
+    try {
+      var key = 'kikoeru-translate-client';
+      var id = sessionStorage.getItem(key);
+      if (!id) {
+        id = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : ('c' + Date.now().toString(36) + Math.random().toString(36).slice(2));
+        sessionStorage.setItem(key, id);
+      }
+      return id;
+    } catch (e) {
+      return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2);
+    }
+  })();
   var translateLastJob = null;
   var translatePanelMinimized = false;
   var translateDoneTimer = 0;
@@ -1985,7 +1998,7 @@ self.setCols = function(n) {
     var endpoint = translateEndpoint();
     var failures = 0;
     function tick() {
-      fetch(endpoint + '/api/translate/status', { cache: 'no-store' }).then(function(res) {
+      fetch(endpoint + '/api/translate/status?clientId=' + encodeURIComponent(translateClientId), { cache: 'no-store' }).then(function(res) {
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.json();
       }).then(function(job) {
@@ -2018,11 +2031,11 @@ self.setCols = function(n) {
   self.checkTranslateStatus = function() {
     if (translateJobRunning) return;
     var endpoint = translateEndpoint();
-    fetch(endpoint + '/api/translate/status', { cache: 'no-store' }).then(function(res) {
+    fetch(endpoint + '/api/translate/status?clientId=' + encodeURIComponent(translateClientId), { cache: 'no-store' }).then(function(res) {
       if (!res.ok) throw new Error('HTTP ' + res.status);
       return res.json();
     }).then(function(job) {
-      if (job && (job.state === 'starting' || job.state === 'running')) {
+      if (job && (job.state === 'starting' || job.state === 'running' || job.state === 'queued')) {
         translateUpdatePanel(job);
         translateJobRunning = true;
         translatePoll();
@@ -2077,7 +2090,7 @@ self.setCols = function(n) {
       var res = await fetch(endpoint + '/api/translate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workId: Number(workId), folders: folders }),
+        body: JSON.stringify({ workId: Number(workId), folders: folders, clientId: translateClientId }),
       });
       var data = await res.json().catch(function() { return {}; });
       if (!res.ok) {

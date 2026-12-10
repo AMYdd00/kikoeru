@@ -640,7 +640,7 @@ function runningInferProcesses() {
   }
 }
 
-function startJob(workId, folderInfo) {
+function startJob(workId, folderInfo, owner) {
   const active = !!(currentJob && RUNNING_STATES.has(currentJob.state));
   const mustQueue = active || jobQueue.length > 0;
   if (!active) {
@@ -677,6 +677,7 @@ function startJob(workId, folderInfo) {
     workId: Number(workId),
     workDir: folderInfo.workDir,
     folder: folderInfo.folder,
+    owner: String(owner || '').slice(0, 96),
     state: mustQueue ? 'queued' : 'starting',
     startedAt: 0,
     queuedAt: Date.now(),
@@ -982,7 +983,11 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, service: 'kikoeru-translate-helper', version: '1.0' });
     }
     if (req.method === 'GET' && url.pathname === '/api/translate/status') {
-      return sendJson(res, 200, publicJob(currentJob));
+      const clientId = String(url.searchParams.get('clientId') || '');
+      if (!clientId) return sendJson(res, 200, publicJob(currentJob));
+      if (currentJob && currentJob.owner === clientId) return sendJson(res, 200, publicJob(currentJob));
+      const queued = jobQueue.find(j => j.owner === clientId);
+      return sendJson(res, 200, queued ? publicJob(queued) : { state: 'idle' });
     }
     if (req.method === 'GET' && url.pathname === '/api/zh/status') {
       return sendJson(res, 200, await zhStatus());
@@ -1012,14 +1017,31 @@ const server = http.createServer(async (req, res) => {
       const body = await readJson(req);
       const folders = Array.isArray(body.folders) ? body.folders : [];
       const folderInfo = resolveWorkFolder(body.workId, folders);
-      const job = startJob(body.workId, folderInfo);
+      const job = startJob(body.workId, folderInfo, body.clientId);
       return sendJson(res, 202, { ok: true, job: publicJob(job) });
     }
     if (req.method === 'POST' && url.pathname === '/api/translate/cancel') {
-      if (!currentJob || !RUNNING_STATES.has(currentJob.state)) {
-        throw httpError(400, 'NOT_RUNNING', '当前没有正在运行的翻译任务');
+      const body = await readJson(req).catch(() => ({}));
+      const clientId = String(body.clientId || '');
+      if (!clientId) throw httpError(400, 'MISSING_CLIENT', '缺少 clientId，无法取消不属于你的任务');
+      let job = null;
+      let queuedIndex = -1;
+      if (currentJob && currentJob.owner === clientId && RUNNING_STATES.has(currentJob.state)) {
+        job = currentJob;
+      } else {
+        queuedIndex = jobQueue.findIndex(j => j.owner === clientId);
+        if (queuedIndex >= 0) job = jobQueue[queuedIndex];
       }
-      const job = currentJob;
+      if (!job) throw httpError(400, 'NOT_RUNNING', '当前没有属于你的翻译任务');
+      if (queuedIndex >= 0) {
+        jobQueue.splice(queuedIndex, 1);
+        jobQueue.forEach((j, i) => { j.queuePosition = i + 1; });
+        job.state = 'cancelled';
+        job.finishedAt = Date.now();
+        job.etaSeconds = null;
+        job.message = '已取消排队';
+        return sendJson(res, 200, { ok: true, job: publicJob(job) });
+      }
       job.state = 'cancelled';
       job.finishedAt = Date.now();
       job.etaSeconds = null;
