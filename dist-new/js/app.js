@@ -1860,6 +1860,7 @@ self.setCols = function(n) {
     if (translateDoneTimer) { clearTimeout(translateDoneTimer); translateDoneTimer = 0; }
     translateLastJob = job;
     var isError = job.state === 'error';
+    var isQueued = job.state === 'queued';
     var isRunning = job.state === 'starting' || job.state === 'running';
     var wasMinimized = translatePanelMinimized;
     var percent = translatePct(job);
@@ -1867,9 +1868,11 @@ self.setCols = function(n) {
     if (isRunning && job.currentFile) message += ' · ' + job.currentFile;
     if (isError && job.error) message = job.error;
     els.fill.style.width = percent + '%';
-    els.percent.textContent = job.state === 'starting' ? '准备中' : percent + '%';
+    els.percent.textContent = isQueued ? '排队中' : (job.state === 'starting' ? '准备中' : percent + '%');
     els.message.textContent = message;
-    if (isRunning) {
+    if (isQueued) {
+      els.eta.textContent = job.queuePosition ? '前面还有 ' + job.queuePosition + ' 个任务' : '等待开始';
+    } else if (isRunning) {
       els.eta.textContent = job.etaSeconds != null && job.etaSeconds > 0
         ? '预计剩余 ' + translateFmtEta(job.etaSeconds)
         : '预计剩余计算中…';
@@ -1879,6 +1882,22 @@ self.setCols = function(n) {
       els.eta.textContent = '';
     }
     els.panel.classList.toggle('is-error', isError);
+
+    if (isQueued) {
+      translateJobRunning = true;
+      els.panel.classList.remove('hidden', 'is-error');
+      translateSetButton(job);
+      return;
+    }
+
+    if (job.state === 'done' && job.queueLength > 0) {
+      translateJobRunning = true;
+      els.eta.textContent = '队列中还有 ' + job.queueLength + ' 个任务';
+      els.panel.classList.remove('hidden');
+      translateSetButton(job);
+      translateUpdateBubble(job);
+      return;
+    }
 
     if (job.state === 'done') {
       translateJobRunning = false;
@@ -1972,7 +1991,7 @@ self.setCols = function(n) {
       }).then(function(job) {
         failures = 0;
         translateUpdatePanel(job);
-        if (job.state === 'starting' || job.state === 'running') {
+        if (job.state === 'starting' || job.state === 'running' || job.queueLength > 0) {
           translatePollTimer = setTimeout(tick, 1000);
         } else {
           if (job.state === 'done') {
@@ -2045,17 +2064,13 @@ self.setCols = function(n) {
   else translateInitUI();
 
   self.startTranslate = async function(workId, subpath) {
-    if (translateJobRunning) {
-      translatePanelMinimized = false;
-      if (translateLastJob) translateUpdatePanel(translateLastJob);
-      else self.checkTranslateStatus();
-      toast('翻译任务正在进行中');
-      return;
-    }
+    var wasRunning = translateJobRunning;
     var btn = document.querySelector('.path-translate');
     if (btn) btn.disabled = true;
-    translateJobRunning = true;
-    translateUpdatePanel({ state: 'starting', message: '正在检查目录字幕…', percent: 0 });
+    if (!wasRunning) {
+      translateJobRunning = true;
+      translateUpdatePanel({ state: 'starting', message: '正在检查目录字幕…', percent: 0 });
+    }
     var endpoint = translateEndpoint();
     try {
       var folders = String(subpath || '').split('/').filter(Boolean).map(decodePathPart);
@@ -2070,35 +2085,62 @@ self.setCols = function(n) {
           if (data.job) {
             translateUpdatePanel(data.job);
             translatePoll();
-          } else {
+          } else if (!wasRunning) {
             translateSetError(data.error || '后台已有翻译进程正在运行，请等待完成');
           }
+          if (wasRunning) toast(data.error || '后台已有翻译进程正在运行，请等待完成', 'error');
+          if (btn) btn.disabled = false;
           return;
         }
         if (res.status === 409 && data.code === 'HAS_SUBTITLE') {
           var names = (data.files || []).slice(0, 5).join('、');
           var suffix = (data.total || 0) > 5 ? ' 等' : '';
           var msg = '该目录已有字幕文件，无需翻译' + (names ? '：' + names + suffix : '');
-          translateSetError(msg);
+          if (!wasRunning) translateSetError(msg);
           toast(msg, 'error');
+          if (btn) btn.disabled = false;
+          return;
+        }
+        if (res.status === 409 && data.code === 'ALREADY_QUEUED') {
+          toast('这个目录已经在翻译队列中');
+          if (btn) btn.disabled = false;
+          return;
+        }
+        if (res.status === 429 && data.code === 'QUEUE_FULL') {
+          toast(data.error || '翻译队列已满，请等待前面的任务完成', 'error');
+          if (btn) btn.disabled = false;
           return;
         }
         if (data.code === 'NO_AUDIO') {
           var noAudio = '该目录没有可翻译的音频文件';
-          translateSetError(noAudio);
+          if (!wasRunning) translateSetError(noAudio);
           toast(noAudio, 'error');
+          if (btn) btn.disabled = false;
           return;
         }
         throw new Error(data.error || ('HTTP ' + res.status));
       }
-      translateUpdatePanel(data.job || { state: 'starting', message: '翻译已启动' });
+      var job = data.job || { state: 'starting', message: '翻译已启动' };
+      if (btn) btn.disabled = false;
+      if (job.state === 'queued') {
+        var pos = Number(job.queuePosition) || Number(job.queueLength) || 0;
+        toast(pos ? '已加入翻译队列，前面还有 ' + pos + ' 个任务' : '已加入翻译队列');
+        if (!wasRunning) {
+          translateJobRunning = true;
+          translateUpdatePanel(job);
+          translatePoll();
+        }
+        return;
+      }
+      translateUpdatePanel(job);
       translatePoll();
     } catch (err) {
+      if (btn) btn.disabled = false;
       var msg2 = '无法连接翻译服务（' + endpoint + '）。请先运行 D:\\server\\kikoeru\\translate-helper\\start-helper.bat，并允许端口 28900。';
       if (err && err.message && err.message.indexOf('HTTP ') !== 0) {
         msg2 += '\n' + err.message;
       }
-      translateSetError(msg2);
+      if (!wasRunning) translateSetError(msg2);
       toast('翻译服务连接失败', 'error');
     }
   };

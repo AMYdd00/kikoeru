@@ -15,6 +15,8 @@ const SUB_EXT = new Set(config.subtitleExtensions.map(x => x.toLowerCase()));
 const RUNNING_STATES = new Set(['starting', 'running']);
 
 let currentJob = null;
+const jobQueue = [];
+const MAX_QUEUED_JOBS = 20;
 
 function httpError(status, code, message, extra) {
   const err = new Error(message);
@@ -582,7 +584,8 @@ function parseTimestamp(text) {
 }
 
 function jobElapsed(job) {
-  return Math.max(0, ((job.finishedAt || Date.now()) - job.startedAt) / 1000);
+  const start = job.startedAt || job.queuedAt || Date.now();
+  return Math.max(0, ((job.finishedAt || Date.now()) - start) / 1000);
 }
 
 function refreshDurations(job) {
@@ -638,12 +641,16 @@ function runningInferProcesses() {
 }
 
 function startJob(workId, folderInfo) {
-  if (currentJob && RUNNING_STATES.has(currentJob.state)) {
-    throw httpError(409, 'BUSY', '已有翻译任务正在进行', publicJob(currentJob));
+  const active = !!(currentJob && RUNNING_STATES.has(currentJob.state));
+  const mustQueue = active || jobQueue.length > 0;
+  if (!active) {
+    const orphanPids = runningInferProcesses();
+    if (orphanPids.length) {
+      throw httpError(409, 'BUSY', '后台已有翻译进程正在运行，请等待完成', { pids: orphanPids });
+    }
   }
-  const orphanPids = runningInferProcesses();
-  if (orphanPids.length) {
-    throw httpError(409, 'BUSY', '后台已有翻译进程正在运行，请等待完成', { pids: orphanPids });
+  if (mustQueue && jobQueue.length >= MAX_QUEUED_JOBS) {
+    throw httpError(429, 'QUEUE_FULL', '翻译队列已满，请等待前面的任务完成');
   }
   const files = walk(folderInfo.folder);
   const audioFiles = files.filter(f => AUDIO_EXT.has(extOf(f)));
@@ -655,17 +662,24 @@ function startJob(workId, folderInfo) {
       total: coverage.subtitles.length,
     });
   }
+  const existing = mustQueue
+    ? [currentJob, ...jobQueue].find(j => j && j.workId === Number(workId) && j.folder === folderInfo.folder)
+    : null;
+  if (existing) {
+    throw httpError(409, 'ALREADY_QUEUED', '这个目录已经在翻译队列中', publicJob(existing));
+  }
   const partialNote = coverage.covered > 0
     ? `已有 ${coverage.covered}/${coverage.total} 个字幕，补译 ${coverage.total - coverage.covered} 个`
     : '';
 
   const job = {
-    id: Date.now().toString(36),
+    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
     workId: Number(workId),
     workDir: folderInfo.workDir,
     folder: folderInfo.folder,
-    state: 'starting',
-    startedAt: Date.now(),
+    state: mustQueue ? 'queued' : 'starting',
+    startedAt: 0,
+    queuedAt: Date.now(),
     finishedAt: null,
     files: audioFiles,
     durations: new Map(),
@@ -683,13 +697,40 @@ function startJob(workId, folderInfo) {
     progress: 0,
     etaSeconds: null,
     partialNote,
-    message: '正在启动翻译进程…',
+    message: mustQueue ? '排队中…' : '正在启动翻译进程…',
     error: '',
     child: null,
     timer: null,
     logPath: path.join(config.whisperDir, config.logFile),
   };
 
+  if (mustQueue) {
+    jobQueue.push(job);
+    job.queuePosition = jobQueue.length;
+    job.message = '排队中，前面还有 ' + job.queuePosition + ' 个任务';
+    if (!active) setImmediate(startNextQueuedJob);
+    return job;
+  }
+
+  runJob(job);
+  return job;
+}
+
+function startNextQueuedJob() {
+  if (currentJob && RUNNING_STATES.has(currentJob.state)) return;
+  jobQueue.forEach((job, i) => { job.queuePosition = i + 1; });
+  const next = jobQueue.shift();
+  if (!next) return;
+  next.queuePosition = 0;
+  jobQueue.forEach((job, i) => { job.queuePosition = i + 1; });
+  runJob(next);
+}
+
+function runJob(job) {
+  job.state = 'starting';
+  job.startedAt = Date.now();
+  job.finishedAt = null;
+  job.message = '正在启动翻译进程…';
   currentJob = job;
   probeAllDurations(job);
 
@@ -698,7 +739,7 @@ function startJob(workId, folderInfo) {
   // Keeping a real console is important: the bundled Python prints UTF-8 text and
   // fails with a GBK UnicodeEncodeError when its stdout has no console at all.
   const psExe = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const cmdArg = 'call "' + batPath + '" "' + folderInfo.folder + '" < NUL';
+  const cmdArg = 'call "' + batPath + '" "' + job.folder + '" < NUL';
   const psQuote = value => "'" + String(value).replace(/'/g, "''") + "'";
   const psCommand = "$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/d','/s','/c'," +
     psQuote(cmdArg) + ' -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode';
@@ -717,7 +758,8 @@ function startJob(workId, folderInfo) {
     job.state = 'error';
     job.error = '无法启动翻译进程: ' + e.message;
     job.message = job.error;
-    return job;
+    setImmediate(startNextQueuedJob);
+    return;
   }
 
   job.child.on('error', err => {
@@ -851,6 +893,7 @@ function updateJob(job) {
 
 function finishJob(job, code) {
   if (!job || job.state === 'cancelled' || job.finishedAt) return;
+  const finishAndNext = () => { if (job === currentJob) setImmediate(startNextQueuedJob); };
   if (job.timer) { clearInterval(job.timer); job.timer = null; }
   job.finishedAt = Date.now();
   updateJob(job);
@@ -871,6 +914,7 @@ function finishJob(job, code) {
     job.etaSeconds = 0;
     job.error = '';
     job.message = `翻译完成，已生成 ${job.outputs.length} 个字幕`;
+    finishAndNext();
     return;
   }
 
@@ -878,6 +922,7 @@ function finishJob(job, code) {
     job.state = 'error';
     job.progress = Math.min(job.progress, 0.99);
     job.message = job.error;
+    finishAndNext();
     return;
   }
   if (code === 0) {
@@ -890,6 +935,7 @@ function finishJob(job, code) {
     job.message = `翻译进程退出（代码 ${code}）` +
       (coverage.covered ? `，字幕不完整（${coverage.covered}/${coverage.total}）` : '');
   }
+  finishAndNext();
 }
 
 function publicJob(job) {
@@ -916,6 +962,8 @@ function publicJob(job) {
     coverage: job.coverage || null,
     startedAt: job.startedAt,
     finishedAt: job.finishedAt,
+    queueLength: jobQueue.length,
+    queuePosition: job.state === 'queued' ? (job.queuePosition || 0) : 0,
   };
 }
 
@@ -977,9 +1025,13 @@ const server = http.createServer(async (req, res) => {
       job.etaSeconds = null;
       job.message = '已取消翻译';
       if (job.timer) { clearInterval(job.timer); job.timer = null; }
-      if (job.child && job.child.pid) {
-        try { spawn('taskkill', ['/pid', String(job.child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch (e) {}
+      const killPids = new Set();
+      if (job.child && job.child.pid) killPids.add(job.child.pid);
+      for (const pid of runningInferProcesses()) killPids.add(pid);
+      for (const pid of killPids) {
+        try { spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch (e) {}
       }
+      setImmediate(startNextQueuedJob);
       return sendJson(res, 200, { ok: true, job: publicJob(job) });
     }
     if (req.method === 'GET' && url.pathname === '/') {
