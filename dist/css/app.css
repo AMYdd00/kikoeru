@@ -652,7 +652,7 @@ body {
 #playerSeek {
   --progress-pct: 0%;
   --progress-color: var(--primary);
-  --buffer-color: rgba(255,255,255,0.20);
+  --buffer-color: rgba(255,255,255,0.34);
   --buffer-gradient: linear-gradient(to right, transparent, transparent);
   width:100%; height:26px; -webkit-appearance:none; appearance:none;
   border-radius:3px; outline:none; cursor:pointer;
@@ -662,7 +662,7 @@ body {
 @supports (background: color-mix(in srgb, red, blue)) {
   #playerSeek {
     --progress-color: color-mix(in srgb, var(--primary) 75%, white);
-    --buffer-color: color-mix(in srgb, var(--primary-light) 45%, transparent);
+    --buffer-color: rgba(255,255,255,0.36);
   }
 }
 #playerSeek::-webkit-slider-runnable-track {
