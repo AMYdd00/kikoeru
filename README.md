@@ -70,7 +70,7 @@ Kikoeru 原本是一套用于管理、检索和播放 DLsite 音声作品的自�
 ### 全面汉化
 
 - 菜单开关；
-- 本地 LM Studio 的 `google/gemma-4-e2b`；
+- 本地 LM Studio 的 `hy-mt3-1.8b`；
 - 翻译作品标题、音轨名、文件名、目录名、播放器标题和字幕；社团、声优名和标签保持原文；
 - 简体化已有中文；
 - 标题/音轨优先，小批次增量更新；
@@ -168,7 +168,7 @@ kikoeru-source/
 - Windows 10/11；
 - Node.js；
 - LM Studio，本地服务器默认 `http://127.0.0.1:31234/v1`；
-- 模型：`google/gemma-4-e2b`；
+- 模型：`hy-mt3-1.8b`；
 - 若使用字幕转写，还需要 `<Faster-Whisper 目录>` 和 NVIDIA GPU 环境。
 
 ---
@@ -234,7 +234,7 @@ node install-autostart.js
 
 ### 6.5 LM Studio
 
-1. 在 LM Studio 中加载 `google/gemma-4-e2b`；
+1. 在 LM Studio 中加载 `hy-mt3-1.8b`；
 2. 启动 Local Server，OpenAI 兼容接口默认端口 `31234`；
 3. 确认：
 
@@ -247,7 +247,7 @@ Invoke-WebRequest http://127.0.0.1:31234/v1/models
 ```json
 {
   "llmBaseUrl": "http://127.0.0.1:31234/v1",
-  "llmModel": "google/gemma-4-e2b",
+  "llmModel": "hy-mt3-1.8b",
   "llmTimeoutMs": 120000,
   "zhCachePath": "./sqlite/zh-cache.sqlite3"
 }
@@ -298,7 +298,7 @@ Invoke-WebRequest http://127.0.0.1:31234/v1/models
 - 彩虹类名由 animationend 事件清理，不再依赖可能早于/晚于动画的固定计时器。
 - 标题/音轨：每批最多 6 条；
 - helper 内部每批最多 6 条调用本地模型；
-- Gemma 4 E2B 通过 `reasoning_effort: "none"` 关闭思考，避免生成大量 reasoning token；
+- 混元翻译模型通过 `reasoning_effort: "none"` 关闭思考，批处理更快；
 - 本地翻译模型使用 LM Studio，不访问在线翻译服务；
 - 正常页面翻译优先级高于后台预翻译；
 - 离开页面时，前端把尚未处理的文本提交到 `/api/zh/prefetch`，helper 在后台低优先级继续翻译并写缓存。
@@ -419,7 +419,7 @@ Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
 
 ### 全面汉化没有反应
 
-1. 确认 LM Studio 已加载 `google/gemma-4-e2b`；
+1. 确认 LM Studio 已加载 `hy-mt3-1.8b`；
 2. 确认 Local Server 端口为 `31234`；
 3. 打开 `http://127.0.0.1:28900/api/zh/status`；
 4. 检查 `translate-helper` 是否在运行；

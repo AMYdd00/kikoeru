@@ -54,7 +54,7 @@ GET  /api/translate/status
 POST /api/translate        {"workId": 123, "folders": ["子目录", "孙目录"]}
 POST /api/translate/cancel
 
-全面汉化（本地 Gemma）
+全面汉化（本地混元翻译模型）
 --------------------
 只翻译日语内容；标点、数字、英文、空格由服务端按原文恢复，
 不会把「」改成“”，不会把、改成，，也不会改变省略号数量。
@@ -66,10 +66,10 @@ POST /api/translate/cancel
 已是简体中文的行会直接原样返回，不调用模型；`・`、`ー` 属于标点，不计入日文假名检测。
 
 菜单中的「全面汉化」会把作品标题、社团、音轨名和字幕，声优名和标签保持原文
-交给本机 LM Studio 的 google/gemma-4-e2b 模型翻译成简体中文，不访问任何在线翻译服务。
+交给本机 LM Studio 的 hy-mt3-1.8b 专业翻译模型翻成简体中文，不访问任何在线翻译服务。
 
 使用前：
-1. 在 LM Studio 中加载 google/gemma-4-e2b；
+1. 在 LM Studio 中加载 hy-mt3-1.8b；
 2. 启动 LM Studio 的本地服务器（默认 31234 端口，OpenAI 兼容接口）；
 3. config.json 中的 llmBaseUrl / llmModel 保持与 LM Studio 一致。
 

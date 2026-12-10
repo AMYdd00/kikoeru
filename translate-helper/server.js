@@ -48,6 +48,9 @@ let zhInsertStmt = null;
 let zhDeleteStmt = null;
 let zhBackgroundJobs = 0;
 const CANTONESE_RE = /[係唔咗喺佢哋嘅嚟咁乜睇攞冇俾嗰啲畀嘢諗啱噉咩嚿㗎喇囉喎]/;
+// Common Traditional-only forms. Used to make sure the professional model
+// stays in Simplified Chinese.
+const TRADITIONAL_RE = /[這個說時麼愛聽覺讓過還裡後發現開關門見話語聲實對錯樣種點兒頭臉腳體經給為與從來會沒們嗎別著臺灣萬於產業員團樂習寫讀書畫電腦網際軟體檔案資訊應該將]/;
 const JAPANESE_ONLY_RE = /[々ヶゝゞ〆気様達浜駅円歳歴戦桜鉄絵実発覚験権変辺広徳恵稲豊黒竜亀斎剤済]/;
 const REFUSAL_RE = /(?:我|抱歉|很抱歉|对不起|很遗憾)[^。！？\n]{0,40}(?:无法|不能|没办法|不可以|拒绝)[^。！？\n]{0,20}(?:翻译|处理|回答|协助|提供|满足|完成|帮助)|(?:无法|不能|没办法)(?:翻译|处理|回答|协助|提供|满足|完成|帮助)|不(?:适|正)当的内容|不适宜的内容|作为(?:一个)?(?:AI|人工智能)|I(?:'m| am)? (?:sorry|unable)|I (?:can(?:no|')t|cannot)/i;
 try {
@@ -92,7 +95,7 @@ function checkpointZh() {
 
 const ZH_SYSTEM_PROMPT = '你是日语→简体中文翻译器。只把日语词句翻译成简体中文，不要改写、润色、总结或补充内容。' +
   '所有日语假名和日语词都必须译出，不得保留日语原文；如果原文已经是中文，只把繁体转成简体，不要翻译成英文或日文。' +
-  '只输出译文，不解释，不输出 Markdown。';
+  '必须输出普通话简体中文，禁止繁体字和粤语用字。只输出译文，不解释，不输出 Markdown。';
 let llmRunning = false;
 const llmTasks = [];
 function pumpLlm() {
@@ -227,7 +230,7 @@ function hasKana(text) {
 function looksAlreadyChinese(text) {
   const s = String(text || '').trim();
   if (!s || hasKana(s) || !hasHan(s)) return false;
-  if (CANTONESE_RE.test(s) || JAPANESE_ONLY_RE.test(s)) return false;
+  if (CANTONESE_RE.test(s) || JAPANESE_ONLY_RE.test(s) || TRADITIONAL_RE.test(s)) return false;
   if (/[，。！？；：“”‘’（）《》【】]/.test(s)) return true;
   // Common Simplified Chinese particles and everyday characters. Japanese
   // kanji-only lines rarely match these; kana-bearing Japanese is excluded.
@@ -250,6 +253,7 @@ function translationIssue(source, translated) {
   // Any leftover Japanese kana means the line was not fully translated.
   if (hasKana(out)) return 'japanese';
   if (CANTONESE_RE.test(out)) return 'cantonese';
+  if (TRADITIONAL_RE.test(out)) return 'traditional';
   if (JAPANESE_ONLY_RE.test(out)) return 'japanese';
   // An unchanged Japanese string is a refusal/copy, not a translation.
   if (hasKana(src) && out === src.trim()) return 'unchanged';
@@ -271,6 +275,7 @@ async function ensureChineseTranslation(source, translated) {
     refusal: '初稿是拒绝回答，不是译文',
     japanese: '初稿残留日语假名或日文汉字',
     cantonese: '初稿使用了粤语用字',
+    traditional: '初稿使用了繁体字',
     english: '初稿是英文或英文占比过高',
     unchanged: '初稿没有翻译原文',
     empty: '初稿为空',
@@ -280,7 +285,7 @@ async function ensureChineseTranslation(source, translated) {
       {
         role: 'system',
         content: '你是虚构作品标题、音轨名和台词的简体中文翻译器。只做语言转换，不判断内容是否适合；不要拒绝、不要警告、不要说明政策。' +
-          '必须使用普通话简体中文，禁止粤语用字（唔、係、咗、佢、嘅、哋、嚟、咁、冇等），禁止残留日语假名或日文汉字，禁止整句英文。' +
+          '必须使用普通话简体中文，禁止繁体字，禁止粤语用字（唔、係、咗、佢、嘅、哋、嚟、咁、冇等），禁止残留日语假名或日文汉字，禁止整句英文。' +
           '敏感词可以用中文中性表达或保留必要专有名词，但绝不能输出“无法翻译”之类的拒绝句。只输出修正后的译文。',
       },
       {
