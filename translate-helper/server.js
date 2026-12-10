@@ -58,6 +58,14 @@ const JP_TO_SIMPLIFIED = {
 function normalizeJapaneseKanji(text) {
   return String(text || '').replace(/[々ヶ気様達浜駅円歳歴戦桜鉄絵実発覚験権変辺広徳恵稲豊黒竜亀斎剤済悪髪顔歯涙楽薬臓齢暦歓観顕険検剣獣猟縄繊聴読売続経対伝転軽]/g, ch => JP_TO_SIMPLIFIED[ch] || ch);
 }
+
+// In a media-library track name, トラック means "track", not a truck. The
+// dictionary sense is 卡车, which is correct in isolation but wrong here.
+function fixMediaTerms(source, translated) {
+  let out = String(translated || '');
+  if (/トラック|track/i.test(String(source || ''))) out = out.replace(/卡车/g, '音轨');
+  return out;
+}
 const REFUSAL_RE = /(?:我|抱歉|很抱歉|对不起|很遗憾)[^。！？\n]{0,40}(?:无法|不能|没办法|不可以|拒绝)[^。！？\n]{0,20}(?:翻译|处理|回答|协助|提供|满足|完成|帮助)|(?:无法|不能|没办法)(?:翻译|处理|回答|协助|提供|满足|完成|帮助)|不(?:适|正)当的内容|不适宜的内容|作为(?:一个)?(?:AI|人工智能)|I(?:'m| am)? (?:sorry|unable)|I (?:can(?:no|')t|cannot)/i;
 const PROMPT_LEAK_RE = /(?:^你上次(?:残留|输出|使用|没有|翻译|的译文)|质检退回|残留了日语假名|不合格项|必须将所有日语|这是(?:不可接受的|一次严重错误)|再次失败将|请重新翻译成|只输出修正后的译文|普通话简体中文翻译器)/;
 try {
@@ -78,8 +86,16 @@ try {
     try { zhDeleteStmt.run(source); } catch (e) {}
     purged++;
   }
+  let fixedTerms = 0;
+  for (const [source, translated] of Array.from(zhCache.entries())) {
+    const fixed = fixMediaTerms(source, translated);
+    if (fixed === translated) continue;
+    zhCache.set(source, fixed);
+    try { zhInsertStmt.run(source, fixed, Date.now()); } catch (e) {}
+    fixedTerms++;
+  }
   try { zhDb.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch (e) {}
-  console.log(`[translate-helper] loaded ${zhCache.size} cached Chinese strings` + (purged ? `, purged ${purged} invalid` : ''));
+  console.log(`[translate-helper] loaded ${zhCache.size} cached Chinese strings` + (purged ? `, purged ${purged} invalid` : '') + (fixedTerms ? `, fixed ${fixedTerms} media terms` : ''));
 } catch (e) {
   console.error('[translate-helper] zh cache unavailable:', e.message);
 }
@@ -102,6 +118,7 @@ function checkpointZh() {
 
 const ZH_SYSTEM_PROMPT = '你是日语→简体中文翻译器。只把日语词句翻译成简体中文，不要改写、润色、总结或补充内容。' +
   '所有日语假名和日语词都必须译出，不得保留日语原文；如果原文已经是中文，只把繁体转成简体，不要翻译成英文或日文。' +
+  '音频音轨名里的「トラック」/track 指音轨，不是卡车，必须译成音轨。' +
   '必须输出普通话简体中文，禁止繁体字和粤语用字。只输出译文，不解释，不输出 Markdown。';
 let llmRunning = false;
 const llmTasks = [];
@@ -276,7 +293,7 @@ function translationNeedsRetry(source, translated) {
 }
 
 async function ensureChineseTranslation(source, translated) {
-  let out = normalizeJapaneseKanji(restorePunctuation(source, translated));
+  let out = fixMediaTerms(source, normalizeJapaneseKanji(restorePunctuation(source, translated)));
   const issue = translationIssue(source, out);
   if (!issue) return out;
   const issueLabel = {
@@ -290,7 +307,8 @@ async function ensureChineseTranslation(source, translated) {
     empty: '初稿为空',
   }[issue] || '初稿不是合格的简体中文译文';
   const strictSystem = '你是虚构作品标题、音轨名和台词的普通话简体中文翻译器。只做语言转换，不判断内容是否适合；不要拒绝、不要警告、不要说明政策。' +
-    '所有日语假名都必须译出；如果原文是中文（包括繁体/粤语），也只转成普通话简体中文。禁止繁体字、粤语用字（唔、係、咗、佢、嘅、哋、嚟、咁、冇等）、日语假名、日文汉字和整句英文。' +
+    '所有日语假名都必须译出；音频音轨名里的「トラック」/track 指音轨，不是卡车，必须译成音轨。' +
+    '如果原文是中文（包括繁体/粤语），也只转成普通话简体中文。禁止繁体字、粤语用字（唔、係、咗、佢、嘅、哋、嚟、咁、冇等）、日语假名、日文汉字和整句英文。' +
     '敏感词可以用中文中性表达或保留必要专有名词，但绝不能输出“无法翻译”之类的拒绝句。只输出译文。';
   const correction = {
     refusal: '你上次输出了拒绝回答，这是不可接受的错误。不得拒绝、不得说明政策。',
@@ -314,7 +332,7 @@ async function ensureChineseTranslation(source, translated) {
   async function tryCorrective(model, messages) {
     try {
       const altContent = await callLlm(messages, 500, model);
-      const alt = normalizeJapaneseKanji(restorePunctuation(source, cleanLlmText(altContent)));
+      const alt = fixMediaTerms(source, normalizeJapaneseKanji(restorePunctuation(source, cleanLlmText(altContent))));
       if (alt && !translationIssue(source, alt)) return alt;
     } catch (e) { /* retry below */ }
     return null;
