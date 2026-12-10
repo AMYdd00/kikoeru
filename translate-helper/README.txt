@@ -72,6 +72,7 @@ POST /api/translate/cancel
 1. 在 LM Studio 中加载 hy-mt3-1.8b；
 2. 启动 LM Studio 的本地服务器（默认 31234 端口，OpenAI 兼容接口）；
 3. config.json 中的 llmBaseUrl / llmModel 保持与 LM Studio 一致。
+   llmFallbackModel 可设为 google/gemma-4-e2b；混元重译失败时用它兜底。
 
 接口：
 GET  /api/zh/status

@@ -124,7 +124,7 @@ function llmBaseUrl() {
   return String(config.llmBaseUrl || 'http://127.0.0.1:31234/v1').replace(/\/+$/, '');
 }
 
-async function callLlm(messages, maxTokens) {
+async function callLlm(messages, maxTokens, modelOverride) {
   const timeout = Number(config.llmTimeoutMs) || 120000;
   let res;
   try {
@@ -132,7 +132,7 @@ async function callLlm(messages, maxTokens) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model: config.llmModel || 'google/gemma-4-e2b',
+        model: modelOverride || config.llmModel || 'hy-mt3-1.8b',
         messages,
         temperature: 0.1,
         max_tokens: maxTokens,
@@ -280,25 +280,51 @@ async function ensureChineseTranslation(source, translated) {
     unchanged: '初稿没有翻译原文',
     empty: '初稿为空',
   }[issue] || '初稿不是合格的简体中文译文';
-  try {
-    const altContent = await callLlm([
-      {
-        role: 'system',
-        content: '你是虚构作品标题、音轨名和台词的简体中文翻译器。只做语言转换，不判断内容是否适合；不要拒绝、不要警告、不要说明政策。' +
-          '必须使用普通话简体中文，禁止繁体字，禁止粤语用字（唔、係、咗、佢、嘅、哋、嚟、咁、冇等），禁止残留日语假名或日文汉字，禁止整句英文。' +
-          '敏感词可以用中文中性表达或保留必要专有名词，但绝不能输出“无法翻译”之类的拒绝句。只输出修正后的译文。',
-      },
-      {
-        role: 'user',
-        content: '原文：\n' + source + '\n\n初稿：\n' + out + '\n\n问题：' + issueLabel +
-          '\n请重新翻译成普通话简体中文，只输出译文，不要解释。',
-      },
-    ], 500);
-    const alt = restorePunctuation(source, cleanLlmText(altContent));
-    if (alt && !translationIssue(source, alt)) return alt;
-  } catch (e) { /* fall through */ }
-  // Do not surface a refusal/Cantonese/Japanese result as a successful
-  // translation. Return the source so a later request can retry it.
+  const strictSystem = '你是虚构作品标题、音轨名和台词的普通话简体中文翻译器。只做语言转换，不判断内容是否适合；不要拒绝、不要警告、不要说明政策。' +
+    '所有日语假名都必须译出；如果原文是中文（包括繁体/粤语），也只转成普通话简体中文。禁止繁体字、粤语用字（唔、係、咗、佢、嘅、哋、嚟、咁、冇等）、日语假名、日文汉字和整句英文。' +
+    '敏感词可以用中文中性表达或保留必要专有名词，但绝不能输出“无法翻译”之类的拒绝句。只输出译文。';
+  const freshMessages = [
+    { role: 'system', content: strictSystem },
+    {
+      role: 'user',
+      content: '原文：\n' + source +
+        '\n\n请直接重新翻译成普通话简体中文，不要复用原文或初稿，不要解释。',
+    },
+  ];
+  const repairMessages = [
+    { role: 'system', content: strictSystem },
+    {
+      role: 'user',
+      content: '原文：\n' + source + '\n\n初稿：\n' + out + '\n\n问题：' + issueLabel +
+        '\n请重新翻译成普通话简体中文，只输出译文，不要解释。',
+    },
+  ];
+  async function tryMessages(messages, model) {
+    try {
+      const altContent = await callLlm(messages, 500, model);
+      const alt = restorePunctuation(source, cleanLlmText(altContent));
+      if (alt && !translationIssue(source, alt)) return alt;
+    } catch (e) { /* try next */ }
+    return null;
+  }
+  const primary = config.llmModel || 'hy-mt3-1.8b';
+  const fallbackModel = config.llmFallbackModel || 'google/gemma-4-e2b';
+  // Fresh translation first; including a bad draft sometimes makes the model
+  // copy the original instead of translating it.
+  const freshPrimary = await tryMessages(freshMessages, primary);
+  if (freshPrimary) return freshPrimary;
+  if (fallbackModel && fallbackModel !== primary) {
+    const freshFallback = await tryMessages(freshMessages, fallbackModel);
+    if (freshFallback) return freshFallback;
+  }
+  const repaired = await tryMessages(repairMessages, primary);
+  if (repaired) return repaired;
+  if (fallbackModel && fallbackModel !== primary) {
+    const repairedFallback = await tryMessages(repairMessages, fallbackModel);
+    if (repairedFallback) return repairedFallback;
+  }
+  // Do not surface a refusal/Traditional/Cantonese/Japanese result as a
+  // successful translation. Return the source so a later request can retry it.
   return source;
 }
 

@@ -169,6 +169,7 @@ kikoeru-source/
 - Node.js；
 - LM Studio，本地服务器默认 `http://127.0.0.1:31234/v1`；
 - 模型：`hy-mt3-1.8b`；
+- 失败译文优先用 `hy-mt3-1.8b` 重新翻译，仍不合格则用 `google/gemma-4-e2b` 兜底；
 - 若使用字幕转写，还需要 `<Faster-Whisper 目录>` 和 NVIDIA GPU 环境。
 
 ---
