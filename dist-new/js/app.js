@@ -156,6 +156,7 @@ var allWorks = [];
     var host = node.parentElement;
     var flashHost = host && host.closest ? host.closest(ZH_FLASH_SELECTOR) : null;
     var titleHost = host && host.closest ? host.closest('#playerTopTitle, #playerTrackTitle, #miniTitle') : null;
+    var wasPending = !!(host && host.classList && host.classList.contains('zh-pending'));
     var changed = full !== (node.__zhOriginal || node.nodeValue);
 
     if (host) host.classList.remove('zh-pending');
@@ -172,14 +173,15 @@ var allWorks = [];
       }
     }
 
-    if (!changed || !flashHost || immediate) {
+    if (!changed || !flashHost || immediate || wasPending) {
       node._zhApplyPending = '';
       commit();
       return;
     }
 
     // Play the rainbow animation on the original text first; replace the text
-    // at roughly the halfway point so the transition isn't simultaneous.
+    // at roughly the halfway point. Items that were already shimmering while
+    // pending are committed immediately, since the wait itself was the effect.
     node._zhApplyPending = full;
     if (titleHost) {
       var inner = titleHost.querySelector('.title-scroll-inner');

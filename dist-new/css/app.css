@@ -893,9 +893,23 @@ body {
 @keyframes zhSpin { to { transform:rotate(360deg); } }
 @keyframes zhBreathe { 0%,100%{opacity:.65;} 50%{opacity:1;} }
 .zh-pending {
-  color:var(--text-dim) !important;
-  opacity:0.78;
-  transition:color 0.18s ease, opacity 0.18s ease;
+  background-image:linear-gradient(100deg, #0a84ff, #bf5af2, #ff375f, #ff9f0a, #30d158, #0a84ff) !important;
+  background-size:300% 100% !important;
+  -webkit-background-clip:text !important;
+  background-clip:text !important;
+  -webkit-text-fill-color:transparent !important;
+  color:transparent !important;
+  text-shadow:none !important;
+  opacity:1;
+  animation:zhPendingRainbow 2.2s linear infinite;
+}
+#fullPlayer .zh-pending {
+  background-image:linear-gradient(100deg, #5ac8fa, #d6a6ff, #ff9fc6, #ffd60a, #7dffb0, #5ac8fa) !important;
+  background-size:300% 100% !important;
+}
+@keyframes zhPendingRainbow {
+  0% { background-position:0% 50%; }
+  100% { background-position:300% 50%; }
 }
 .zh-rainbow {
   background-image:linear-gradient(100deg, #0a84ff, #bf5af2, #ff375f, #ff9f0a, #30d158, #0a84ff) !important;
@@ -919,6 +933,7 @@ body {
 }
 @media (prefers-reduced-motion: reduce) {
   .zh-loading-spark { animation:none; }
+  .zh-pending { animation:none; background-position:50% 50%; }
   .zh-rainbow { animation:none; -webkit-text-fill-color:currentColor; color:inherit !important; background:none !important; }
 }
 
