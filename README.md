@@ -1,139 +1,677 @@
 # Kikoeru 自托管音声媒体库（定制版）
 
-一个面向 DLsite 同人音声收藏的 self-hosted 媒体库。项目基于 Kikoeru 后端，使用原生 HTML/CSS/JS 重写了前端，并额外提供本地模型全面汉化、Faster-Whisper 字幕翻译和 Windows 计划任务守护。
+> 一个面向 DLsite 同人音声收藏的 self-hosted 媒体库。基于 Kikoeru 后端，前端用原生 HTML/CSS/JS 重写，并加入本地模型全面汉化、Faster-Whisper 字幕翻译、任务队列和 Windows 守护。
+>
+> 所有翻译都在你自己的电脑上完成，不上传音声、字幕或文本到在线翻译服务。
 
 - 仓库：<https://github.com/<your-account>/kikoeru>
-- 前端静态资源版本：`v92`
+- 前端静态资源版本：`v98`
 - 许可证：GPL-3.0
 
 ---
 
-## 1. 项目简介
+## 0. 先看这里：最短部署路线
 
-Kikoeru 原本是一套用于管理、检索和播放 DLsite 音声作品的自托管服务。本项目在保留后端扫描、元数据、SQLite 数据库和认证能力的基础上，重做了 Web 前端，并加入：
+如果你只想尽快跑起来，按下面做即可：
 
-- Apple Music 风格的全屏播放器和 Mini 播放器；
-- 可拖动进度条、播放缓冲/缓存分段显示；
-- 首页点击标签进入搜索结果后，返回会恢复首页原来的滚动位置，而不是回到顶部；
-- 作品详情页、全局搜索、我的收藏、管理后台；
-- 本地 Faster-Whisper 字幕翻译；
-- 本地 LM Studio 全面汉化；
-- 汉化结果持久化缓存，页面关闭后仍可由服务端继续完成。
+1. 安装 **Docker Desktop**
+2. 安装 **Node.js 22+**
+3. 安装 **LM Studio**，加载 `hy-mt3-1.8b`
+4. 下载并解压 **Faster-Whisper v1.10 翻译版**
+5. 克隆本项目
+6. 启动 Kikoeru 容器
+7. 启动 `translate-helper`
+8. 打开网页，登录并扫描媒体库
 
-所有翻译都使用本机模型，不依赖在线翻译服务。
-
----
-
-## 2. 主要功能
-
-### 媒体库
-
-- 扫描本地音声目录并写入 SQLite；
-- 作品封面、社团、声优、标签、发售日、销量、评分；
-- 瀑布流首页、无限滚动、排序；
-- 全局关键词/标签/声优搜索；
-- 作品详情页目录浏览、音轨列表、字幕关联。
-
-### 播放器
-
-- 全屏 / Mini 双形态播放器；
-- Apple Music 风格封面、标题、进度条和控制栏；
-- 拖动进度条时显示缓冲区间；
-- 播放缓存以浅色分段显示；
-- Media Session、后台播放、跨标签页互斥；
-- 封面飞行动画、滑动收起、播放按钮反馈；
-- 歌词/字幕显示、最小化字幕翻译进度圈。
-
-### 我的收藏
-
-- 全部 / 想听 / 在听 / 已听 / 重听 / 搁置筛选；
-- 响应式卡片网格；
-- 封面、标题、社团、发售日、RJ 号、声优、标签、评分、进度；
-- 加载骨架、空状态、错误重试；
-- 请求竞态保护。
-
-### 菜单与搜索
-
-- 侧边菜单支持点击遮罩外任意位置关闭；
-- 菜单入口点击后自动关闭；
-- 标签搜索有独立的大标题搜索结果头部；
-- 标签搜索使用独立 URL，返回/刷新不会丢失结果；
-- 搜索结果数量、返回按钮。
-
-### 字幕翻译
-
-- 详情页“翻译本目录”按钮；
-- 调用本机 Faster-Whisper GPU 流程；
-- 隐藏 PowerShell/cmd 控制台；
-- 实时进度、预计剩余时间；
-- 完成后的翻译字幕关联到播放器。
-
-### 全面汉化
-
-- 菜单开关；
-- 本地 LM Studio 的 `hy-mt3-1.8b`；
-- 翻译作品标题、音轨名、文件名、目录名、播放器标题和字幕；社团、声优名和标签保持原文；
-- 简体化已有中文；
-- 标题/音轨优先，小批次增量更新；
-- 彩虹扫光动画、加载提示；
-- 命中缓存时仍显示开关效果；
-- 译文持久化到 SQLite 缓存；
-- 离开页面后服务端继续翻译未完成任务。
+下面是从零开始的完整教程。
 
 ---
 
-## 3. 技术架构
+## 1. 你需要准备什么
 
-```text
-浏览器
-  │
-  ├── 原生 HTML / CSS / JS（dist-new 源文件，dist 运行时目录）
-  │      ├── SPA 路由
-  │      ├── 瀑布流 / 收藏 / 管理后台
-  │      ├── 全屏 / Mini 播放器
-  │      └── 全面汉化前端队列
-  │
-  ├── Kikoeru 后端（Node.js / Express / SQLite）
-  │      ├── 扫描与元数据
-  │      ├── 认证 / 收藏 / 播放记录
-  │      ├── 媒体流
-  │      └── 字幕任务接口
-  │
-  └── translate-helper（Node.js，端口 28900）
-         ├── Faster-Whisper 任务封装
-         ├── LM Studio OpenAI 兼容接口
-         ├── 内存 + SQLite 翻译缓存
-         └── 后台预翻译
+### 1.1 硬件
+
+- Windows 10 / 11
+- 建议 16GB 以上内存
+- 如果要本地跑 Faster-Whisper：
+  - NVIDIA 显卡，建议 6GB 以上显存
+  - 或 AMD 显卡（使用对应的 ROCm 包）
+  - 或使用 CPU 模式（慢，但能用）
+
+### 1.2 软件清单
+
+| 软件 | 用途 | 是否必须 |
+|---|---|---|
+| Docker Desktop | 运行 Kikoeru 后端 | 推荐 |
+| Git | 拉取项目 | 必须 |
+| Node.js 22+ | 运行 translate-helper | 必须 |
+| LM Studio | 本地全面汉化模型 | 需要汉化时必装 |
+| FFmpeg / ffprobe | 音频时长、字幕处理 | 需要字幕翻译时必装 |
+| Faster-Whisper v1.10 | 日文转中文字幕 | 需要字幕翻译时必装 |
+| 7-Zip | 解压大文件 | 推荐 |
+
+> translate-helper 使用 Node 内置的 `node:sqlite`，请使用 Node.js 22 或更高版本。
+
+---
+
+## 2. 安装基础环境
+
+### 2.1 安装 Git
+
+下载安装：
+
+<https://git-scm.com/download/win>
+
+安装完成后检查：
+
+```powershell
+git --version
 ```
 
-### 为什么翻译缓存放 sqlite
+### 2.2 安装 Node.js
 
-原始音声、字幕和封面属于用户媒体文件，不应该被应用写回。Kikoeru 自身也把 AI 歌词、转码等派生数据放在 `sqlite` / `lyricFolderDir`，因此全面汉化缓存遵循同样结构：
+下载 **LTS 22+**：
 
-```text
-./sqlite/zh-cache.sqlite3
-容器内：/usr/src/kikoeru/sqlite/zh-cache.sqlite3
+<https://nodejs.org/>
+
+安装后检查：
+
+```powershell
+node -v
+npm -v
 ```
 
-不会写入 `<你的音声库目录>\<作品目录>`，也不会改写原始字幕文件。
+### 2.3 安装 Docker Desktop
+
+下载安装：
+
+<https://www.docker.com/products/docker-desktop/>
+
+安装后启动 Docker Desktop，确认：
+
+```powershell
+docker version
+```
+
+### 2.4 安装 FFmpeg
+
+下载 Windows 版本，解压后把 `bin` 目录加入 PATH。
+
+检查：
+
+```powershell
+ffmpeg -version
+ffprobe -version
+```
+
+如果不想配置 PATH，也可以在 `translate-helper/config.json` 里写 `ffprobe` 的绝对路径。
 
 ---
 
-## 4. 目录结构
+## 3. 获取项目
+
+建议安装在：
+
+```text
+D:\Kikoeru
+```
+
+命令：
+
+```powershell
+cd D:\
+git clone https://github.com/<your-account>/kikoeru.git Kikoeru
+cd Kikoeru
+```
+
+如果你下载的是 ZIP，就解压到 `D:\Kikoeru`。
+
+确认目录中有：
+
+```text
+app.js
+package.json
+docker-compose.yml
+dist/
+dist-new/
+translate-helper/
+```
+
+---
+
+## 4. 准备媒体目录
+
+假设你的音声放在：
+
+```text
+E:\Media\DLsite
+```
+
+目录结构最好是：
+
+```text
+E:\Media\DLsite\
+├── RJ00000001\
+│   ├── 01_音轨.wav
+│   ├── 02_音轨.wav
+│   └── cover.jpg
+├── RJ00000002\
+└── ...
+```
+
+每个作品一个文件夹，文件夹名建议使用 RJ 号。
+
+Docker 会把宿主机的媒体目录映射到容器里的：
+
+```text
+/usr/src/kikoeru/VoiceWork
+```
+
+---
+
+## 5. 启动 Kikoeru 后端
+
+有两种方式，任选一种。
+
+---
+
+### 方式 A：Docker（推荐）
+
+#### 5.1 构建自定义镜像
+
+在项目根目录执行：
+
+```powershell
+cd D:\Kikoeru
+docker build -t kikoeru-custom:latest .
+```
+
+第一次构建需要下载 Node 依赖，时间会比较长。
+
+#### 5.2 创建目录
+
+```powershell
+New-Item -ItemType Directory -Force D:\Kikoeru\config
+New-Item -ItemType Directory -Force D:\Kikoeru\covers
+New-Item -ItemType Directory -Force D:\Kikoeru\sqlite
+```
+
+#### 5.3 准备 config.json
+
+如果 `D:\Kikoeru\config` 下没有 `config.json`，先创建一个空对象：
+
+```powershell
+node -e "require('fs').writeFileSync('D:/Kikoeru/config/config.json','{}','utf8')"
+```
+
+后端第一次启动会自动补齐默认配置，并把 `config.json` 写入该目录。
+
+#### 5.4 写 docker-compose.yml
+
+在 `D:\Kikoeru` 下创建：
+
+```yaml
+services:
+  kikoeru:
+    image: kikoeru-custom:latest
+    container_name: kikoeru
+    ports:
+      - "8888:8888"
+    volumes:
+      - E:\Media\DLsite:/usr/src/kikoeru/VoiceWork
+      - D:\Kikoeru\config\config.json:/usr/src/kikoeru/config/config.json
+      - D:\Kikoeru\covers:/usr/src/kikoeru/covers
+      - D:\Kikoeru\sqlite:/usr/src/kikoeru/sqlite
+      - D:\Kikoeru\dist:/usr/src/kikoeru/dist
+    restart: unless-stopped
+```
+
+> 路径按自己的实际情况修改。  
+> 如果你不改端口，浏览器访问 `http://localhost:8888`。  
+> 如果使用 28888 之类的端口，把 `"8888:8888"` 改成 `"28888:8888"`。
+
+#### 5.5 启动
+
+```powershell
+docker compose up -d
+docker logs -f kikoeru
+```
+
+看到类似 `listening on 8888` 即可。
+
+打开：
+
+```text
+http://localhost:8888
+```
+
+#### 5.6 停止/重启
+
+```powershell
+docker compose stop
+docker compose start
+docker compose restart
+```
+
+---
+
+### 方式 B：Node.js 直接运行
+
+如果你不想用 Docker：
+
+```powershell
+cd D:\Kikoeru
+npm install
+node app.js
+```
+
+默认端口 `8888`。
+
+前端静态文件在 `dist/`，后端会直接提供，不需要单独跑 Web 服务器。
+
+---
+
+## 6. 首次进入 Kikoeru
+
+1. 打开 `http://localhost:8888`
+2. 如果启用了认证，先注册管理员账号
+3. 进入「管理后台」
+4. 设置媒体库根目录：
+   - Docker：`/usr/src/kikoeru/VoiceWork`
+   - Node 直接运行：`D:\Kikoeru\VoiceWork` 或你的媒体路径
+5. 点击扫描
+6. 回到首页，应该能看到作品卡片
+
+如果看不到作品：
+
+- 确认媒体目录已正确挂载
+- 确认容器内路径与后台设置一致
+- 查看 `docker logs kikoeru`
+
+---
+
+## 7. 启动 translate-helper
+
+`translate-helper` 是独立于 Kikoeru 容器的 Windows 服务，负责：
+
+- 全面汉化（LM Studio 模型）
+- 字幕翻译（Faster-Whisper）
+- 翻译缓存
+- 任务队列
+
+### 7.1 复制配置
+
+```powershell
+cd D:\Kikoeru\translate-helper
+Copy-Item config.example.json config.json
+```
+
+### 7.2 修改 config.json
+
+最少修改下面几项：
+
+```json
+{
+  "port": 28900,
+  "dbPath": "D:\\Kikoeru\\sqlite\\db.sqlite3",
+  "libraryRoots": {
+    "DLsite": "E:\\Media\\DLsite"
+  },
+  "whisperDir": "D:\\Faster-Whisper-v1.10",
+  "batFile": "运行(翻译)(GPU).bat",
+  "logFile": "latest.log",
+  "ffprobe": "C:\\ffmpeg\\bin\\ffprobe.exe",
+  "llmBaseUrl": "http://127.0.0.1:31234/v1",
+  "llmModel": "hy-mt3-1.8b",
+  "llmTimeoutMs": 120000,
+  "zhCachePath": "D:\\Kikoeru\\sqlite\\zh-cache.sqlite3"
+}
+```
+
+字段说明：
+
+| 字段 | 说明 |
+|---|---|
+| `port` | helper 监听端口，默认 28900 |
+| `dbPath` | Kikoeru 的 SQLite 数据库 |
+| `libraryRoots` | 媒体根目录，key 可自定义 |
+| `whisperDir` | Faster-Whisper 解压目录 |
+| `batFile` | 翻译脚本文件名 |
+| `ffprobe` | ffprobe.exe 路径 |
+| `llmBaseUrl` | LM Studio 的 OpenAI 兼容地址 |
+| `llmModel` | 本地翻译模型名 |
+| `zhCachePath` | 全面汉化缓存数据库 |
+
+> `dbPath` 和 `zhCachePath` 必须是 Windows 宿主机路径，不是 Docker 容器内路径。
+
+### 7.3 手动启动
+
+```powershell
+cd D:\Kikoeru\translate-helper
+node server.js
+```
+
+或者双击：
+
+```text
+start-helper.bat
+```
+
+检查：
+
+```powershell
+Invoke-WebRequest http://127.0.0.1:28900/health
+```
+
+应返回：
+
+```json
+{"ok":true,"service":"kikoeru-translate-helper"}
+```
+
+### 7.4 设置开机自启
+
+```powershell
+cd D:\Kikoeru\translate-helper
+node install-autostart.js
+```
+
+计划任务名：
+
+```text
+Kikoeru Translate Helper
+```
+
+任务动作是：
+
+```text
+node.exe watchdog.js
+```
+
+不依赖 PowerShell，也不会生成 `.ps1` 文件。`watchdog.js` 每 30 秒检查一次 `http://127.0.0.1:28900/health`。
+
+取消自启：
+
+```powershell
+cd D:\Kikoeru\translate-helper
+.\uninstall-autostart.bat
+```
+
+---
+
+## 8. 配置全面汉化（LM Studio）
+
+### 8.1 安装 LM Studio
+
+下载：
+
+<https://lmstudio.ai/>
+
+### 8.2 加载模型
+
+在 LM Studio 中搜索并加载：
+
+```text
+hy-mt3-1.8b
+```
+
+这是混元 Hy-MT3 的 1.8B 专业翻译模型。
+
+> 如果你的 LM Studio 显示的是其他名称，以实际模型名为准，并同步修改 `config.json` 的 `llmModel`。
+
+### 8.3 启动本地服务器
+
+在 LM Studio 中打开 **Local Server**，确认：
+
+- 端口：`31234`
+- OpenAI Compatible API：开启
+
+验证：
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:31234/v1/models
+```
+
+能看到 `hy-mt3-1.8b` 即可。
+
+### 8.4 验证 helper 能连上模型
+
+```powershell
+Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
+```
+
+返回：
+
+```json
+{
+  "ready": true,
+  "model": "hy-mt3-1.8b",
+  "cacheCount": 0
+}
+```
+
+### 8.5 使用全面汉化
+
+打开网页侧边菜单，开启：
+
+```text
+全面汉化 · 实验性功能
+```
+
+行为：
+
+- 首次进入默认关闭；
+- 之后记住上次开关状态；
+- 只翻译当前视口和约 1.5 屏范围；
+- 翻译等待期间持续彩虹扫光；
+- 已翻译内容直接复用缓存；
+- 社团名、声优名、标签不翻译；
+- `Kikoeru` 品牌和界面按钮不翻译；
+- 音轨名里的 `トラック`/track 会翻译成「音轨」，不会变成「卡车」；
+- 失败译文会带有质检退回提示重译，不会切换模型；
+- 检测拒绝回答、粤语、繁体、日语残留和提示词泄漏；
+- 仍不合格时保留原文，不显示拒绝句。
+
+---
+
+## 9. 配置 Faster-Whisper 字幕翻译
+
+### 9.1 下载 v1.10
+
+项目地址：
+
+<https://github.com/TransWithAI/Faster-Whisper-TransWithAI-ChickenRice/releases>
+
+当前最新版：
+
+```text
+v1.10
+```
+
+选择 **translate 翻译版**：
+
+- RTX 50 系：`cu128-translate`
+- RTX 40 系：`cu122-translate` 或 `cu128-translate`
+- RTX 30 系：`cu122-translate`
+- GTX 10/16/20 系：`cu118-translate`
+- AMD：按 `gfx***` 选择
+
+> 必须使用带 `-translate` 的包，它包含海南鸡日文转中文模型。  
+> 不要下载 `-nomodel` 或 `-transcribe`，除非你明确知道自己要做什么。
+
+### 9.2 解压
+
+解压到：
+
+```text
+D:\Faster-Whisper-v1.10
+```
+
+确认目录中有：
+
+```text
+infer.exe
+models\
+运行(翻译)(GPU).bat
+运行(翻译)(GPU,低显存模式).bat
+运行(翻译)(GPU,高显存加速模式).bat
+```
+
+### 9.3 修改 helper 配置
+
+```json
+{
+  "whisperDir": "D:\\Faster-Whisper-v1.10",
+  "batFile": "运行(翻译)(GPU).bat",
+  "logFile": "latest.log"
+}
+```
+
+模式选择：
+
+| 脚本 | 适用场景 |
+|---|---|
+| `运行(翻译)(GPU).bat` | 8GB 左右显存，速度与稳定性平衡，推荐 |
+| `运行(翻译)(GPU,高显存加速模式).bat` | 8GB+ 显存，批处理，速度更快但字幕分段可能更粗 |
+| `运行(翻译)(GPU,低显存模式).bat` | 4–6GB 显存，较慢 |
+| `运行(翻译)(CPU).bat` | 没有可用 GPU |
+
+### 9.4 先单独测试一次
+
+不要一上来就点网页按钮，先用测试目录跑一次：
+
+```powershell
+cd D:\Faster-Whisper-v1.10
+.\运行(翻译)(GPU).bat "D:\test-audio"
+```
+
+如果脚本等待输入，把测试音频文件夹路径拖进去后回车。
+
+检查是否生成：
+
+```text
+sample.srt
+sample.vtt
+sample.lrc
+```
+
+如果没有字幕：
+
+- 检查音频里是否有人声；
+- 检查 CUDA / 显卡驱动；
+- 查看 `latest.log`；
+- 先试低显存模式。
+
+### 9.5 测试 helper 字幕任务
+
+1. 打开一个作品详情页
+2. 点击「翻译本目录」
+3. 观察进度面板
+4. 完成后刷新页面，字幕应关联到音轨
+
+helper 会：
+
+- 递归检查目录；
+- 已有完整字幕时直接提示，不覆盖；
+- 只对缺少字幕的目录启动 Faster-Whisper；
+- 一次只跑一个 Whisper 任务；
+- 后续点击加入队列，串行执行；
+- 每个浏览器会话只看到自己的任务进度；
+- 取消只作用于自己的任务。
+
+---
+
+## 10. 日常使用
+
+### 10.1 扫描新作品
+
+管理后台 → 扫描。
+
+文件监听可按需开启，但大库不建议一直开启。
+
+### 10.2 播放
+
+- 首页点击作品卡片
+- 详情页选择音轨
+- Mini 播放器 / 全屏播放器
+- 进度条已加载区域会以较亮的缓冲色显示
+
+### 10.3 标签搜索
+
+首页点击任意标签：
+
+- 进入独立标签搜索结果页
+- 浏览器返回会回到原来的首页滚动位置
+- 不会跳回顶部
+
+### 10.4 字幕翻译
+
+点击「翻译本目录」：
+
+- 没有字幕 → 加入翻译队列
+- 已有完整字幕 → 提示无需翻译
+- 已有部分字幕 → 只补缺失部分
+
+### 10.5 全面汉化
+
+菜单 → 全面汉化。
+
+这是**实验性功能**，翻译质量取决于本地模型和原文难度。
+
+---
+
+## 11. 翻译行为说明
+
+### 11.1 全面汉化
+
+- 模型：`hy-mt3-1.8b`
+- 本地 LM Studio，不联网翻译
+- 只替换语言，不润色、不改写
+- 标点、数字、英文、空格尽量按原文保留
+- `「」` 不会被改成 `“”`
+- 原文的 `、` 不会被改成 `，`
+- 省略号数量保持
+- 社团、声优、标签保持原文
+- 当前视口 + 约 1.5 屏预加载
+- 滚动才继续，不扫描全库
+- 离开页面后只提交已发现内容，后台低优先级处理
+- 字幕提前预翻译约 12 条
+
+### 11.2 字幕翻译
+
+- Faster-Whisper v1.10
+- 海南鸡 v2 5000 小时日文转中文模型
+- 智能 VAD 分段
+- 单任务串行队列
+- 每个浏览器会话独立显示/取消自己的任务
+- 任务状态默认只返回给发起者
+
+### 11.3 缓存
+
+全面汉化缓存：
+
+```text
+<Kikoeru 数据目录>\sqlite\zh-cache.sqlite3
+```
+
+只保存文本翻译结果，不写入原始音声目录，也不改写字幕文件。
+
+---
+
+## 12. 目录结构
 
 ```text
 kikoeru-source/
 ├── api.js                     # JWT / 路由挂载
-├── app.js                     # Express 入口、SPA history fallback
+├── app.js                     # Express 入口
 ├── auth/                      # 认证
 ├── config/                    # 后端配置
-├── database/                  # SQLite schema、迁移、查询
-├── filesystem/                # 扫描、目录、字幕关联
+├── database/                  # SQLite schema / 查询
+├── filesystem/                # 扫描 / 目录 / 字幕关联
 ├── routes/                    # API 路由
 ├── scraper/                   # 元数据抓取
-├── utils/                     # 工具函数
-├── dist-new/                  # 本项目自定义前端源文件（纯 HTML/CSS/JS）
-├── dist/                      # 可直接部署的运行时前端，与 dist-new 同步
+├── dist-new/                  # 原生前端源文件
+├── dist/                      # 运行时前端
 ├── translate-helper/          # 本地翻译 helper
 │   ├── server.js
 │   ├── config.example.json
@@ -146,247 +684,147 @@ kikoeru-source/
 └── README.md
 ```
 
-> `frontend/` 是上游 Quasar 前端源码，和本项目实际使用的 `dist-new/` 原生前端不是同一套代码。本项目的 UI 修改以 `dist-new/` 为准。
+> `frontend/` 是上游 Quasar 前端源码，不是本项目实际使用的原生前端。UI 修改以 `dist-new/` 为准。
 
 ---
 
-## 5. 运行环境
+## 13. 常见问题
 
-### 后端
+### Q1：点击「翻译本目录」报代码 1
 
-- 后端 Node.js 18+；
-- translate-helper 需要 Node.js 22+（使用内置 `node:sqlite`；本项目验证环境为新版 Node）；
-- SQLite
-- FFmpeg / ffprobe
-- 可选 Docker
+按顺序检查：
 
-### 前端
+1. `translate-helper/config.json` 里的 `whisperDir` 是否存在；
+2. `batFile` 是否与目录中的脚本名完全一致；
+3. 中文路径是否乱码；
+4. 单独运行 `.bat` 是否正常；
+5. 查看 `Faster-Whisper` 目录下的 `latest.log`。
 
-无需构建，直接部署静态文件。
+典型错误是 `batFile` 写成乱码，例如：
 
-### 翻译 helper / 全面汉化
+```text
+运行(GPU,低显存模式).bat
+```
 
-- Windows 10/11；
-- Node.js；
-- LM Studio，本地服务器默认 `http://127.0.0.1:31234/v1`；
-- 模型：`hy-mt3-1.8b`；
-- 失败译文用 `hy-mt3-1.8b` 以“质检退回”提示重译，不切换模型；
-- 若使用字幕转写，还需要 `<Faster-Whisper 目录>` 和 NVIDIA GPU 环境。
+而新版 v1.10 的脚本已经变成：
+
+```text
+运行(翻译)(GPU).bat
+```
+
+### Q2：提示 `BUSY` / 已有任务
+
+说明队列里已有任务：
+
+- 等当前任务完成；
+- 或在当前任务的页面取消；
+- 不要重复点击同一目录。
+
+### Q3：全面汉化没有反应
+
+1. LM Studio 是否加载了模型；
+2. Local Server 是否是 `31234`；
+3. `http://127.0.0.1:28900/api/zh/status` 是否 `ready:true`；
+4. `config.json` 的 `llmModel` 是否与 LM Studio 模型名一致；
+5. 浏览器是否硬刷新过。
+
+### Q4：模型输出拒绝回答/粤语/繁体
+
+helper 会自动检测并重译一次；仍失败会保留原文，不会显示拒绝句。
+
+如果大量出现，请检查：
+
+- 模型是否加载正确；
+- 是否需要更新 LM Studio；
+- 是否使用了错误的模型名。
+
+### Q5：字幕时间轴不准
+
+优先使用 Faster-Whisper v1.10，并确认：
+
+- 使用 `-translate` 包；
+- 使用 `运行(翻译)(GPU).bat`；
+- 查看 `generation_config.json5` 的 VAD 参数；
+- 长音频优先保持默认智能 VAD 分段。
+
+### Q6：显存不足
+
+- 8GB：优先普通 GPU 模式
+- 6GB：低显存模式
+- 4GB：低显存模式或 CPU
+- 报 CUDA OOM 时不要同时跑两个 Whisper 任务
+
+### Q7：端口冲突
+
+- Kikoeru 默认 `8888`
+- helper 默认 `28900`
+- LM Studio 默认 `31234`
+
+改端口后，前端、helper 配置和 Docker 映射要同步修改。
+
+### Q8：Docker 里看不到新前端
+
+确认容器挂载了宿主机的 `dist`，或者重新构建镜像：
+
+```powershell
+docker build -t kikoeru-custom:latest .
+docker compose up -d
+```
+
+浏览器强制刷新。
 
 ---
 
-## 6. 快速部署
+## 14. 升级与回滚
 
-### 6.1 后端
-
-```bash
-npm install
-node app.js
-```
-
-默认监听 `8888`。生产环境建议用 Docker 或进程守护。
-
-### 6.2 前端
-
-前端源文件位于 `dist-new/`，可直接部署的运行时副本位于 `dist/`（已包含在仓库中）。修改 `dist-new/` 后重新同步：
+### 14.1 升级项目
 
 ```powershell
-robocopy .\dist-new .\dist /MIR
+cd D:\Kikoeru
+git pull
+docker build -t kikoeru-custom:latest .
+docker compose up -d
 ```
 
-`dist/index.html` 中静态资源带有版本号（当前 `v92`）。修改 CSS/JS 后需要同步提升 `?v=`，避免浏览器缓存旧文件。
+升级前备份：
 
-### 6.3 Docker
-
-```yaml
-services:
-  kikoeru:
-    image: kikoeru-custom:latest
-    container_name: kikoeru
-    ports:
-      - "28888:8888"
-    volumes:
-      - /path/to/media:/usr/src/kikoeru/VoiceWork
-      - /path/to/kikoeru/config.json:/usr/src/kikoeru/config/config.json
-      - /path/to/kikoeru/covers:/usr/src/kikoeru/covers
-      - /path/to/kikoeru/sqlite:/usr/src/kikoeru/sqlite
-      - /path/to/kikoeru/dist:/usr/src/kikoeru/dist
-    restart: unless-stopped
+```text
+config/config.json
+sqlite/
+covers/
 ```
 
-### 6.4 translate-helper
+### 14.2 升级 Faster-Whisper
 
-```powershell
-cd translate-helper
-node server.js
-```
+1. 下载新版 `-translate` 包
+2. 解压到新目录，不要覆盖旧目录
+3. 先单独测试
+4. 修改 helper 的 `whisperDir` 和 `batFile`
+5. 重启 helper
+6. 失败时改回旧目录
 
-或双击 `start-helper.bat`。默认监听 `28900`。
-
-Windows 自动启动：
-
-```powershell
-cd translate-helper
-node install-autostart.js
-```
-
-计划任务名：`Kikoeru Translate Helper`。任务动作直接运行 `node.exe watchdog.js`，不依赖 PowerShell，也不会生成 `.ps1` 文件。
-
-`watchdog.js` 每 30 秒检查一次 `http://127.0.0.1:28900/health`，helper 异常退出时自动重新拉起。这样可避免杀毒软件把旧的“PowerShell + Invoke-WebRequest + Start-Process”内联 watchdog 误判为下载器/加载器。
-
-### 6.5 LM Studio
-
-1. 在 LM Studio 中加载 `hy-mt3-1.8b`；
-2. 启动 Local Server，OpenAI 兼容接口默认端口 `31234`；
-3. 确认：
-
-```powershell
-Invoke-WebRequest http://127.0.0.1:31234/v1/models
-```
-
-首次使用先复制 `translate-helper/config.example.json` 为 `translate-helper/config.json`，再按下面修改：
+示例回滚配置：
 
 ```json
 {
-  "llmBaseUrl": "http://127.0.0.1:31234/v1",
-  "llmModel": "hy-mt3-1.8b",
-  "llmTimeoutMs": 120000,
-  "zhCachePath": "./sqlite/zh-cache.sqlite3"
+  "whisperDir": "D:\\Faster-Whisper",
+  "batFile": "运行(GPU,低显存模式).bat"
 }
 ```
 
----
+### 14.3 清理翻译缓存
 
-## 7. 全面汉化说明
-
-### 使用方式
-
-打开侧边菜单，开启「全面汉化」。
-
-开启后：
-
-- 页面标题、作品标题、音轨名、文件/目录名、播放器标题、字幕会逐步替换为简体中文；社团、声优名和标签保留原文；
-- 标题和音轨名优先；
-- 每次只请求 6 条左右，先返回的批次立即更新；
-- 文件等较低优先级内容随后处理；
-- 顶部显示「正在汉化…」；
-- 文本等待翻译时持续彩虹扫光，完成后直接替换为译文；
-- 不再使用灰色 pending 状态；
-- 即使所有内容命中缓存，开启开关仍会显示加载与一次性彩虹效果；
-- 关闭开关立即恢复原文。
-
-### 翻译队列
-
-- 只替换语言，不润色、不改写；
-- 标点、数字、英文和空格按原文保留；「」不会变成“”，、不会变成，，省略号数量不变；
-- 只汉化当前视口和约 1.5 屏预加载区域；滚动或无限滚动加载后才继续，不扫描全库；
-- 品牌 `Kikoeru` 和界面标签（我的收藏、搜索结果、管理后台等）不参与翻译；
-- 仅作品标题会替换顶部页面标题，品牌和功能页标题保持原文；
-- 未翻译内容持续显示流动彩虹，不再变灰；模型返回后直接替换为译文；
-- 同一文本已经翻译并缓存后，详情页、Mini 播放器和全屏播放器直接复用，不再重复翻译或重复播放彩虹；
-- 长标题滚动时使用 aria-hidden 副本，副本不参与翻译，避免“删除副本→重建副本”的死循环导致页面卡死；
-- 打开全面汉化开关时，即使内容来自缓存，也会播放一次彩虹动画；Mini/全屏播放器后续复用缓存时则直接显示，不重复动画。
-- 缓存文本第一次出现在页面时也会播放彩虹；同一文本的播放器重复节点直接复用，不重复动画。
-- 全面汉化开关使用独立本地缓存键：首次进入默认关闭，之后记住上次选择；升级后的旧开关状态不会自动继承。
-- 侧边菜单打开时，第一次点击菜单外只关闭菜单，不会穿透到“我的收藏”等页面内容触发跳转；再次点击才执行内容操作。
-- 如果模型对日文标题只输出英文，会自动重试；仍失败则保留日文，不显示英文；
-- 每次译文会检测残留假名、整句英文和“原文未翻译”；命中后自动重试一次；仍失败保留原文且不写入缓存，下次还会再试；
-- 音频音轨名里的「トラック」/track 固定按“音轨”处理，不会被混元译成“卡车”；
-- 译文还会检测拒绝回答、粤语用字和日文汉字；命中后带着原文和初稿让模型重译一次；仍失败则保留原文，不展示拒绝句/粤语；
-- 模型如果复述“你上次残留了…”“质检退回…”等提示词说明，也会被识别为无效译文并用普通翻译请求重来；
-- 已是简体中文的字幕直接跳过，不送模型；`・`、`ー` 不再被误判成日文假名导致重复重试；
-- 退出页面时只提交已发现内容的预翻译队列（最多 240 条），后台低优先级处理；
-- 字幕会提前滚动预翻译当前进度之后约 12 条，播放到该行时直接命中缓存；
-- 字幕彩虹动画缩短到约 0.36 秒，约 0.18 秒就替换译文，不影响阅读；
-- 全屏播放器使用更亮的彩虹渐变和轻微白色辉光，避免在深色背景上发黑。
-- 彩虹动画使用 forwards 填充，类名在动画结束后才移除，避免结束瞬间回到起始帧造成闪一下。
-- 彩虹类名由 animationend 事件清理，不再依赖可能早于/晚于动画的固定计时器。
-- 标题/音轨：每批最多 6 条；
-- helper 内部每批最多 6 条调用本地模型；
-- 混元翻译模型通过 `reasoning_effort: "none"` 关闭思考，批处理更快；
-- 本地翻译模型使用 LM Studio，不访问在线翻译服务；
-- 正常页面翻译优先级高于后台预翻译；
-- 离开页面时，前端把尚未处理的文本提交到 `/api/zh/prefetch`，helper 在后台低优先级继续翻译并写缓存。
-
-### 缓存
+关闭全面汉化后，可以删除：
 
 ```text
-./sqlite/zh-cache.sqlite3
+sqlite\zh-cache.sqlite3
 ```
 
-表：
-
-```sql
-CREATE TABLE zh_text (
-  source TEXT PRIMARY KEY,
-  translated TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-```
-
-- 翻译字符串按原文去重；
-- helper 重启后仍保留；
-- 页面关闭后已提交任务继续完成；
-- 字幕译文按行缓存，不改写原字幕文件；
-- 不写入作品目录。
-
-### 接口
-
-```http
-GET  /api/zh/status
-POST /api/zh/translate   {"texts":["...","..."]}
-POST /api/zh/prefetch    {"texts":["...","..."]}
-```
-
-`/api/zh/translate` 同步返回：
-
-```json
-{"ok":true,"translations":["...","..."]}
-```
-
-`/api/zh/prefetch` 立即返回 `202`，翻译在后台继续。
+重启 helper 会重新建立空缓存。
 
 ---
 
-## 8. 字幕翻译 helper 接口
-
-```http
-GET  /health
-GET  /api/translate/status
-POST /api/translate        {"workId":123,"folders":["子目录"]}
-POST /api/translate/cancel
-```
-
-行为：
-
-- 递归检查当前目录；
-- 已有字幕时直接报错，不覆盖原字幕；
-- 无字幕且有音频时启动 Faster-Whisper；
-- 进度来自 Faster-Whisper 日志；
-- 完成后详情页重新加载并关联字幕。
-
-详细说明见 `translate-helper/README.txt`。
-
----
-
-## 9. 前端实现要点
-
-- 原生 SPA，无构建步骤；
-- 瀑布流按最短列插入；
-- 全屏播放器使用 transform/opacity 动画，避免布局抖动；
-- 进度条使用 `audio.buffered` 多区间绘制；
-- Mini 进度缓存层被裁剪到已播放位置之后；
-- 全屏和小屏播放器共享同一个 `Player` 单例；
-- 收藏页、菜单、搜索页都使用响应式布局；
-- 全面汉化使用 DOM MutationObserver + 文本任务队列，不修改 API 原始数据；
-- 标签点击仍使用原始日文值搜索，显示层汉化不影响检索；
-- 静态资源版本号统一维护在 `dist/index.html`，当前 `v92`。
-
----
-
-## 10. 开发与检查
-
-前端是纯静态文件，修改后至少执行：
+## 15. 开发与检查
 
 ```powershell
 node --check dist/js/app.js
@@ -394,73 +832,41 @@ node --check dist/js/player.js
 node --check translate-helper/server.js
 ```
 
-确认容器内资源版本：
+资源版本：
 
-```powershell
-Invoke-WebRequest http://127.0.0.1:28888/
+```text
+dist/index.html 当前 ?v=98
 ```
 
-确认 helper：
+修改前端后同时更新 `?v=`，避免浏览器继续使用旧缓存。
+
+检查服务：
 
 ```powershell
+Invoke-WebRequest http://127.0.0.1:8888/
 Invoke-WebRequest http://127.0.0.1:28900/health
 Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
 ```
 
 ---
 
-## 11. 安全与隐私
+## 16. 安全与隐私
 
-- 全面汉化只访问本机 LM Studio，不调用在线翻译服务；
-- 原始音声目录不写入翻译结果；
-- 缓存位于 Kikoeru 的 sqlite 持久化目录；
-- 28900 端口不应暴露到公网；
-- GitHub 仓库中不要提交数据库、封面、音声和真实密钥；
-- 生产环境请修改 `config.json` 中的 `jwtsecret` / `md5secret`。
-
----
-
-## 12. 常见问题
-
-### 全面汉化没有反应
-
-1. 确认 LM Studio 已加载 `hy-mt3-1.8b`；
-2. 确认 Local Server 端口为 `31234`；
-3. 打开 `http://127.0.0.1:28900/api/zh/status`；
-4. 检查 `translate-helper` 是否在运行；
-5. 查看 helper 控制台错误。
-
-### 翻译很慢
-
-- 本地模型速度取决于显卡和模型加载状态；
-- 首次请求可能需要加载模型；
-- 当前采用小批次增量翻译，先返回标题/音轨；
-- 文件等低优先级内容会稍后完成；
-- 已翻译内容会从 SQLite 缓存直接返回。
-
-### 关闭页面后翻译是否继续
-
-会。页面离开时未完成的文本通过 `/api/zh/prefetch` 提交，helper 后台继续翻译并写入缓存。
-
-### 缓存会写入作品文件夹吗
-
-不会。缓存只写入：
-
-```text
-./sqlite/zh-cache.sqlite3
-```
-
-### 字幕会被改写吗
-
-不会。字幕译文按行缓存，原始 `.srt/.lrc/.vtt/.ass` 文件保持不变。
+- 音声、字幕、封面和数据库不要提交到 GitHub；
+- `translate-helper/config.json` 不要提交，里面可能有本机路径；
+- `28900` 端口不要直接暴露到公网；
+- 如果要在局域网以外访问，请使用反向代理、VPN 或认证；
+- `clientId` 只是浏览器会话隔离，不是强认证；
+- 生产环境请修改后端 `jwtsecret` 和 `md5secret`；
+- 翻译全部在本机完成。
 
 ---
 
-## 13. 上游与许可证
+## 17. 上游与许可证
 
 - 上游后端：<https://github.com/kikoeru-project/kikoeru>
 - 上游前端：<https://github.com/kikoeru-project/kikoeru-quasar>
 - 本定制仓库：<https://github.com/<your-account>/kikoeru>
-- License: GPL-3.0-only，详见 `LICENSE`。
+- License: GPL-3.0-only，详见 [LICENSE](LICENSE)
 
-本项目保留上游版权与许可证，前端定制、翻译 helper 和本地化逻辑作为同仓库扩展发布。
+本项目保留上游版权与许可证。前端定制、翻译 helper、本地化逻辑作为同仓库扩展发布。
