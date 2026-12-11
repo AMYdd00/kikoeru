@@ -4,7 +4,7 @@ Kikoeru 字幕翻译 helper
 用途
 ----
 给 Kikoeru 详情页的「翻译本目录」按钮提供本机接口，调用：
-<Faster-Whisper 目录>\运行(GPU,低显存模式).bat
+<Faster-Whisper 目录>\运行(翻译)(GPU).bat
 
 启动
 ----
@@ -114,7 +114,7 @@ Kikoeru 本身也把 AI 歌词等派生数据放在 sqlite（lyricFolderDir）�
 行为
 ----
 - 递归检查当前目录；已有 .srt/.lrc/.vtt/.ass/.ssa 时直接报错，不启动翻译。
-- 没有字幕且有音频时，启动低显存 GPU 模式。
+- 没有字幕且有音频时，启动 GPU 翻译模式。
 - 字幕翻译任务串行执行；已有任务时再点“翻译本目录”会加入队列。
 - 不同浏览器会话共享一条 FIFO 队列；状态只返回自己的任务，取消只作用于自己的任务。
 - 翻译进程通过隐藏的 PowerShell/cmd 控制台运行，不会弹出 cmd 窗口。

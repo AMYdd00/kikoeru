@@ -5,7 +5,7 @@
     "DLsite": "C:\\path\\to\\media"
   },
   "whisperDir": "C:\\path\\to\\Faster-Whisper",
-  "batFile": "运行(GPU,低显存模式).bat",
+  "batFile": "运行(翻译)(GPU).bat",
   "logFile": "latest.log",
   "ffprobe": "C:\\path\\to\\ffmpeg\\bin\\ffprobe.exe",
   "llmBaseUrl": "http://127.0.0.1:31234/v1",
