@@ -5,7 +5,7 @@
 > 所有翻译都在你自己的电脑上完成，不上传音声、字幕或文本到在线翻译服务。
 
 - 仓库：<https://github.com/<your-account>/kikoeru>
-- 前端静态资源版本：`v138`
+- 前端静态资源版本：`v139`
 - 许可证：GPL-3.0
 
 ---
@@ -329,7 +329,12 @@ Copy-Item config.example.json config.json
   "llmModel": "hy-mt3-1.8b",
   "llmTimeoutMs": 120000,
   "llmConcurrency": 4,
-  "zhCachePath": "D:\\Kikoeru\\sqlite\\zh-cache.sqlite3"
+  "zhCachePath": "D:\\Kikoeru\\sqlite\\zh-cache.sqlite3",
+  "recordingRoots": [
+    { "name": "录播", "path": "E:\\Library\\录播" },
+    { "name": "猫羽かりん", "path": "E:\\Backup\\H\\Bangumi\\猫羽かりん" }
+  ],
+  "recordingCoverRoot": "D:\\Kikoeru\\books\\covers\\recordings"
 }
 ```
 
@@ -347,6 +352,10 @@ Copy-Item config.example.json config.json
 | `llmModel` | 本地翻译模型名 |
 | `llmConcurrency` | 全面汉化请求并行数，默认 4，可设 1–8；需要 LM Studio 自身也开启对应并行数 |
 | `zhCachePath` | 全面汉化缓存数据库 |
+| `bookRoot` | nhentai 本子仓库目录（下载的 zip / 解压页保存位置） |
+| `coverRoot` | 本子封面目录 |
+| `recordingRoots` | 录播根目录数组，可写字符串路径，或 `{ "name": "显示名称", "path": "目录" }`；路径为宿主机绝对路径 |
+| `recordingCoverRoot` | 录播视频缩略图缓存目录（可选，默认在 sqlite 目录下的 `recordings-covers`） |
 
 > `dbPath` 和 `zhCachePath` 必须是 Windows 宿主机路径，不是 Docker 容器内路径。
 
@@ -402,6 +411,60 @@ node.exe watchdog.js
 cd D:\Kikoeru\translate-helper
 .\uninstall-autostart.bat
 ```
+
+### 7.5 给新部署添加媒体文件夹（音声 / 本子 / 录播）
+
+三个库的路径是分开配置的，目录必须在 helper 或 Kikoeru 实际能访问的位置：
+
+| 类型 | 在哪里配置 | 字段 / 操作 |
+|---|---|---|
+| 音声 | Kikoeru 的 `config.json` + `docker-compose.yml` | `rootFolders` 的 `name` / `path`，并把宿主机目录挂载到容器内对应路径 |
+| 音声翻译/字幕 | helper 的 `config.json` | `libraryRoots`，key 必须和 Kikoeru 的根目录 `name` 一致，value 是 helper 能访问的宿主机路径 |
+| nhentai 本子 | helper 的 `config.json`，或在「我的本子 → 设置」里由管理员修改 | `bookRoot`（zip/解压页仓库）、`coverRoot`（封面）、可选 `telegramRoot` / `telegramCoverRoot` |
+| 录播 | helper 的 `config.json` | `recordingRoots`、`recordingCoverRoot` |
+
+**音声例子**（Docker）：宿主机有两个音声目录，分别挂载成两个容器目录，然后在 Kikoeru 的 `config.json` 里添加同名根目录：
+
+```yaml
+# docker-compose.yml 的 kikoeru.volumes
+volumes:
+  - E:/Audio/DLsite:/usr/src/kikoeru/VoiceWork/DLsite
+  - E:/Audio/Other:/usr/src/kikoeru/VoiceWork/Other
+```
+
+```json
+// Kikoeru config.json
+"rootFolders": [
+  { "name": "DLsite", "path": "/usr/src/kikoeru/VoiceWork/DLsite" },
+  { "name": "Other", "path": "/usr/src/kikoeru/VoiceWork/Other" }
+]
+```
+
+helper 的 `config.json` 同步配置宿主机映射（key 与 `name` 一致）：
+
+```json
+"libraryRoots": {
+  "DLsite": "E:\\Audio\\DLsite",
+  "Other": "E:\\Audio\\Other"
+}
+```
+
+改完后重启 Kikoeru，并在管理后台重新扫描音声；新目录需要重新扫描后才会出现。
+
+**本子例子**：把 `bookRoot` 指向放 nhentai zip / 解压页的目录，`coverRoot` 指向封面目录；如果由管理员在「我的本子 → 设置」里保存，会写入本子数据库的全局设置。
+
+**录播例子**：在 helper 的 `config.json` 里把任意多个目录加入 `recordingRoots`：
+
+```json
+"recordingRoots": [
+  { "name": "录播", "path": "E:\\Library\\录播" },
+  { "name": "猫羽かりん", "path": "E:\\Backup\\H\\Bangumi\\猫羽かりん" },
+  { "name": "レナ・ベースティア", "path": "E:\\Backup\\H\\Bangumi\\レナ・ベースティア" },
+  { "name": "SUZUASMR", "path": "E:\\Backup\\H\\Bangumi\\SUZUASMR" }
+]
+```
+
+`name` 是页面上的来源筛选名称；不写 `name` 时使用文件夹名。也可以直接写字符串路径数组。录播只由 helper 的 `books-service.js` 读取宿主机文件，不需要挂载进 Kikoeru 容器。修改后重启 helper 的 books-service（或整个 translate-helper），再进入「录播」点「刷新」。
 
 ---
 
@@ -786,6 +849,17 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - 需要在 `docker-compose.yml` 的 kikoeru 服务设置与 helper `config.json` 相同的 `HELPER_PROXY_SECRET` / `helperProxySecret`。
 - 本子 API 已拆分为独立的 `books-service.js`（默认 28902），watchdog 同时守护 `server.js`（28900）和 books-service；Kikoeru 的 `/api/helper-books` 通过 `HELPER_BOOKS_PORT` 指向 28902，因此书库更新或重启不会中断正在进行的 TG 扫描；
 - 全面汉化 API 由独立的 `zh-service.js`（默认 28904）提供，Kikoeru 的 `/api/helper/api/zh` 通过 `HELPER_ZH_PORT` 指向它；watchdog 会同时守护该进程；
+
+---
+
+### 10.9 录播
+
+- 侧边菜单「录播」是管理员页面，读取 helper `config.json` 的 `recordingRoots`；
+- 支持 mp4 / mkv / webm / mov 视频和 m4a / mp3 / aac / wav / flac 等音频；同一个文件名（去掉扩展名）的多种格式会合并成一张卡片，在播放页可切换 MP4 / M4A 等版本；
+- 录播目录按日期倒序显示，可按来源筛选和搜索标题；视频缩略图由 ffmpeg 从视频中截取并缓存到 `recordingCoverRoot`，音频或取帧失败时显示占位图；
+- 播放页使用浏览器原生视频/音频播放器，支持拖动进度（管理员通过同源代理流式播放，支持 Range 请求）；文件缺失或损坏时会提示无法播放；
+- 录播封面/视频接口只接受管理员登录 JWT，经 `/api/helper-recordings` 同源代理访问，不直接暴露宿主机路径；
+- 录播列表返回时保留离开前的滚动位置；搜索词和来源筛选在当前会话中也保留。
 
 ---
 

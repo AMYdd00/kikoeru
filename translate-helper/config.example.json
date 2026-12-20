@@ -1,4 +1,4 @@
-﻿{
+{
   "port": 28900,
   "dbPath": "C:\\path\\to\\kikoeru\\sqlite\\db.sqlite3",
   "libraryRoots": {
@@ -44,8 +44,16 @@
     "vtt",
     "ass",
     "ssa"
-  ]
+  ],
+  "recordingRoots": [
+    {
+      "name": "录播",
+      "path": "C:\\path\\to\\recordings"
+    },
+    {
+      "name": "另一个录播目录",
+      "path": "D:\\path\\to\\more-recordings"
+    }
+  ],
+  "recordingCoverRoot": "C:\\path\\to\\kikoeru\\books\\covers\\recordings"
 }
-
-
-

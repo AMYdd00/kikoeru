@@ -7,6 +7,7 @@ const path = require('path');
 const http = require('http');
 const { handle } = require('./books');
 const telegramTags = require('./telegram-tags');
+const recordings = require('./recordings');
 
 const BASE = __dirname;
 let port = 28902;
@@ -36,6 +37,13 @@ const server = http.createServer(function(req, res) {
   }
   if (url.pathname === '/api/telegram-tags' || url.pathname.startsWith('/api/telegram-tags/')) {
     telegramTags.handle(req, res, url).catch(function(err) {
+      if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json' });
+      if (!res.headersSent) res.end(JSON.stringify({ error: String(err.message || err) }));
+    });
+    return;
+  }
+  if (url.pathname === '/api/recordings' || url.pathname.startsWith('/api/recordings/')) {
+    recordings.handle(req, res, url).catch(function(err) {
       if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json' });
       if (!res.headersSent) res.end(JSON.stringify({ error: String(err.message || err) }));
     });

@@ -971,6 +971,9 @@ var allWorks = [];
     var btag = path.match(/^\/books\/tag\/([^/]+)$/);
     if (btag) return ['/books/tag/:slug', showBookTagSearchPage, [decodeURIComponent(btag[1])]];
     if (path === '/telegram') return ['/telegram', showTelegramPage, []];
+    if (path === '/recordings') return ['/recordings', showRecordingsPage, []];
+    var recordingMatch = path.match(/^\/recordings\/([^/]+)$/);
+    if (recordingMatch) return ['/recordings/:id', showRecordingPlayerPage, [decodeURIComponent(recordingMatch[1])]];
     var tgTag = path.match(/^\/telegram\/tag\/([^/]+)$/);
     if (tgTag) return ['/telegram/tag/:canonical', showTelegramTagSearchPage, [decodeURIComponent(tgTag[1])]];
     if (path === '/search') return ['/search', showGlobalSearchPage, []];
@@ -1124,6 +1127,8 @@ var allWorks = [];
     if (el) el.innerHTML = '<span class="material-symbols-rounded">person</span> ' + (currentUser.name || '用户');
     var adminBtn = document.getElementById('adminMenuBtn');
     if (adminBtn) adminBtn.style.display = (currentUser.group === 'administrator') ? '' : 'none';
+    var recordingsBtn = document.getElementById('recordingsMenuBtn');
+    if (recordingsBtn) recordingsBtn.style.display = (currentUser.group === 'administrator') ? '' : 'none';
     var colBtn = document.getElementById('collectionMenuBtn');
     if (colBtn) colBtn.style.display = '';
   }
@@ -4386,6 +4391,178 @@ var seekOpts = [5,10,15,30,60];
       requestAnimationFrame(function() { bookReaderScrollToPage(start - 1, false); });
     } catch (err) {
       content.innerHTML = '<div class="books-empty">加载阅读器失败：' + esc(err.message || '未知错误') + '</div>';
+    }
+  }
+
+  // ==================== 录播 ====================
+  var recordingsState = { items: null, sources: [], q: '', source: '', loading: false };
+  function recordingsEndpoint(path) {
+    return '/api/helper-recordings' + (path || '');
+  }
+  function recordingsApi(path, options) {
+    options = options || {};
+    return fetch(recordingsEndpoint(path), {
+      method: options.method || 'GET',
+      headers: (function() {
+        var h = { 'Content-Type': 'application/json' };
+        var token = API.getToken();
+        if (token) h.Authorization = 'Bearer ' + token;
+        return h;
+      })(),
+      cache: 'no-store',
+    }).then(function(res) {
+      return res.json().catch(function() { return {}; }).then(function(data) {
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        return data;
+      });
+    });
+  }
+  function recordingMime(ext) {
+    return ({
+      mp4: 'video/mp4', mkv: 'video/x-matroska', webm: 'video/webm', mov: 'video/quicktime',
+      m4a: 'audio/mp4', mp3: 'audio/mpeg', aac: 'audio/aac', wav: 'audio/wav', flac: 'audio/flac',
+      ogg: 'audio/ogg', opus: 'audio/ogg', wma: 'audio/x-ms-wma',
+    })[String(ext || '').toLowerCase()] || 'application/octet-stream';
+  }
+  function recordingFormatSize(bytes) {
+    var n = Number(bytes) || 0;
+    if (n >= 1024 * 1024 * 1024) return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+    if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(0) + ' MB';
+    return Math.max(1, Math.round(n / 1024)) + ' KB';
+  }
+  function recordingCardHtml(item) {
+    var thumb = withHelperToken(recordingsEndpoint('/thumb?id=' + encodeURIComponent(item.id)));
+    var formats = (item.variants || []).map(function(v) { return String(v.ext || '').toUpperCase(); }).join(' / ');
+    var meta = [item.date || '', item.source || '', formats].filter(Boolean).join(' · ');
+    return '<article class="recording-card" data-recording-id="' + esc(item.id) + '" onclick="window.app.navigate(\'/recordings/' + esc(item.id) + '\')">' +
+      '<div class="recording-thumb"><img loading="lazy" decoding="async" src="' + esc(thumb) + '" alt=""><span class="recording-play-badge">▶</span></div>' +
+      '<div class="recording-card-body"><h3 class="recording-card-title">' + esc(item.title || '') + '</h3>' +
+      '<div class="recording-card-meta">' + esc(meta) + '</div></div></article>';
+  }
+  function renderRecordingSourceChips() {
+    var wrap = document.getElementById('recordingSources');
+    if (!wrap) return;
+    var html = '<button type="button" class="recording-source-chip' + (recordingsState.source === '' ? ' on' : '') + '" onclick="window.app.recordingsSource(\'\')">全部</button>';
+    (recordingsState.sources || []).forEach(function(source) {
+      html += '<button type="button" class="recording-source-chip' + (recordingsState.source === source ? ' on' : '') + '" data-recording-source="' + esc(source) + '" onclick="window.app.recordingsSource(this.getAttribute(\'data-recording-source\'))">' + esc(source) + '</button>';
+    });
+    wrap.innerHTML = html;
+  }
+  function renderRecordingsList() {
+    var grid = document.getElementById('recordingsGrid');
+    if (!grid) return;
+    renderRecordingSourceChips();
+    var all = recordingsState.items || [];
+    var query = String(recordingsState.q || '').trim().toLowerCase();
+    var items = all.filter(function(item) {
+      if (recordingsState.source && item.source !== recordingsState.source) return false;
+      if (!query) return true;
+      return (String(item.title || '') + ' ' + String(item.source || '') + ' ' + String(item.folder || '')).toLowerCase().indexOf(query) >= 0;
+    });
+    var count = document.getElementById('recordingsCount');
+    if (count) count.textContent = query || recordingsState.source ? (items.length + ' / ' + all.length + ' 个') : (all.length + ' 个');
+    if (!items.length) {
+      grid.innerHTML = '<div class="books-empty">' + (all.length ? '没有符合条件的录播' : '还没有录播') + '</div>';
+      return;
+    }
+    grid.innerHTML = items.map(recordingCardHtml).join('');
+  }
+  async function loadRecordingsData(refresh) {
+    if (recordingsState.loading) return;
+    recordingsState.loading = true;
+    try {
+      var data = await recordingsApi('/list' + (refresh ? '?refresh=1' : ''));
+      recordingsState.items = data.items || [];
+      recordingsState.sources = data.sources || [];
+      if (recordingsState.source && recordingsState.sources.indexOf(recordingsState.source) < 0) recordingsState.source = '';
+      renderRecordingsList();
+    } catch (err) {
+      var grid = document.getElementById('recordingsGrid');
+      if (grid) grid.innerHTML = '<div class="books-empty">加载录播失败：' + esc(err.message || '未知错误') + '</div>';
+    } finally {
+      recordingsState.loading = false;
+    }
+  }
+  async function showRecordingsPage() {
+    $('#pageTitle').textContent = '录播';
+    var content = document.getElementById('content');
+    content.innerHTML = '<div class="books-page recordings-page fade-in">' +
+      '<div class="books-head"><div class="books-title-row"><h1>录播</h1>' +
+      '<div class="books-head-actions"><button class="nhentai-search-btn" onclick="window.app.recordingsRefresh()">刷新</button></div></div>' +
+      '<span class="books-count-inline"><span id="recordingsCount">0 个</span> · 按日期倒序</span></div>' +
+      '<div class="tg-import-row recordings-search-row"><input id="recordingSearchInput" type="text" placeholder="搜索录播标题" autocomplete="off"><button class="nhentai-search-btn" onclick="window.app.recordingsSearch()">搜索</button></div>' +
+      '<div class="recording-sources" id="recordingSources"></div>' +
+      '<div class="recordings-grid" id="recordingsGrid"><div class="books-empty">加载中…</div></div>' +
+      '</div>';
+    content.scrollTop = 0;
+    var input = document.getElementById('recordingSearchInput');
+    if (input) {
+      input.value = recordingsState.q || '';
+      input.addEventListener('keydown', function(e) { if (e.key === 'Enter') { e.preventDefault(); self.recordingsSearch(); } });
+    }
+    if (!recordingsState.items) await loadRecordingsData(false);
+    else renderRecordingsList();
+  }
+  self.recordingsSearch = function() {
+    var input = document.getElementById('recordingSearchInput');
+    recordingsState.q = input ? input.value.trim() : '';
+    renderRecordingsList();
+    var content = document.getElementById('content');
+    if (content) content.scrollTop = 0;
+  };
+  self.recordingsSource = function(source) {
+    recordingsState.source = String(source || '');
+    renderRecordingsList();
+    var content = document.getElementById('content');
+    if (content) content.scrollTop = 0;
+  };
+  self.recordingsRefresh = function() {
+    recordingsState.items = null;
+    var grid = document.getElementById('recordingsGrid');
+    if (grid) grid.innerHTML = '<div class="books-empty">加载中…</div>';
+    loadRecordingsData(true);
+  };
+  async function showRecordingPlayerPage(id) {
+    $('#pageTitle').textContent = '录播';
+    var content = document.getElementById('content');
+    content.innerHTML = '<div class="loading">加载录播…</div>';
+    try {
+      var item = await recordingsApi('/item?id=' + encodeURIComponent(id));
+      var params = new URLSearchParams(location.search);
+      var wanted = String(params.get('variant') || '').toLowerCase();
+      var variant = (item.variants || []).find(function(v) { return v.ext === wanted; }) ||
+        (item.variants || []).find(function(v) { return v.ext === item.primaryExt; }) || (item.variants || [])[0];
+      if (!variant) throw new Error('没有可播放的格式');
+      var mediaUrl = withHelperToken(recordingsEndpoint('/media?id=' + encodeURIComponent(item.id) + '&ext=' + encodeURIComponent(variant.ext)));
+      var thumbUrl = withHelperToken(recordingsEndpoint('/thumb?id=' + encodeURIComponent(item.id)));
+      var mediaHtml = variant.kind === 'video'
+        ? '<video id="recordingMedia" class="recording-media" controls playsinline preload="metadata" poster="' + esc(thumbUrl) + '"><source src="' + esc(mediaUrl) + '" type="' + esc(recordingMime(variant.ext)) + '"></video>'
+        : '<div class="recording-audio-wrap"><img class="recording-audio-cover" loading="eager" src="' + esc(thumbUrl) + '" alt=""><audio id="recordingMedia" class="recording-media recording-audio" controls preload="metadata"><source src="' + esc(mediaUrl) + '" type="' + esc(recordingMime(variant.ext)) + '"></audio></div>';
+      var variantsHtml = (item.variants || []).map(function(v) {
+        return '<button type="button" class="recording-variant-btn' + (v.ext === variant.ext ? ' on' : '') + '" onclick="window.app.navigate(\'/recordings/' + esc(item.id) + '?variant=' + esc(v.ext) + '\')">' +
+          esc(String(v.ext).toUpperCase()) + ' · ' + recordingFormatSize(v.size) + '</button>';
+      }).join('');
+      content.innerHTML = '<div class="recording-player-page fade-in">' +
+        '<button class="book-back" onclick="window.app.navigate(\'/recordings\')">← 返回录播</button>' +
+        '<h1 class="recording-player-title">' + esc(item.title || '') + '</h1>' +
+        '<p class="recording-player-meta">' + esc([item.source || '', item.date || ''].filter(Boolean).join(' · ')) + '</p>' +
+        '<div class="recording-player-media">' + mediaHtml + '</div>' +
+        (item.variants && item.variants.length > 1 ? '<div class="recording-variant-row">' + variantsHtml + '</div>' : '') +
+        '</div>';
+      content.scrollTop = 0;
+      var media = document.getElementById('recordingMedia');
+      if (media) {
+        var errorShown = false;
+        media.addEventListener('error', function() {
+          if (errorShown) return;
+          errorShown = true;
+          var box = document.querySelector('.recording-player-media');
+          if (box) box.insertAdjacentHTML('afterend', '<p class="recording-player-error">这个录播文件无法播放，可能文件损坏或格式不受浏览器支持。</p>');
+        });
+        try { var playPromise = media.play(); if (playPromise && playPromise.catch) playPromise.catch(function() {}); } catch (e) {}
+      }
+    } catch (err) {
+      content.innerHTML = '<div class="books-empty">加载录播失败：' + esc(err.message || '未知错误') + '</div>';
     }
   }
 
