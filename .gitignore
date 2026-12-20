@@ -140,3 +140,6 @@ dist_*/
 temp/
 # Local translation-helper configuration (contains machine paths)
 translate-helper/config.json
+translate-helper/telegram-config.json
+translate-helper/telegram-session.txt
+translate-helper/package-lock.json

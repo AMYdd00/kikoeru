@@ -201,7 +201,7 @@ var allWorks = [];
     if (!el || el.id !== 'pageTitle') return false;
     var value = String(text || '').trim();
     if (/^Kikoeru$/i.test(value)) return true;
-    return /^(我的收藏|搜索结果|管理后台|设置|登录|注册|首页|收藏|本子|阅读)$/.test(value);
+    return /^(我的收藏|搜索结果|管理后台|设置|登录|注册|首页|收藏|本子|阅读|TG本子)$/.test(value);
   }
 
   function zhEnqueueTextNode(node) {
@@ -633,7 +633,13 @@ var allWorks = [];
     if (path === '/settings') return ['/settings', showSettingsPage, []];
     if (path === '/collection') return ['/collection', showCollectionPage, []];
     if (path === '/books') return ['/books', showBooksPage, []];
+    if (path === '/telegram') return ['/telegram', showTelegramPage, []];
     if (path === '/search') return ['/search', showGlobalSearchPage, []];
+    var tm = path.match(/^\/telegram\/(\d+)(?:\/(read))?$/);
+    if (tm) {
+      if (tm[2] === 'read') return ['/telegram/:id/read', showTelegramReaderPage, [tm[1]]];
+      return ['/telegram/:id', showTelegramDetailPage, [tm[1]]];
+    }
     var bm = path.match(/^\/books\/(\d+)(?:\/(read))?$/);
     if (bm) {
       if (bm[2] === 'read') return ['/books/:id/read', showBookReaderPage, [bm[1]]];
@@ -682,9 +688,10 @@ var allWorks = [];
     var content = $('#content');
     var isWorkDetail = /^\/work\//.test(pathOnly);
     var isBookDetail = /^\/books\/\d+$/.test(pathOnly);
-    content.classList.toggle('work-detail-active', isWorkDetail || isBookDetail);
+    var isTelegramDetail = /^\/telegram\/\d+$/.test(pathOnly);
+    content.classList.toggle('work-detail-active', isWorkDetail || isBookDetail || isTelegramDetail);
     content.classList.remove('reading-active');
-    if (!isWorkDetail && !isBookDetail) {
+    if (!isWorkDetail && !isBookDetail && !isTelegramDetail) {
       content.style.removeProperty('--work-color');
       content.style.removeProperty('--work-rgb');
     }
@@ -3242,8 +3249,11 @@ var seekOpts = [5,10,15,30,60];
     var img = document.getElementById('bookReaderImage');
     var counter = document.getElementById('bookReaderCounter');
     if (!img) return;
-    img.src = booksEndpoint('/' + bookReaderState.id + '/page/' + (bookReaderState.index + 1));
-    if (counter) counter.textContent = (bookReaderState.index + 1) + ' / ' + bookReaderState.pages;
+    var pageNumber = bookReaderState.index + 1;
+    img.src = bookReaderState.imageBase ?
+      bookReaderState.imageBase + pageNumber :
+      booksEndpoint('/' + bookReaderState.id + '/page/' + pageNumber);
+    if (counter) counter.textContent = pageNumber + ' / ' + bookReaderState.pages;
     var prev = document.getElementById('bookReaderPrev');
     var next = document.getElementById('bookReaderNext');
     if (prev) prev.disabled = bookReaderState.index <= 0;
@@ -3252,7 +3262,10 @@ var seekOpts = [5,10,15,30,60];
     if (stage) stage.scrollTop = 0;
     if (bookReaderState.index + 1 < bookReaderState.pages) {
       var preload = new Image();
-      preload.src = booksEndpoint('/' + bookReaderState.id + '/page/' + (bookReaderState.index + 2));
+      var preloadNumber = bookReaderState.index + 2;
+      preload.src = bookReaderState.imageBase ?
+        bookReaderState.imageBase + preloadNumber :
+        booksEndpoint('/' + bookReaderState.id + '/page/' + preloadNumber);
     }
   }
 
@@ -3338,10 +3351,196 @@ var seekOpts = [5,10,15,30,60];
   }
 
   document.addEventListener('keydown', function(e) {
-    if (!bookReaderState || location.pathname.indexOf('/books/') !== 0) return;
+    if (!bookReaderState || !/^\/(?:books|telegram)\//.test(location.pathname)) return;
     if (e.key === 'ArrowLeft') { e.preventDefault(); self.booksReaderPrev(); }
     if (e.key === 'ArrowRight') { e.preventDefault(); self.booksReaderNext(); }
   });
+
+  // ==================== Telegram 本子 ====================
+  var tgPollTimer = 0;
+  var tgLastState = 'idle';
+
+  function telegramEndpoint(path) {
+    return translateEndpoint() + '/api/telegram' + (path || '');
+  }
+
+  function telegramApi(path, options) {
+    options = options || {};
+    return fetch(telegramEndpoint(path), {
+      method: options.method || 'GET',
+      headers: { 'Content-Type': 'application/json' },
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      cache: 'no-store',
+    }).then(function(res) {
+      return res.json().catch(function() { return {}; }).then(function(data) {
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        return data;
+      });
+    });
+  }
+
+  function telegramCardHtml(book) {
+    return '<article class="book-card" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '\')">' +
+      '<div class="book-cover"><img loading="eager" src="' + esc(telegramEndpoint('/books/' + book.id + '/cover')) + '" alt=""></div>' +
+      '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('Telegram #' + book.id)) + '</h3>' +
+      '<div class="book-card-meta">' + (book.pages || 0) + ' 页 · Telegram</div></div></article>';
+  }
+
+  function telegramCardElement(book) {
+    var holder = document.createElement('div');
+    holder.innerHTML = telegramCardHtml(book);
+    var card = holder.firstElementChild;
+    var img = card && card.querySelector('.book-cover img');
+    if (img) { img.loading = 'eager'; img.decoding = 'async'; }
+    return card;
+  }
+
+  async function loadTelegramBooks() {
+    var grid = document.getElementById('tgBooksGrid');
+    if (!grid) return;
+    try {
+      var data = await telegramApi('/books');
+      if (!document.getElementById('tgBooksGrid')) return;
+      var books = data.books || [];
+      var state = { cards: [] };
+      bookMasonryStates.set(grid, state);
+      state.cards = books.map(telegramCardElement);
+      if (!books.length) {
+        grid.innerHTML = '<div class="books-empty">还没有 Telegram 本子。粘贴上面的帖子链接开始下载。</div>';
+      } else {
+        await renderBookMasonry(grid);
+      }
+    } catch (err) {
+      grid.innerHTML = '<div class="books-empty">加载失败：' + esc(err.message || '未知错误') + '</div>';
+    }
+  }
+
+  function renderTelegramStatus(status) {
+    var hint = document.getElementById('tgHint');
+    if (hint) {
+      hint.textContent = status && status.loggedIn ? '' :
+        '尚未登录 Telegram。请先在 translate-helper 目录运行：node telegram-login.js，然后刷新本页。';
+    }
+    var bar = document.getElementById('tgStatus');
+    if (!bar) return;
+    var job = status && status.job;
+    if (!job || job.state === 'idle') { bar.classList.remove('show'); bar.textContent = ''; return; }
+    bar.classList.add('show');
+    if (job.state === 'running') bar.textContent = job.message || '正在下载…';
+    else if (job.state === 'done') bar.textContent = '下载完成：' + (job.title || '');
+    else bar.textContent = '下载失败：' + (job.error || job.message || '未知错误');
+  }
+
+  function telegramPoll() {
+    if (tgPollTimer) clearTimeout(tgPollTimer);
+    tgPollTimer = 0;
+    if (location.pathname !== '/telegram') return;
+    telegramApi('/status').then(function(status) {
+      renderTelegramStatus(status);
+      var state = status.job ? status.job.state : 'idle';
+      if (state === 'running') tgPollTimer = setTimeout(telegramPoll, 1000);
+      else if (state === 'done' && tgLastState !== 'done') loadTelegramBooks();
+      tgLastState = state;
+    }).catch(function() { tgPollTimer = setTimeout(telegramPoll, 1500); });
+  }
+
+  self.telegramImport = function() {
+    var input = document.getElementById('tgLinkInput');
+    var btn = document.getElementById('tgImportBtn');
+    var link = input ? input.value.trim() : '';
+    if (!link) { toast('请粘贴 Telegram 帖子链接', 'error'); return; }
+    if (btn) btn.disabled = true;
+    telegramApi('/import', { method: 'POST', body: { url: link } }).then(function() {
+      if (btn) btn.disabled = false;
+      tgLastState = 'running';
+      telegramPoll();
+    }).catch(function(err) {
+      if (btn) btn.disabled = false;
+      toast(err.message || '下载失败', 'error');
+    });
+  };
+
+  async function showTelegramPage() {
+    $('#pageTitle').textContent = 'TG本子';
+    var content = document.getElementById('content');
+    content.innerHTML = '<div class="books-page tg-page fade-in">' +
+      '<div class="books-head"><div class="books-title-row"><h1>TG 本子</h1></div></div>' +
+      '<div class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="粘贴 Telegram 帖子链接，例如 https://t.me/channel/123"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button></div>' +
+      '<div id="tgHint" class="books-hint"></div>' +
+      '<div id="tgStatus" class="books-sync-bar"></div>' +
+      '<div class="books-grid" id="tgBooksGrid"><div class="books-empty">加载中…</div></div>' +
+      '</div>';
+    content.scrollTop = 0;
+    var input = document.getElementById('tgLinkInput');
+    if (input) input.addEventListener('keydown', function(e) { if (e.key === 'Enter') self.telegramImport(); });
+    await loadTelegramBooks();
+    telegramApi('/status').then(function(status) {
+      renderTelegramStatus(status);
+      if (status.job && status.job.state === 'running') { tgLastState = 'running'; tgPollTimer = setTimeout(telegramPoll, 1000); }
+      else { tgLastState = status.job ? status.job.state : 'idle'; }
+    }).catch(function() {});
+  }
+
+  async function showTelegramDetailPage(id) {
+    $('#pageTitle').textContent = 'TG本子';
+    var content = document.getElementById('content');
+    content.innerHTML = '<div class="loading">加载 Telegram 本子…</div>';
+    try {
+      var book = await telegramApi('/books/' + id);
+      var coverUrl = telegramEndpoint('/books/' + book.id + '/cover');
+      var previews = '';
+      if (book.readable) {
+        for (var i = 1; i <= book.pages; i++) {
+          previews += '<button class="book-preview-item" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '/read?page=' + i + '\')">' +
+            '<img loading="lazy" src="' + esc(telegramEndpoint('/books/' + book.id + '/page/' + i)) + '" alt="第 ' + i + ' 页"></button>';
+        }
+        previews = '<div class="book-preview"><div class="book-preview-head"><h2>预览</h2><span>' + book.pages + ' 页</span></div><div class="book-preview-grid">' + previews + '</div></div>';
+      }
+      content.innerHTML = '<div class="book-detail fade-in">' +
+        '<button class="book-back" onclick="window.app.navigate(\'/telegram\')">← 返回 TG 本子</button>' +
+        '<div class="book-detail-main"><div class="book-detail-cover"><img src="' + esc(coverUrl) + '" alt=""></div>' +
+        '<div class="book-detail-info"><h1 class="book-detail-title">' + esc(book.title || '') + '</h1>' +
+        '<p class="books-sub">Telegram · ' + (book.pages || 0) + ' 页' + (book.username ? ' · @' + esc(book.username) : '') + '</p>' +
+        (book.caption ? '<p class="tg-detail-caption">' + esc(book.caption) + '</p>' : '') +
+        (book.source_url ? '<p><a class="tg-source-link" href="' + esc(book.source_url) + '" target="_blank" rel="noopener">打开 Telegram 原帖</a></p>' : '') +
+        '<div class="book-detail-actions"><button class="btn-primary" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '/read\')" ' + (book.readable ? '' : 'disabled') + '>' + (book.readable ? '开始阅读' : '未下载') + '</button></div>' +
+        '</div></div>' + previews + '</div>';
+      applyWorkCoverColor(coverUrl, '.book-detail');
+    } catch (err) {
+      content.innerHTML = '<div class="books-empty">加载失败：' + esc(err.message || '未知错误') + '</div>';
+    }
+  }
+
+  async function showTelegramReaderPage(id) {
+    $('#pageTitle').textContent = 'TG本子';
+    var content = document.getElementById('content');
+    content.innerHTML = '<div class="loading">加载阅读器…</div>';
+    try {
+      var book = await telegramApi('/books/' + id);
+      if (!book.readable) { content.innerHTML = '<div class="books-empty">还没有下载完成。</div>'; return; }
+      var params = new URLSearchParams(location.search);
+      var start = Math.max(1, Math.min(Number(book.pages || 1), Number(params.get('page')) || 1));
+      bookReaderState = {
+        id: Number(id), index: start - 1, pages: Number(book.pages || 0),
+        imageBase: telegramEndpoint('/books/' + id + '/page/'),
+      };
+      content.classList.add('reading-active');
+      content.innerHTML = '<div class="book-reader">' +
+        '<div class="book-reader-bar"><button class="book-back" onclick="window.app.navigate(\'/telegram/' + Number(id) + '\')">← 返回</button>' +
+        '<span id="bookReaderCounter">' + start + ' / ' + bookReaderState.pages + '</span>' +
+        '<span class="book-reader-title">' + esc(book.title || '') + '</span></div>' +
+        '<div class="book-reader-stage" onclick="window.app.booksReaderClick(event)"><img id="bookReaderImage" alt=""></div>' +
+        '<div class="book-reader-footer">' +
+        '<button id="bookReaderPrev" onclick="window.app.booksReaderPrev()">← 上一页</button>' +
+        '<button onclick="window.app.navigate(\'/telegram/' + Number(id) + '\')">返回详情</button>' +
+        '<button id="bookReaderNext" onclick="window.app.booksReaderNext()">下一页 →</button>' +
+        '</div></div>';
+      bookReaderUpdate();
+      booksReaderBindDrag();
+    } catch (err) {
+      content.innerHTML = '<div class="books-empty">加载阅读器失败：' + esc(err.message || '未知错误') + '</div>';
+    }
+  }
 
   // ==================== 管理后台 ====================
   var adminTab = 'works', adminSocket = null, adminConfig = null, scanLogs = [], scanStatus = 'idle';

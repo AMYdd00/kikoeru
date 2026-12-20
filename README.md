@@ -5,7 +5,7 @@
 > 所有翻译都在你自己的电脑上完成，不上传音声、字幕或文本到在线翻译服务。
 
 - 仓库：<https://github.com/<your-account>/kikoeru>
-- 前端静态资源版本：`v111`
+- 前端静态资源版本：`v112`
 - 许可证：GPL-3.0
 
 ---
@@ -622,7 +622,62 @@ helper 会：
 
 这是**实验性功能**，翻译质量取决于本地模型和原文难度。
 
-### 10.6 本子仓库 / nhentai 收藏同步
+### 10.6 Telegram 本子
+
+侧边菜单 →「TG 本子」。
+
+首次使用需要登录一次 Telegram 用户账号：
+
+1. 打开 <https://my.telegram.org/>，进入 **API development tools**；
+2. 创建应用，记下 `api_id` 和 `api_hash`；
+3. 在 `translate-helper` 目录执行：
+
+```powershell
+cd D:\Kikoeru\translate-helper
+npm install
+node telegram-login.js
+```
+
+4. 按提示输入 API ID、API Hash、手机号、Telegram 验证码，以及两步验证密码（如果开启）；
+5. 登录成功后刷新「TG 本子」页面。
+
+登录信息只保存在本机：
+
+```text
+translate-helper/telegram-config.json
+translate-helper/telegram-session.txt
+```
+
+不会写入 GitHub。下载后的本体默认放在：
+
+```text
+E:\Backup\telegram\<本子ID>\
+```
+
+封面保存在：
+
+```text
+D:\server\kikoeru\books\covers\telegram\
+```
+
+支持粘贴的链接：
+
+```text
+https://t.me/<频道名>/<消息ID>
+https://t.me/s/<频道名>/<消息ID>
+https://t.me/c/<内部频道ID>/<消息ID>
+```
+
+说明：
+
+- 支持图片帖子和相册；
+- 相册会按消息顺序保存为图片；
+- 公开频道和账号已加入的私密频道都可以读取；
+- 暂不支持 `t.me/+邀请码`；请先加入频道，再粘贴帖子链接；
+- 暂时只下载图片/相册，不下载 zip/PDF 文档；
+- Telegram 下载任务一次只跑一个，避免触发限流。
+
+### 10.7 本子仓库 / nhentai 收藏同步
 
 菜单 →「本子」。
 

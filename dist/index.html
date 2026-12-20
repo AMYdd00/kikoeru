@@ -10,7 +10,7 @@
   <link rel="icon" href="/statics/app-logo-128x128.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/statics/icons/apple-icon-180x180.png">
   <title>Kikoeru</title>
-  <link rel="stylesheet" href="/css/app.css?v=111">
+  <link rel="stylesheet" href="/css/app.css?v=112">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20,100..700,0,0">
 </head>
 <body>
@@ -82,6 +82,7 @@
       <div class="menu-panel" onmouseenter="window.app.stayMenu()">
         <button id="collectionMenuBtn" onclick="window.app.navigate('/collection')"><span class="material-symbols-rounded">bookmarks</span> 我的收藏</button>
         <button id="booksMenuBtn" onclick="window.app.navigate('/books')"><span class="material-symbols-rounded">auto_stories</span> 本子</button>
+        <button id="telegramMenuBtn" onclick="window.app.navigate('/telegram')"><span class="material-symbols-rounded">send</span> TG 本子</button>
         <button onclick="window.app.navigate('/settings')"><span class="material-symbols-rounded">tune</span> 设置</button>
         <button id="adminMenuBtn" onclick="window.app.navigate('/admin')"><span class="material-symbols-rounded">settings</span> 管理后台</button>
         <button id="fullZhMenuBtn" class="menu-feature-btn" onclick="window.app.toggleFullChinese()" aria-pressed="false">
@@ -122,8 +123,8 @@
     </div>
   </div>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/2.5.0/socket.io.min.js"></script>
-  <script src="/js/api.js?v=111"></script>
-  <script src="/js/player.js?v=111"></script>
-  <script src="/js/app.js?v=111"></script>
+  <script src="/js/api.js?v=112"></script>
+  <script src="/js/player.js?v=112"></script>
+  <script src="/js/app.js?v=112"></script>
 </body>
 </html>
