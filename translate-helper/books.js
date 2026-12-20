@@ -84,6 +84,23 @@ function mediaDirs() {
   return dirs;
 }
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+// nhentai's API is rate-limited. Keep one request in flight at a time and
+// leave a healthy gap; the UI's old 350 ms cadence was what caused the 429s.
+const apiIntervalMs = Math.max(500, Number(appConfig.nhentaiApiIntervalMs) || 2000);
+let apiChain = Promise.resolve();
+let apiLastAt = 0;
+let apiBlockedUntil = 0;
+async function apiSlot() {
+  const task = async () => {
+    const wait = Math.max(0, apiLastAt + apiIntervalMs - Date.now(), apiBlockedUntil - Date.now());
+    if (wait > 0) await sleep(wait);
+    apiLastAt = Date.now();
+  };
+  const run = apiChain.then(task, task);
+  apiChain = run.catch(() => {});
+  await run;
+}
 function jsonError(message, status = 400, code = 'BOOK_ERROR') {
   const err = new Error(message);
   err.status = status;
@@ -108,30 +125,41 @@ function proxyArgs() {
 async function curlJson(apiPath, options = {}) {
   const auth = authHeader();
   if (!auth) throw jsonError('还没有配置 nhentai API Key 或 User Token', 401, 'NH_AUTH_MISSING');
-  const args = ['-sS', '-w', '\n__KIKOERU_HTTP__%{http_code}', '--max-time', String(options.timeout || 60)];
-  args.push(...proxyArgs());
-  args.push('-H', 'Accept: application/json', '-H', 'User-Agent: KikoeruBooks/1.0');
-  args.push('-H', 'Authorization: ' + auth);
-  if (options.method === 'POST') {
-    args.push('-X', 'POST', '-H', 'Content-Type: application/json', '--data-binary', JSON.stringify(options.body || {}));
+  for (let attempt = 0; ; attempt++) {
+    await apiSlot();
+    const args = ['-sS', '-w', '\n__KIKOERU_HTTP__%{http_code}', '--max-time', String(options.timeout || 60)];
+    args.push(...proxyArgs());
+    args.push('-H', 'Accept: application/json', '-H', 'User-Agent: KikoeruBooks/1.0');
+    args.push('-H', 'Authorization: ' + auth);
+    if (options.method === 'POST') {
+      args.push('-X', 'POST', '-H', 'Content-Type: application/json', '--data-binary', JSON.stringify(options.body || {}));
+    }
+    args.push(apiBase() + apiPath);
+    let output;
+    try {
+      output = (await execFileAsync('curl.exe', args, { maxBuffer: 64 * 1024 * 1024, windowsHide: true })).stdout;
+    } catch (err) {
+      if (attempt < 2) { await sleep(1500 * (attempt + 1)); continue; }
+      throw jsonError('无法连接 nhentai API：' + (err.message || 'curl 错误'), 502, 'NH_NETWORK');
+    }
+    const marker = '\n__KIKOERU_HTTP__';
+    const at = output.lastIndexOf(marker);
+    const status = at >= 0 ? Number(output.slice(at + marker.length).trim()) : 0;
+    const bodyText = at >= 0 ? output.slice(0, at) : output;
+    let body = null;
+    try { body = bodyText ? JSON.parse(bodyText) : null; } catch (e) { body = null; }
+    if (status === 429) {
+      if (attempt < 7) {
+        const wait = Math.min(120000, 8000 * Math.pow(2, attempt)) + Math.floor(Math.random() * 1000);
+        apiBlockedUntil = Date.now() + wait;
+        continue;
+      }
+      throw jsonError('nhentai API 限流，已自动重试 7 次仍失败，请稍后再试', 429, 'NH_RATE_LIMIT');
+    }
+    if (status === 401 || status === 403) throw jsonError('nhentai 认证失败，请检查 API Key / User Token', 401, 'NH_AUTH');
+    if (status >= 400 || !body) throw jsonError('nhentai API 返回错误：HTTP ' + status, 502, 'NH_API');
+    return body;
   }
-  args.push(apiBase() + apiPath);
-  let output;
-  try {
-    output = (await execFileAsync('curl.exe', args, { maxBuffer: 64 * 1024 * 1024, windowsHide: true })).stdout;
-  } catch (err) {
-    throw jsonError('无法连接 nhentai API：' + (err.message || 'curl 错误'), 502, 'NH_NETWORK');
-  }
-  const marker = '\n__KIKOERU_HTTP__';
-  const at = output.lastIndexOf(marker);
-  const status = at >= 0 ? Number(output.slice(at + marker.length).trim()) : 0;
-  const bodyText = at >= 0 ? output.slice(0, at) : output;
-  let body = null;
-  try { body = bodyText ? JSON.parse(bodyText) : null; } catch (e) { body = null; }
-  if (status === 401 || status === 403) throw jsonError('nhentai 认证失败，请检查 API Key / User Token', 401, 'NH_AUTH');
-  if (status === 429) throw jsonError('nhentai API 限流，请稍后再试', 429, 'NH_RATE_LIMIT');
-  if (status >= 400 || !body) throw jsonError('nhentai API 返回错误：HTTP ' + status, 502, 'NH_API');
-  return body;
 }
 
 async function curlDownload(url, dest, timeoutSec = 1800) {
@@ -270,11 +298,14 @@ function upsertDetail(detail, listItem) {
   );
 }
 
-async function downloadZipFor(id) {
+async function downloadZipFor(id, detail, skipDetail = false) {
   const dirs = mediaDirs();
-  const detail = await curlJson('/galleries/' + id);
-  const listRow = db.prepare('SELECT * FROM books WHERE id = ?').get(id);
-  upsertDetail(detail, listRow);
+  let detailData = detail || null;
+  if (!detailData && !skipDetail) detailData = await curlJson('/galleries/' + id);
+  if (detailData) {
+    const listRow = db.prepare('SELECT * FROM books WHERE id = ?').get(id);
+    upsertDetail(detailData, listRow);
+  }
   const download = await curlJson('/galleries/' + id + '/download?format=zip', { method: 'POST', timeout: 90 });
   if (!download || !download.url) throw jsonError('nhentai 没有返回下载地址', 502, 'NH_NO_DOWNLOAD_URL');
   const zipPath = path.join(dirs.zip, id + '.zip');
@@ -310,7 +341,7 @@ async function ensureCover(id) {
   return target;
 }
 
-let syncJob = { state: 'idle', total: 0, processed: 0, downloaded: 0, failed: 0, current: '', message: '', error: '', startedAt: 0, finishedAt: 0 };
+let syncJob = { state: 'idle', total: 0, processed: 0, downloaded: 0, failed: 0, current: '', message: '', error: '', lastError: '', startedAt: 0, finishedAt: 0 };
 let syncRunning = false;
 let syncCancelled = false;
 
@@ -320,7 +351,7 @@ async function syncFavorites(download) {
   if (!apiKey && !token) throw jsonError('请先在设置里填写 nhentai API Key 或 User Token', 401, 'NH_AUTH_MISSING');
   syncRunning = true;
   syncCancelled = false;
-  syncJob = { state: 'running', total: 0, processed: 0, downloaded: 0, failed: 0, current: '', message: '读取收藏夹…', error: '', startedAt: Date.now(), finishedAt: 0 };
+  syncJob = { state: 'running', total: 0, processed: 0, downloaded: 0, failed: 0, current: '', message: '读取收藏夹…', error: '', lastError: '', startedAt: Date.now(), finishedAt: 0 };
   try {
     const items = [];
     let page = 1;
@@ -331,7 +362,6 @@ async function syncFavorites(download) {
       pages = Number(data.num_pages) || 1;
       page++;
       syncJob.message = '读取收藏夹 ' + Math.min(page - 1, pages) + '/' + pages;
-      await sleep(300);
     } while (page <= pages && page <= 400 && !syncCancelled);
     syncJob.total = items.length;
     db.exec('UPDATE books SET in_favorites = 0');
@@ -342,24 +372,29 @@ async function syncFavorites(download) {
       syncJob.current = item.english_title || item.japanese_title || String(item.id);
       syncJob.message = '同步元数据 ' + (i + 1) + ' / ' + items.length;
       try {
-        const detail = await curlJson('/galleries/' + item.id, { timeout: 60 });
-        upsertDetail(detail, { favorite_rank: i + 1 });
+        const existing = db.prepare('SELECT tags_json, cover_path, cover_file FROM books WHERE id = ?').get(item.id);
+        const hasMeta = existing && tagsFromJson(existing.tags_json).length > 0;
+        let detail = null;
+        if (!hasMeta) {
+          detail = await curlJson('/galleries/' + item.id, { timeout: 60 });
+          upsertDetail(detail, { favorite_rank: i + 1 });
+        }
         try { await ensureCover(item.id); } catch (e) { /* cover can be retried later */ }
         if (download) {
           const row = db.prepare('SELECT zip_file FROM books WHERE id = ?').get(item.id);
           if (!row || !row.zip_file || !fs.existsSync(row.zip_file)) {
             syncJob.message = '下载本子 ' + (i + 1) + ' / ' + items.length;
             db.prepare('UPDATE books SET download_state = ? WHERE id = ?').run('downloading', item.id);
-            await downloadZipFor(item.id);
+            await downloadZipFor(item.id, detail, !detail);
             syncJob.downloaded++;
           }
         }
       } catch (err) {
         syncJob.failed++;
+        syncJob.lastError = String(err.message || err);
         db.prepare('UPDATE books SET download_state = ?, download_error = ? WHERE id = ?').run('error', String(err.message || err), item.id);
       }
       syncJob.processed = i + 1;
-      await sleep(350);
     }
     syncJob.state = syncCancelled ? 'cancelled' : 'done';
     syncJob.message = syncCancelled ? '已取消同步' : '收藏同步完成';
@@ -407,7 +442,8 @@ async function downloadBook(id) {
   if (!row) throw jsonError('本子不存在', 404, 'BOOK_NOT_FOUND');
   try {
     db.prepare('UPDATE books SET download_state = ?, download_error = NULL WHERE id = ?').run('downloading', id);
-    const pages = await downloadZipFor(id);
+    const detail = tagsFromJson(row.tags_json).length ? null : await curlJson('/galleries/' + id);
+    const pages = await downloadZipFor(id, detail, !detail);
     return { ok: true, pages };
   } catch (err) {
     db.prepare('UPDATE books SET download_state = ?, download_error = ? WHERE id = ?').run('error', String(err.message || err), id);

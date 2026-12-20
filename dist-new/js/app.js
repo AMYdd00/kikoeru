@@ -2787,9 +2787,11 @@ var seekOpts = [5,10,15,30,60];
     el.classList.add('show');
     if (status.state === 'running') {
       el.textContent = (status.message || '同步中') + ' · ' + (status.processed || 0) + '/' + (status.total || 0) +
-        (status.downloaded ? ' · 已下载 ' + status.downloaded : '') + (status.failed ? ' · 失败 ' + status.failed : '');
+        (status.downloaded ? ' · 已下载 ' + status.downloaded : '') +
+        (status.failed ? ' · 失败 ' + status.failed + (status.lastError ? '（' + status.lastError + '）' : '') : '');
     } else if (status.state === 'done') {
-      el.textContent = status.message || '收藏同步完成';
+      el.textContent = (status.message || '收藏同步完成') +
+        (status.failed ? ' · 失败 ' + status.failed + (status.lastError ? '（' + status.lastError + '）' : '') : '');
     } else if (status.state === 'error') {
       el.textContent = '同步失败：' + (status.error || '未知错误');
     } else {
@@ -2995,6 +2997,16 @@ var seekOpts = [5,10,15,30,60];
         return '<button class="book-tag" onclick="window.app.booksSetTag(\'' + esc(t.slug) + '\')">' +
           esc(t.type ? t.type + ':' : '') + esc(t.name) + '</button>';
       }).join('');
+      var previewHtml = '';
+      if (book.readable) {
+        var thumbs = '';
+        for (var pi = 1; pi <= book.pages; pi++) {
+          thumbs += '<button class="book-preview-item" onclick="window.app.booksOpenReader(' + Number(book.id) + ',' + pi + ')">' +
+            '<img loading="lazy" src="' + esc(booksEndpoint('/' + book.id + '/page/' + pi)) + '" alt="第 ' + pi + ' 页"></button>';
+        }
+        previewHtml = '<div class="book-preview"><div class="book-preview-head"><h2>预览</h2><span>' + (book.pages || 0) + ' 页</span></div>' +
+          '<div class="book-preview-grid">' + thumbs + '</div></div>';
+      }
       content.innerHTML = '<div class="book-detail fade-in">' +
         '<button class="book-back" onclick="window.app.navigate(\'/books\')">← 返回本子</button>' +
         '<div class="book-detail-main"><div class="book-detail-cover"><img src="' + esc(booksEndpoint('/' + book.id + '/cover')) + '" alt=""></div>' +
@@ -3006,8 +3018,8 @@ var seekOpts = [5,10,15,30,60];
         '<button class="btn-primary" id="bookDetailRead" onclick="window.app.booksRead(' + Number(book.id) + ')"' + (book.readable ? '' : ' disabled') + '>' + (book.readable ? '开始阅读' : '未下载') + '</button>' +
         (book.readable ? '' : '<button class="btn-secondary" id="bookDownloadBtn" onclick="window.app.booksDownload(' + Number(book.id) + ')">下载缺失本子</button>') +
         '</div>' +
-        (book.readable ? '<p class="books-hint">共 ' + (book.pages || 0) + ' 页，阅读器支持左右键翻页。</p>' : '<p class="books-hint">点击下载会保存为 zip 并解压到本地仓库。</p>') +
-        '</div></div></div>';
+        (book.readable ? '<p class="books-hint">共 ' + (book.pages || 0) + ' 页，点击右侧预览任意页开始阅读。</p>' : '<p class="books-hint">点击下载会保存为 zip 并解压到本地仓库。</p>') +
+        '</div></div>' + previewHtml + '</div>';
     } catch (err) {
       content.innerHTML = '<div class="books-empty">加载失败：' + esc(err.message || '未知错误') + '</div>';
     }
@@ -3020,6 +3032,12 @@ var seekOpts = [5,10,15,30,60];
     if (!img) return;
     img.src = booksEndpoint('/' + bookReaderState.id + '/page/' + (bookReaderState.index + 1));
     if (counter) counter.textContent = (bookReaderState.index + 1) + ' / ' + bookReaderState.pages;
+    var stage = document.querySelector('.book-reader-stage');
+    if (stage) stage.scrollTop = 0;
+    if (bookReaderState.index + 1 < bookReaderState.pages) {
+      var preload = new Image();
+      preload.src = booksEndpoint('/' + bookReaderState.id + '/page/' + (bookReaderState.index + 2));
+    }
   }
 
   self.booksReaderPrev = function() {
@@ -3032,6 +3050,15 @@ var seekOpts = [5,10,15,30,60];
     bookReaderState.index++;
     bookReaderUpdate();
   };
+  self.booksOpenReader = function(id, page) {
+    navigate('/books/' + Number(id) + '/read' + (page ? '?page=' + Number(page) : ''));
+  };
+  self.booksReaderClick = function(e) {
+    if (!bookReaderState) return;
+    var rect = e.currentTarget.getBoundingClientRect();
+    if (e.clientX - rect.left < rect.width / 2) self.booksReaderPrev();
+    else self.booksReaderNext();
+  };
 
   async function showBookReaderPage(id) {
     $('#pageTitle').textContent = '阅读';
@@ -3040,14 +3067,14 @@ var seekOpts = [5,10,15,30,60];
     try {
       var book = await booksApi('/' + id);
       if (!book.readable) { content.innerHTML = '<div class="books-empty">还没有下载整本，请先返回本子详情下载。</div>'; return; }
-      bookReaderState = { id: Number(id), index: 0, pages: Number(book.pages || 0) };
+      var readerParams = new URLSearchParams(location.search);
+      var startPage = Math.max(1, Math.min(Number(book.pages || 1), Number(readerParams.get('page')) || 1));
+      bookReaderState = { id: Number(id), index: startPage - 1, pages: Number(book.pages || 0) };
       content.innerHTML = '<div class="book-reader">' +
         '<div class="book-reader-bar"><button class="book-back" onclick="window.app.navigate(\'/books/' + Number(id) + '\')">← 返回</button>' +
-        '<span id="bookReaderCounter">1 / ' + bookReaderState.pages + '</span>' +
+        '<span id="bookReaderCounter">' + startPage + ' / ' + bookReaderState.pages + '</span>' +
         '<span class="book-reader-title">' + esc(book.title || '') + '</span></div>' +
-        '<div class="book-reader-stage"><button class="book-reader-nav prev" onclick="window.app.booksReaderPrev()">‹</button>' +
-        '<img id="bookReaderImage" alt="">' +
-        '<button class="book-reader-nav next" onclick="window.app.booksReaderNext()">›</button></div></div>';
+        '<div class="book-reader-stage" onclick="window.app.booksReaderClick(event)"><img id="bookReaderImage" alt=""></div></div>';
       bookReaderUpdate();
     } catch (err) {
       content.innerHTML = '<div class="books-empty">加载阅读器失败：' + esc(err.message || '未知错误') + '</div>';

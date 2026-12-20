@@ -9,6 +9,7 @@
   "bookRoot": "C:\\path\\to\\kikoeru\\books",
   "nhentaiProxy": "",
   "nhentaiApiKey": "",
+  "nhentaiApiIntervalMs": 2000,
   "logFile": "latest.log",
   "ffprobe": "C:\\path\\to\\ffmpeg\\bin\\ffprobe.exe",
   "llmBaseUrl": "http://127.0.0.1:31234/v1",
