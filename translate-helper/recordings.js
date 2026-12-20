@@ -185,7 +185,12 @@ function ffprobePath() {
   return String(appConfig.ffprobe || 'ffprobe');
 }
 async function videoCodecFor(id, file) {
-  if (codecCache.has(id)) return codecCache.get(id);
+  let cacheKey = id + '|' + file;
+  try {
+    const stat = fs.statSync(file);
+    cacheKey += '|' + stat.size + '|' + Math.round(stat.mtimeMs);
+  } catch (e) {}
+  if (codecCache.has(cacheKey)) return codecCache.get(cacheKey);
   let codec = 'unknown';
   try {
     const result = await execFileAsync(ffprobePath(), ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name', '-of', 'default=nw=1:nk=1', file], {
@@ -193,7 +198,7 @@ async function videoCodecFor(id, file) {
     });
     codec = String(result.stdout || '').trim().toLowerCase() || 'unknown';
   } catch (e) { codec = 'invalid'; }
-  codecCache.set(id, codec);
+  codecCache.set(cacheKey, codec);
   return codec;
 }
 const metaCachePath = appConfig.recordingMetaPath || path.join(dataDir, 'recordings-meta-cache.json');

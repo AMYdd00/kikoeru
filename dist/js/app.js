@@ -1043,7 +1043,9 @@ var allWorks = [];
     var isWorkDetail = /^\/work\//.test(pathOnly);
     var isBookDetail = /^\/books\/\d+$/.test(pathOnly);
     var isTelegramDetail = /^\/telegram\/\d+$/.test(pathOnly);
+    var isRecordingDetail = /^\/recordings\/[^/]+$/.test(pathOnly);
     content.classList.toggle('work-detail-active', isWorkDetail || isBookDetail || isTelegramDetail);
+    content.classList.toggle('recording-detail-active', isRecordingDetail);
     content.classList.remove('reading-active');
     if (!isWorkDetail && !isBookDetail && !isTelegramDetail) {
       content.style.removeProperty('--work-color');
@@ -4642,11 +4644,12 @@ var seekOpts = [5,10,15,30,60];
       if (!variant) throw new Error('没有可播放的格式');
       var hasVideo = variants.some(function(v) { return v.kind === 'video'; });
       var audioOnly = params.get('audio') === '1' && hasVideo;
+      var videoCodec = String(item.videoCodec || '').toLowerCase();
       var declaredCompat = params.get('compat') === '1' && !audioOnly && variant.kind === 'video';
+      var invalidSourceVideo = variant.kind === 'video' && !audioOnly && !declaredCompat && videoCodec === 'invalid';
       var autoCompat = false;
-      if (variant.kind === 'video' && !audioOnly && !declaredCompat) {
-        var videoCodec = String(item.videoCodec || '').toLowerCase();
-        if (videoCodec === 'invalid' || (videoCodec && videoCodec !== 'unknown' && videoCodec !== 'h264' && !recordingCanPlayCodec(videoCodec))) autoCompat = true;
+      if (variant.kind === 'video' && !audioOnly && !declaredCompat && !invalidSourceVideo) {
+        if (videoCodec && videoCodec !== 'unknown' && videoCodec !== 'h264' && !recordingCanPlayCodec(videoCodec)) autoCompat = true;
       }
       var compatRequested = declaredCompat || autoCompat;
       var audioVariant = variants.find(function(v) { return v.kind === 'audio'; });
@@ -4671,7 +4674,7 @@ var seekOpts = [5,10,15,30,60];
         audioToggleHtml = '<button type="button" class="recording-audio-only-btn" onclick="window.app.recordingToggleAudioOnly()"><span class="material-symbols-rounded">videocam</span>显示视频</button>';
       } else if (variant.kind === 'video') {
         audioToggleHtml = '<button type="button" class="recording-audio-only-btn" onclick="window.app.recordingToggleAudioOnly()"><span class="material-symbols-rounded">headphones</span>仅播放音频</button>' +
-          (compatRequested
+          (compatRequested || invalidSourceVideo
             ? ''
             : '<button type="button" class="recording-audio-only-btn" onclick="window.app.recordingPlayCompat()"><span class="material-symbols-rounded">movie</span>兼容播放</button>');
       }
@@ -4682,7 +4685,7 @@ var seekOpts = [5,10,15,30,60];
       var actionsHtml = audioToggleHtml ? '<div class="recording-player-actions">' + audioToggleHtml + '</div>' : '';
       var variantsRowHtml = variants.length > 1 ? '<div class="recording-variant-row">' + variantsHtml + '</div>' : '';
       var mediaBlockHtml = '<div class="recording-player-media">' + mediaHtml + '<div id="recordingMediaStatus" class="recording-media-status show">' +
-        (compatRequested ? '正在切换兼容播放…' : (audioElementMode ? '正在加载音频…' : '正在加载视频…')) + '</div></div>';
+        (invalidSourceVideo ? '文件尚未生成完或已损坏，正在检查…' : (compatRequested ? '正在切换兼容播放…' : (audioElementMode ? '正在加载音频…' : '正在加载视频…'))) + '</div></div>';
       if (audioElementMode) {
         content.innerHTML = '<div class="recording-player-page recording-player-audio fade-in">' +
           '<div class="recording-audio-hero">' +
@@ -4695,7 +4698,6 @@ var seekOpts = [5,10,15,30,60];
           '</div></div></div>';
       } else {
         content.innerHTML = '<div class="recording-player-page recording-player-video fade-in">' +
-          '<div class="recording-player-ambient" aria-hidden="true"></div>' +
           '<div class="recording-player-content">' +
           backHtml + titleHtml + metaHtml + actionsHtml + mediaBlockHtml + variantsRowHtml +
           '</div></div>';
@@ -4735,7 +4737,7 @@ var seekOpts = [5,10,15,30,60];
           clearCompatGuard();
           clearLoadGuard();
           var code = media.error ? media.error.code : 0;
-          if (!audioElementMode && !compatRequested && (code === 3 || code === 4) && recordingPlayerState && recordingPlayerState.id === item.id) {
+          if (!invalidSourceVideo && !audioElementMode && !compatRequested && (code === 3 || code === 4) && recordingPlayerState && recordingPlayerState.id === item.id) {
             errorShown = true;
             setMediaStatus('视频编码不兼容，正在切换兼容播放…');
             recordingPlayResume = { id: item.id, time: startTime, playing: shouldPlay };
@@ -4747,7 +4749,7 @@ var seekOpts = [5,10,15,30,60];
             return;
           }
           errorShown = true;
-          setMediaStatus('播放失败：' + (code === 2 ? '网络读取失败' : (compatRequested ? '兼容转码也无法播放此文件' : '文件损坏或格式不受支持')));
+          setMediaStatus('播放失败：' + (invalidSourceVideo ? '文件尚未生成完或已损坏' : (code === 2 ? '网络读取失败' : (compatRequested ? '兼容转码也无法播放此文件' : '文件损坏或格式不受支持'))));
         });
         var applyResumeAndPlay = function() {
           clearCompatGuard();
@@ -4763,7 +4765,7 @@ var seekOpts = [5,10,15,30,60];
           }
           if (media.readyState >= 2 && !errorShown) setMediaStatus('');
         };
-        if (!audioElementMode && !compatRequested) {
+        if (!invalidSourceVideo && !audioElementMode && !compatRequested) {
           compatGuard = setTimeout(function() {
             compatGuard = 0;
             if (!media.isConnected || !recordingPlayerState || recordingPlayerState.id !== item.id || recordingPlayerState.compat) return;
@@ -4779,8 +4781,8 @@ var seekOpts = [5,10,15,30,60];
           if (!media.isConnected || media.readyState >= 1 || media.error || errorShown) return;
           errorShown = true;
           clearCompatGuard();
-          setMediaStatus(audioElementMode ? '音频加载超时，请检查网络或切换其他格式' : (compatRequested ? '兼容播放加载超时，可以尝试仅播放音频' : '加载超时，请检查网络或切换其他格式'));
-        }, audioElementMode || compatRequested ? 10000 : 6000);
+          setMediaStatus(invalidSourceVideo ? '文件尚未生成完或已损坏，无法播放；请等文件处理完成后刷新' : (audioElementMode ? '音频加载超时，请检查网络或切换其他格式' : (compatRequested ? '兼容播放加载超时，可以尝试仅播放音频' : '加载超时，请检查网络或切换其他格式')));
+        }, invalidSourceVideo ? 2500 : (audioElementMode || compatRequested ? 10000 : 6000));
         if (media.readyState >= 1) applyResumeAndPlay();
         else media.addEventListener('loadedmetadata', applyResumeAndPlay, { once: true });
         if ('mediaSession' in navigator && window.MediaMetadata) {
