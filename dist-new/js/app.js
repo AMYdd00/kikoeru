@@ -3670,8 +3670,7 @@ var seekOpts = [5,10,15,30,60];
       '<div class="books-head-actions"><button class="btn-primary" id="booksSyncBtn" onclick="window.app.booksSync()">同步收藏</button>' +
       '<button class="books-settings-icon" onclick="window.app.booksToggleSettings()" title="设置" aria-label="设置"><span class="material-symbols-rounded">settings</span></button></div></div>' +
       '<span class="books-count-inline"><span id="booksCount">0 本</span> · 收藏顺序</span></div>' +
-      '<div class="tg-import-row books-search-row"><input id="nhentaiSearchInput" type="text" placeholder="输入 nhentai 本子号或链接，例如 123456 或 https://nhentai.net/g/123456/" autocomplete="off"><button id="nhentaiSearchBtn" class="nhentai-search-btn" onclick="window.app.nhentaiSearch()">搜索本子</button></div>' +
-      '<div class="books-hint books-search-note">输入本子号或链接后先显示搜索结果，确认后才会加入当前账号的本子库并下载。</div>' +
+      '<div class="tg-import-row books-search-row"><input id="nhentaiSearchInput" type="text" placeholder="nhentai 本子号或链接" autocomplete="off"><button id="nhentaiSearchBtn" class="nhentai-search-btn" onclick="window.app.nhentaiSearch()">搜索本子</button></div>' +
       '<div id="booksSyncBar" class="books-sync-bar"></div>' +
       '<div id="booksSettingsPanel" class="books-settings hidden">' +
       '<h3>nhentai 收藏设置</h3>' +
@@ -4126,9 +4125,9 @@ var seekOpts = [5,10,15,30,60];
     var isAdmin = currentUser.group === 'administrator';
     content.innerHTML = '<div class="books-page tg-page fade-in">' +
       '<div class="books-head"><div class="books-title-row"><h1>TG 本子</h1></div></div>' +
-      (isAdmin ? '<div class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="粘贴 t.me 帖子链接或 telegra.ph 本子预览链接"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button>' +
+      (isAdmin ? '<div class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="粘贴 t.me 或 telegra.ph 链接"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button>' +
       '<button id="tgScanBtn" class="tg-scan-btn" onclick="window.app.telegramScanSaved()">扫描收藏</button></div>' +
-      '<div class="books-hint tg-scan-note">「扫描收藏」会在服务器启动一个扫描任务，不会重复新建；离开或刷新页面不会取消，重新进入会自动恢复进度。TG 扫描仅管理员账号可见。</div>' : '') +
+      '' : '') +
       '<div id="tgHint" class="books-hint"></div>' +
       '<div id="tgStatus" class="books-sync-bar"></div>' +
       '<div id="tgProgress" class="tg-progress"><div id="tgProgressFill" class="tg-progress-fill"></div></div>' +
