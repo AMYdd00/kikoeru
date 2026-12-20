@@ -1153,12 +1153,16 @@ self.setCols = function(n) {
       if (summary) summary.textContent = '本子 ' + (bookData.total || books.length) + ' 本 · 音声 ' + (audioData.pagination && audioData.pagination.totalCount != null ? audioData.pagination.totalCount : audio.length) + ' 个';
       var bookSection = document.getElementById('globalBookResults');
       if (bookSection) {
-        bookSection.innerHTML = books.length ?
-          '<div class="global-section-head"><h2>本子</h2><span>' + (bookData.total || books.length) + ' 本</span></div>' +
-          '<div class="books-grid">' + books.map(booksCardHtml).join('') + '</div>' :
-          '<div class="global-empty">没有找到匹配的本子</div>';
-        var searchGrid = bookSection.querySelector('.books-grid');
-        if (searchGrid) searchGrid.style.columnCount = String(currentCols || 4);
+        if (books.length) {
+          bookSection.innerHTML = '<div class="global-section-head"><h2>本子</h2><span>' + (bookData.total || books.length) + ' 本</span></div>' +
+            '<div class="books-grid" id="globalBooksGrid"></div>';
+          var searchGrid = document.getElementById('globalBooksGrid');
+          var searchState = { cards: books.map(bookCardElement) };
+          bookMasonryStates.set(searchGrid, searchState);
+          await renderBookMasonry(searchGrid);
+        } else {
+          bookSection.innerHTML = '<div class="global-empty">没有找到匹配的本子</div>';
+        }
       }
       renderMasonry(audio);
     } catch (err) {
@@ -2799,12 +2803,127 @@ var seekOpts = [5,10,15,30,60];
     return translateEndpoint() + '/api/books' + (path || '');
   }
 
+  var bookMasonryStates = new WeakMap();
+  var bookMasonryTimers = new WeakMap();
+
   function applyBooksColumns() {
     document.querySelectorAll('.books-grid').forEach(function(grid) {
-      if (grid.querySelector('.books-empty')) return;
-      grid.style.columnWidth = 'auto';
-      grid.style.columnCount = String(currentCols || 4);
+      if (bookMasonryStates.has(grid)) renderBookMasonry(grid);
     });
+  }
+
+  function bookCardElement(book) {
+    var holder = document.createElement('div');
+    holder.innerHTML = booksCardHtml(book);
+    var card = holder.firstElementChild;
+    var img = card && card.querySelector('.book-cover img');
+    if (img) {
+      img.loading = 'eager';
+      img.decoding = 'async';
+    }
+    return card;
+  }
+
+  function waitBookImages(cards, timeoutMs) {
+    var imgs = [];
+    cards.forEach(function(card) {
+      card.querySelectorAll('img').forEach(function(img) { imgs.push(img); });
+    });
+    var waiters = imgs.map(function(img) {
+      if (img.complete) return Promise.resolve();
+      return new Promise(function(resolve) {
+        function done() {
+          img.removeEventListener('load', done);
+          img.removeEventListener('error', done);
+          resolve();
+        }
+        img.addEventListener('load', done);
+        img.addEventListener('error', done);
+      });
+    });
+    return Promise.race([
+      Promise.all(waiters),
+      new Promise(function(resolve) { setTimeout(resolve, timeoutMs || 6000); }),
+    ]);
+  }
+
+  function scheduleBookMasonry(grid) {
+    if (!grid || !bookMasonryStates.has(grid)) return;
+    var old = bookMasonryTimers.get(grid);
+    if (old) clearTimeout(old);
+    bookMasonryTimers.set(grid, setTimeout(function() {
+      bookMasonryTimers.delete(grid);
+      if (grid.isConnected) renderBookMasonry(grid);
+    }, 140));
+  }
+
+  async function renderBookMasonry(grid) {
+    var state = bookMasonryStates.get(grid);
+    if (!state || !state.cards.length || !grid.isConnected) return;
+    if (state.running) {
+      state.pending = true;
+      return state.running;
+    }
+    state.running = (async function() {
+      do {
+        state.pending = false;
+        var cards = state.cards.slice();
+        var cols = Math.max(1, parseInt(currentCols) || 4);
+        var gridWidth = grid.clientWidth || 1100;
+        var gap = 14;
+        var colWidth = Math.max(70, (gridWidth - (cols - 1) * gap) / cols);
+        var measure = document.createElement('div');
+        measure.style.cssText = 'position:absolute;left:-99999px;top:0;visibility:hidden;pointer-events:none;width:' + colWidth + 'px;';
+        document.body.appendChild(measure);
+        cards.forEach(function(card) { measure.appendChild(card); });
+        await waitBookImages(cards, 6000);
+        if (bookMasonryStates.get(grid) !== state || !grid.isConnected) {
+          measure.remove();
+          return;
+        }
+        var heights = cards.map(function(card) { return card.getBoundingClientRect().height + gap; });
+        var fragment = document.createDocumentFragment();
+        cards.forEach(function(card) { fragment.appendChild(card); });
+        var row = document.createElement('div');
+        row.className = 'masonry-row';
+        var colWidthCss = 'calc((100% - ' + (cols - 1) + ' * ' + gap + 'px) / ' + cols + ')';
+        var columns = [], colHeights = [];
+        for (var c = 0; c < cols; c++) {
+          var col = document.createElement('div');
+          col.className = 'masonry-col';
+          col.style.width = colWidthCss;
+          row.appendChild(col);
+          columns.push(col);
+          colHeights.push(0);
+        }
+        cards.forEach(function(card, i) {
+          var min = 0;
+          for (var j = 1; j < cols; j++) {
+            if (colHeights[j] < colHeights[min]) min = j;
+          }
+          columns[min].appendChild(card);
+          colHeights[min] += heights[i];
+        });
+        grid.innerHTML = '';
+        grid.appendChild(row);
+        measure.remove();
+        state.colCount = cols;
+        cards.forEach(function(card) {
+          card.querySelectorAll('img').forEach(function(img) {
+            if (img.complete || img.dataset.bookMasonryBound) return;
+            img.dataset.bookMasonryBound = '1';
+            var onDone = function() {
+              img.removeEventListener('load', onDone);
+              img.removeEventListener('error', onDone);
+              scheduleBookMasonry(grid);
+            };
+            img.addEventListener('load', onDone);
+            img.addEventListener('error', onDone);
+          });
+        });
+      } while (state.pending);
+    })().catch(function() {}).finally(function() { state.running = null; });
+    return state.running;
   }
 
   function booksApi(path, options) {
@@ -2854,7 +2973,7 @@ var seekOpts = [5,10,15,30,60];
 
   function booksCardHtml(book) {
     return '<article class="book-card" data-book-id="' + Number(book.id) + '" onclick="window.app.navigate(\'/books/' + Number(book.id) + '\')">' +
-      '<div class="book-cover"><img loading="lazy" src="' + esc(booksEndpoint('/' + book.id + '/cover')) + '" alt=""></div>' +
+      '<div class="book-cover"><img loading="eager" decoding="async" src="' + esc(booksEndpoint('/' + book.id + '/cover')) + '" alt=""></div>' +
       '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('#' + book.id)) + '</h3>' +
       '<div class="book-card-meta">' + (book.pages || 0) + ' 页' +
       (book.favorite_rank ? ' · #' + book.favorite_rank : '') + '</div></div></article>';
@@ -2906,13 +3025,17 @@ var seekOpts = [5,10,15,30,60];
       var data = await booksApi('?' + query.toString());
       if (!document.getElementById('booksGrid')) return;
       var books = data.books || [];
-      if (!append) grid.innerHTML = '';
-      grid.style.columnWidth = 'auto';
-      grid.style.columnCount = (!books.length && !append) ? '1' : String(currentCols || 4);
-      if (!books.length && !append) {
+      var state = bookMasonryStates.get(grid);
+      if (!append || !state) {
+        state = { cards: [] };
+        bookMasonryStates.set(grid, state);
+      }
+      if (!append) state.cards = [];
+      books.forEach(function(book) { state.cards.push(bookCardElement(book)); });
+      if (!state.cards.length) {
         grid.innerHTML = '<div class="books-empty">还没有本子。点击「同步收藏」开始。</div>';
       } else {
-        grid.insertAdjacentHTML('beforeend', books.map(booksCardHtml).join(''));
+        await renderBookMasonry(grid);
       }
       booksState.offset = append ? booksState.offset + books.length : books.length;
       booksState.total = data.total || 0;
