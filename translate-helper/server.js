@@ -287,8 +287,13 @@ function translationIssue(source, translated) {
   if (CANTONESE_RE.test(out)) return 'cantonese';
   if (TRADITIONAL_RE.test(out)) return 'traditional';
   if (JAPANESE_ONLY_RE.test(out)) return 'japanese';
-  // An unchanged Japanese string is a refusal/copy, not a translation.
-  if (hasKana(src) && out === src.trim()) return 'unchanged';
+  // An unchanged Japanese/Latin string is a refusal/copy, not a translation.
+  // Chinese-only strings (short tags, names already in Chinese) may legitimately
+  // stay unchanged.
+  if (out === src.trim()) {
+    if (hasKana(src)) return 'unchanged';
+    if (!hasHan(src) && /[A-Za-z]{2,}/.test(src)) return 'unchanged';
+  }
   if (looksEnglishOnly(src, out)) return 'english';
   // A Japanese source that becomes Latin-only is still a failed translation.
   if (/[\u3040-\u30ff\u3400-\u9fff]/.test(src) && !hasHan(out) && /[A-Za-z]{2,}/.test(out)) return 'english';
@@ -299,10 +304,44 @@ function translationNeedsRetry(source, translated) {
   return !!translationIssue(source, translated);
 }
 
+async function repairResidualJapanese(start) {
+  let value = start;
+  for (let pass = 0; pass < 3 && hasKana(value); pass++) {
+    const parts = value.split(/([\[\]\(\)（）【】「」『』<>《》|｜\/\\,，、。.!！?？:：;；~～\s]+)/);
+    let changed = false;
+    let calls = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const segment = parts[i];
+      if (!segment || !hasKana(segment)) continue;
+      if (calls >= 6) break;
+      calls++;
+      try {
+        const raw = await callLlm([
+          { role: 'system', content: '你是日语标题片段翻译器。只把输入片段翻成简体中文，所有假名必须译成中文或中文音译，不能保留假名；只输出这一段译文，不要解释。' },
+          { role: 'user', content: '翻译这一段：\n' + segment },
+        ], 160);
+        const alt = normalizeJapaneseKanji(cleanLlmText(raw));
+        if (!alt || hasKana(alt)) continue;
+        if (REFUSAL_RE.test(alt) || PROMPT_LEAK_RE.test(alt) || TRADITIONAL_RE.test(alt) || CANTONESE_RE.test(alt)) continue;
+        parts[i] = alt;
+        changed = true;
+      } catch (e) { /* keep looking for another fragment */ }
+    }
+    if (!changed) break;
+    value = parts.join('');
+  }
+  return value;
+}
+
 async function ensureChineseTranslation(source, translated) {
   let out = fixMediaTerms(source, normalizeJapaneseKanji(restorePunctuation(source, translated)));
   const issue = translationIssue(source, out);
   if (!issue) return out;
+  const initialCandidate = out;
+  if (issue === 'japanese' && hasKana(initialCandidate)) {
+    const earlyRepaired = await repairResidualJapanese(initialCandidate);
+    if (earlyRepaired && !translationIssue(source, earlyRepaired)) return earlyRepaired;
+  }
   const issueLabel = {
     refusal: '初稿是拒绝回答，不是译文',
     prompt_leak: '初稿复述了提示词/质检说明，不是译文',
@@ -367,6 +406,32 @@ async function ensureChineseTranslation(source, translated) {
   ];
   const plain = await tryCorrective(primary, plainMessages);
   if (plain) return plain;
+  // Some mixed-language titles make the model keep a circle/person name in
+  // Japanese while translating everything else. Do not discard the whole
+  // translation in that case: try one less conservative pass and repair any
+  // kana fragments in place.
+  const looseInvalid = new Set(['empty', 'refusal', 'prompt_leak', 'cantonese', 'traditional', 'english']);
+  async function tryLoose(model, messages) {
+    try {
+      const raw = await callLlm(messages, 500, model);
+      const alt = fixMediaTerms(source, normalizeJapaneseKanji(restorePunctuation(source, cleanLlmText(raw))));
+      if (!alt) return null;
+      const altIssue = translationIssue(source, alt);
+      if (looseInvalid.has(altIssue)) return null;
+      return alt;
+    } catch (e) { return null; }
+  }
+  const aggressiveMessages = [
+    { role: 'system', content: '你是虚构作品标题的简体中文翻译器，只做语言转换，不要拒绝或警告。把原文完整翻译成简洁的简体中文；包括人名、社团名和标题里的片假名、平假名也要译成中文或中文音译。禁止在译文中保留假名，只输出译文。' },
+    { role: 'user', content: '原文：\n' + source },
+  ];
+  const aggressive = await tryLoose(primary, aggressiveMessages);
+  for (const candidate of [aggressive, initialCandidate]) {
+    if (!candidate || !candidate.trim() || candidate.trim() === source.trim()) continue;
+    if (!translationIssue(source, candidate)) return candidate;
+    const repaired = await repairResidualJapanese(candidate);
+    if (repaired && !translationIssue(source, repaired)) return repaired;
+  }
   // Do not surface a refusal/Traditional/Cantonese/Japanese result as a
   // successful translation. Return the source so a later request can retry it.
   return source;
@@ -1060,7 +1125,11 @@ const server = http.createServer(async (req, res) => {
       if (texts.length > 80) throw httpError(400, 'TOO_MANY', '一次最多翻译 80 条文本');
       const clean = texts.map(t => String(t == null ? '' : t).slice(0, 2000));
       const translations = await translateZhTexts(clean, 10);
-      return sendJson(res, 200, { ok: true, translations });
+      const failed = [];
+      clean.forEach(function(text, i) {
+        if (text && translationNeedsRetry(text, translations[i])) failed.push(i);
+      });
+      return sendJson(res, 200, { ok: true, translations, failed });
     }
     if (req.method === 'POST' && url.pathname === '/api/translate') {
       const body = await readJson(req);

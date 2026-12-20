@@ -327,6 +327,7 @@ var allWorks = [];
   var zhTextCache = new Map();
   var zhOriginalNodes = new Map();
   var zhFailedTexts = new Set();
+  var zhRetryCounts = new Map();
   var zhSubtitlePending = new Set();
   var zhSubtitleReveal = null;
   var zhSubtitlePrefetchCursor = 0;
@@ -361,7 +362,9 @@ var allWorks = [];
       if (!res.ok) throw new Error('HTTP ' + res.status);
       return res.json();
     }).then(function(data) {
-      return Array.isArray(data.translations) ? data.translations : [];
+      var translations = Array.isArray(data.translations) ? data.translations : [];
+      translations.failed = Array.isArray(data.failed) ? data.failed : [];
+      return translations;
     });
   }
 
@@ -609,24 +612,34 @@ var allWorks = [];
     texts.forEach(function(t) { zhInFlight.add(t); });
     updateZhLoading();
     zhRequest(texts).then(function(translations) {
+      var failedIndexes = new Set(translations.failed || []);
+      var retryLater = false;
       texts.forEach(function(text, i) {
         var translated = translations[i];
-        if (typeof translated === 'string' && translated.trim()) {
+        var failed = failedIndexes.has(i) || typeof translated !== 'string' || !translated.trim();
+        if (!failed) {
+          zhRetryCounts.delete(text);
           zhTextCache.set(text, translated.trim());
           if (zhTextCache.size > 3000) zhTextCache.delete(zhTextCache.keys().next().value);
         } else {
-          zhFailedTexts.add(text);
-          var failedNodes = zhPending.get(text);
-          if (failedNodes) failedNodes.forEach(function(n) { if (n.parentElement) n.parentElement.classList.remove('zh-pending'); });
-          zhPending.delete(text);
-          zhPriority.delete(text);
+          var retries = (zhRetryCounts.get(text) || 0) + 1;
+          zhRetryCounts.set(text, retries);
+          if (retries <= 2) {
+            retryLater = true;
+          } else {
+            zhFailedTexts.add(text);
+            var failedNodes = zhPending.get(text);
+            if (failedNodes) failedNodes.forEach(function(n) { if (n.parentElement) n.parentElement.classList.remove('zh-pending'); });
+            zhPending.delete(text);
+            zhPriority.delete(text);
+          }
         }
       });
       applyCachedToPending();
       texts.forEach(function(t) { zhInFlight.delete(t); });
       updateZhLoading();
       if (zhPending.size) {
-        zhFlushTimer = setTimeout(flushZhQueue, 120);
+        zhFlushTimer = setTimeout(flushZhQueue, retryLater ? 1800 : 120);
       }
     }).catch(function() {
       texts.forEach(function(t) {
