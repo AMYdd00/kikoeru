@@ -927,6 +927,8 @@ var allWorks = [];
     if (path === '/settings') return ['/settings', showSettingsPage, []];
     if (path === '/collection') return ['/collection', showCollectionPage, []];
     if (path === '/books') return ['/books', showBooksPage, []];
+    var btag = path.match(/^\/books\/tag\/([^/]+)$/);
+    if (btag) return ['/books/tag/:slug', showBookTagSearchPage, [decodeURIComponent(btag[1])]];
     if (path === '/telegram') return ['/telegram', showTelegramPage, []];
     if (path === '/search') return ['/search', showGlobalSearchPage, []];
     var tm = path.match(/^\/telegram\/(\d+)(?:\/(read))?$/);
@@ -3300,7 +3302,7 @@ var seekOpts = [5,10,15,30,60];
   }
 
   function booksTagHtml(tag) {
-    return '<span class="book-tag"><span class="book-tag-name">' + esc(tag.name || '') + '</span></span>';
+    return '<button type="button" class="book-tag book-tag-clickable" data-tag-slug="' + esc(tag.slug || '') + '" data-tag-name="' + esc(tag.name || '') + '" data-tag-type="' + esc(tag.type || '') + '" onclick="event.stopPropagation();window.app.booksTagClick(this)"><span class="book-tag-name">' + esc(tag.name || '') + '</span></button>';
   }
 
   var BOOK_TAG_GROUPS = [
@@ -3389,7 +3391,7 @@ var seekOpts = [5,10,15,30,60];
         state = { cards: newCards };
         bookMasonryStates.set(grid, state);
         if (!state.cards.length) {
-          grid.innerHTML = '<div class="books-empty">还没有本子。点击「同步收藏」开始。</div>';
+          grid.innerHTML = '<div class="books-empty">' + (booksState.tag ? '没有找到这个标签下的本子。' : '还没有本子。点击「同步收藏」开始。') + '</div>';
         } else {
           await renderBookMasonry(grid);
         }
@@ -3423,11 +3425,53 @@ var seekOpts = [5,10,15,30,60];
   self.booksLoadMore = function() { loadBooksList(true); };
 
   function booksHandleScroll() {
-    if (location.pathname !== '/books' || booksState.loading) return;
+    if ((location.pathname !== '/books' && !/^\/books\/tag\//.test(location.pathname)) || booksState.loading) return;
     if (!booksState.total || booksState.offset >= booksState.total) return;
     var content = document.getElementById('content');
     if (!content || !document.getElementById('booksGrid')) return;
     if (content.scrollHeight - content.scrollTop - content.clientHeight < 700) loadBooksList(true);
+  }
+
+  self.booksTagClick = function(el) {
+    if (!el) return;
+    var slug = el.getAttribute('data-tag-slug') || '';
+    if (!slug) return;
+    var query = new URLSearchParams();
+    query.set('name', el.getAttribute('data-tag-name') || slug);
+    query.set('type', el.getAttribute('data-tag-type') || 'tag');
+    navigate('/books/tag/' + encodeURIComponent(slug) + '?' + query.toString());
+  };
+
+  async function showBookTagSearchPage(slug) {
+    $('#pageTitle').textContent = '搜索结果';
+    var content = document.getElementById('content');
+    if (booksState.syncTimer) { clearTimeout(booksState.syncTimer); booksState.syncTimer = 0; }
+    var params = new URLSearchParams(location.search);
+    var tagName = params.get('name') || slug;
+    var tagType = params.get('type') || 'tag';
+    var kindLabel = '标签';
+    for (var ti = 0; ti < BOOK_TAG_GROUPS.length; ti++) {
+      if (BOOK_TAG_GROUPS[ti].type === tagType) { kindLabel = BOOK_TAG_GROUPS[ti].title; break; }
+    }
+    content.innerHTML = '<div class="tag-search-page fade-in">' +
+      '<div class="tag-search-hero"><div class="tag-search-main">' +
+      '<div class="tag-search-kicker"><span class="material-symbols-rounded">search</span><span>本子搜索结果</span></div>' +
+      '<h1 class="tag-search-title"><span class="tag-search-kind">' + esc(kindLabel) + '</span><span class="tag-search-value">' + esc(tagName) + '</span></h1>' +
+      '<p class="tag-search-count">找到 <span id="booksCount">0 本</span></p>' +
+      '</div><button type="button" class="tag-search-back" onclick="history.back()"><span class="material-symbols-rounded">arrow_back</span>返回</button></div>' +
+      '<div class="books-grid" id="booksGrid"><div class="books-empty">加载中…</div></div>' +
+      '<div id="booksLoadHint" class="books-load-hint"></div>' +
+      '</div>';
+    content.scrollTop = 0;
+    if (!booksState.scrollBound) {
+      booksState.scrollBound = true;
+      content.addEventListener('scroll', booksHandleScroll, { passive: true });
+    }
+    booksState.q = '';
+    booksState.tag = slug;
+    booksState.offset = 0;
+    booksState.total = 0;
+    await loadBooksList(false);
   }
 
   function booksPollSync() {
@@ -3587,6 +3631,8 @@ var seekOpts = [5,10,15,30,60];
     var restore = booksLastView;
     booksLastView = null;
     var isAdmin = currentUser.group === 'administrator';
+    booksState.q = '';
+    booksState.tag = '';
     content.innerHTML = '<div class="books-page fade-in">' +
       '<div class="books-head"><div class="books-title-row"><h1>我的本子</h1>' +
       '<div class="books-head-actions"><button class="btn-primary" id="booksSyncBtn" onclick="window.app.booksSync()">同步收藏</button>' +
