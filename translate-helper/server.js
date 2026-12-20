@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const { DatabaseSync } = require('node:sqlite');
+const books = require('./books');
 
 const BASE = __dirname;
 const config = JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8'));
@@ -979,6 +980,9 @@ const server = http.createServer(async (req, res) => {
   }
   try {
     const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/api/books' || url.pathname.startsWith('/api/books/')) {
+      return await books.handle(req, res, url);
+    }
     if (req.method === 'GET' && url.pathname === '/health') {
       return sendJson(res, 200, { ok: true, service: 'kikoeru-translate-helper', version: '1.0' });
     }

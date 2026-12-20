@@ -200,7 +200,7 @@ var allWorks = [];
     if (!el || el.id !== 'pageTitle') return false;
     var value = String(text || '').trim();
     if (/^Kikoeru$/i.test(value)) return true;
-    return /^(我的收藏|搜索结果|管理后台|设置|登录|注册|首页|收藏)$/.test(value);
+    return /^(我的收藏|搜索结果|管理后台|设置|登录|注册|首页|收藏|本子|阅读)$/.test(value);
   }
 
   function zhEnqueueTextNode(node) {
@@ -631,6 +631,12 @@ var allWorks = [];
     if (path === '/admin') return ['/admin', showAdminPage, []];
     if (path === '/settings') return ['/settings', showSettingsPage, []];
     if (path === '/collection') return ['/collection', showCollectionPage, []];
+    if (path === '/books') return ['/books', showBooksPage, []];
+    var bm = path.match(/^\/books\/(\d+)(?:\/(read))?$/);
+    if (bm) {
+      if (bm[2] === 'read') return ['/books/:id/read', showBookReaderPage, [bm[1]]];
+      return ['/books/:id', showBookDetailPage, [bm[1]]];
+    }
     var m = path.match(/^\/work\/(\d+)(?:\/(.*))?$/);
     if (m) return ['/work/:id', showWorkPage, [m[1], m[2] || null]];
     return null;
@@ -2734,6 +2740,325 @@ var seekOpts = [5,10,15,30,60];
     localStorage.setItem('kikoeru-format-prefs', JSON.stringify(prefs));
     showSettingsPage();
   };
+
+  // ==================== 本子图库 / nhentai 收藏同步 ====================
+  var booksState = { tag: '', q: '', settings: null, syncTimer: 0, offset: 0, total: 0, loading: false };
+  var bookReaderState = null;
+
+  function booksEndpoint(path) {
+    return translateEndpoint() + '/api/books' + (path || '');
+  }
+
+  function booksApi(path, options) {
+    options = options || {};
+    return fetch(booksEndpoint(path), {
+      method: options.method || 'GET',
+      headers: { 'Content-Type': 'application/json' },
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      cache: 'no-store',
+    }).then(function(res) {
+      return res.json().catch(function() { return {}; }).then(function(data) {
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        return data;
+      });
+    });
+  }
+
+  function booksTagHtml(tag) {
+    return '<button class="book-tag" onclick="event.stopPropagation();window.app.booksSetTag(\'' +
+      esc(tag.slug || '') + '\')">' + esc(tag.name || '') + '</button>';
+  }
+
+  function booksCardHtml(book) {
+    var tags = (book.tags || []).slice(0, 6).map(booksTagHtml).join('');
+    return '<article class="book-card" onclick="window.app.navigate(\'/books/' + Number(book.id) + '\')">' +
+      '<div class="book-cover"><img loading="lazy" src="' + esc(booksEndpoint('/' + book.id + '/cover')) + '" alt=""></div>' +
+      '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('#' + book.id)) + '</h3>' +
+      '<div class="book-card-tags">' + tags + '</div>' +
+      '<div class="book-card-meta">' + (book.pages || 0) + ' 页' +
+      (book.favorite_rank ? ' · 收藏顺序 #' + book.favorite_rank : '') +
+      (book.readable ? ' · 已下载' : ' · 未下载') + '</div></div></article>';
+  }
+
+  function renderBooksSync(status) {
+    var el = document.getElementById('booksSyncBar');
+    if (!el) return;
+    if (!status || status.state === 'idle') { el.textContent = ''; el.classList.remove('show'); return; }
+    el.classList.add('show');
+    if (status.state === 'running') {
+      el.textContent = (status.message || '同步中') + ' · ' + (status.processed || 0) + '/' + (status.total || 0) +
+        (status.downloaded ? ' · 已下载 ' + status.downloaded : '') + (status.failed ? ' · 失败 ' + status.failed : '');
+    } else if (status.state === 'done') {
+      el.textContent = status.message || '收藏同步完成';
+    } else if (status.state === 'error') {
+      el.textContent = '同步失败：' + (status.error || '未知错误');
+    } else {
+      el.textContent = status.message || status.state;
+    }
+  }
+
+  async function loadBooksList(append) {
+    var grid = document.getElementById('booksGrid');
+    if (!grid || booksState.loading) return;
+    booksState.loading = true;
+    try {
+      var query = new URLSearchParams();
+      if (booksState.q) query.set('q', booksState.q);
+      if (booksState.tag) query.set('tag', booksState.tag);
+      query.set('limit', '100');
+      query.set('offset', String(append ? booksState.offset : 0));
+      var data = await booksApi('?' + query.toString());
+      if (!document.getElementById('booksGrid')) return;
+      var books = data.books || [];
+      if (!append) grid.innerHTML = '';
+      if (!books.length && !append) {
+        grid.innerHTML = '<div class="books-empty">还没有本子。点击「同步 nhentai 收藏」开始。</div>';
+      } else {
+        grid.insertAdjacentHTML('beforeend', books.map(booksCardHtml).join(''));
+      }
+      booksState.offset = append ? booksState.offset + books.length : books.length;
+      booksState.total = data.total || 0;
+      var count = document.getElementById('booksCount');
+      if (count) count.textContent = booksState.total + ' 本';
+      var more = document.getElementById('booksMoreBtn');
+      if (more) more.style.display = booksState.offset < booksState.total ? '' : 'none';
+    } catch (err) {
+      grid.innerHTML = '<div class="books-empty">加载失败：' + esc(err.message || '未知错误') + '</div>';
+    } finally {
+      booksState.loading = false;
+    }
+  }
+
+  self.booksLoadMore = function() { loadBooksList(true); };
+
+  function booksPollSync() {
+    if (booksState.syncTimer) clearTimeout(booksState.syncTimer);
+    booksState.syncTimer = 0;
+    if (location.pathname !== '/books') return;
+    booksApi('/sync/status').then(function(status) {
+      renderBooksSync(status);
+      if (status.state === 'running') {
+        booksState.syncTimer = setTimeout(booksPollSync, 1000);
+      } else {
+        booksState.offset = 0;
+        booksState.total = 0;
+        loadBooksList(false);
+      }
+    }).catch(function() {
+      booksState.syncTimer = setTimeout(booksPollSync, 1500);
+    });
+  }
+
+  self.booksSetTag = function(slug) {
+    var params = new URLSearchParams();
+    if (slug) params.set('tag', slug);
+    navigate('/books' + (params.toString() ? '?' + params.toString() : ''));
+  };
+
+  self.booksSync = function() {
+    var btn = document.getElementById('booksSyncBtn');
+    if (btn) btn.disabled = true;
+    booksApi('/sync', { method: 'POST', body: {} }).then(function(data) {
+      if (btn) btn.disabled = false;
+      renderBooksSync(data.job || { state: 'running', message: '同步中' });
+      booksPollSync();
+    }).catch(function(err) {
+      if (btn) btn.disabled = false;
+      toast(err.message || '同步失败', 'error');
+    });
+  };
+
+  self.booksToggleSettings = function() {
+    var panel = document.getElementById('booksSettingsPanel');
+    if (!panel) return;
+    panel.classList.toggle('hidden');
+    if (!panel.classList.contains('hidden')) {
+      booksApi('/settings').then(function(s) {
+        booksState.settings = s;
+        var key = document.getElementById('booksApiKey');
+        var token = document.getElementById('booksUserToken');
+        if (key) key.placeholder = s.hasApiKey ? '已配置，留空保持不变' : '粘贴 nhentai API Key';
+        if (token) token.placeholder = s.hasUserToken ? '已配置，留空保持不变' : '或粘贴 User Token';
+        var root = document.getElementById('booksRoot');
+        if (root) root.value = s.bookRoot || '';
+        var proxy = document.getElementById('booksProxy');
+        if (proxy) proxy.value = s.proxy || '';
+        var auto = document.getElementById('booksAutoDownload');
+        if (auto) auto.checked = !!s.autoDownload;
+        var base = document.getElementById('booksBase');
+        if (base) base.value = s.nhentaiBase || '';
+      }).catch(function() {});
+    }
+  };
+
+  self.booksSaveSettings = function() {
+    var body = {
+      bookRoot: (document.getElementById('booksRoot') || {}).value || '',
+      proxy: (document.getElementById('booksProxy') || {}).value || '',
+      autoDownload: !!(document.getElementById('booksAutoDownload') || {}).checked,
+      nhentaiBase: (document.getElementById('booksBase') || {}).value || '',
+    };
+    var key = (document.getElementById('booksApiKey') || {}).value || '';
+    var token = (document.getElementById('booksUserToken') || {}).value || '';
+    if (key.trim()) body.apiKey = key.trim();
+    if (token.trim()) body.userToken = token.trim();
+    booksApi('/settings', { method: 'POST', body: body }).then(function() {
+      toast('本子设置已保存');
+      var panel = document.getElementById('booksSettingsPanel');
+      if (panel) panel.classList.add('hidden');
+      booksApi('/settings').then(function(s) { booksState.settings = s; });
+    }).catch(function(err) { toast(err.message || '保存失败', 'error'); });
+  };
+
+  self.booksRead = function(id) {
+    var card = document.getElementById('bookDetailRead');
+    if (card && card.disabled) { toast('该本子还没有下载完成', 'error'); return; }
+    navigate('/books/' + id + '/read');
+  };
+
+  self.booksDownload = function(id) {
+    var btn = document.getElementById('bookDownloadBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '下载中…'; }
+    booksApi('/' + id + '/download', { method: 'POST' }).then(function() {
+      toast('下载完成');
+      navigate('/books/' + id);
+    }).catch(function(err) {
+      if (btn) { btn.disabled = false; btn.textContent = '下载缺失本子'; }
+      toast(err.message || '下载失败', 'error');
+    });
+  };
+
+  async function showBooksPage() {
+    if (booksState.syncTimer) { clearTimeout(booksState.syncTimer); booksState.syncTimer = 0; }
+    $('#pageTitle').textContent = '本子';
+    var params = new URLSearchParams(location.search);
+    booksState.tag = params.get('tag') || '';
+    booksState.q = params.get('q') || '';
+    var content = document.getElementById('content');
+    content.innerHTML = '<div class="books-page fade-in">' +
+      '<div class="books-head"><div><h1>本子仓库</h1><p class="books-sub"><span id="booksCount">0 本</span> · nhentai 收藏顺序</p></div>' +
+      '<div class="books-head-actions"><button class="btn-primary" id="booksSyncBtn" onclick="window.app.booksSync()">同步 nhentai 收藏</button>' +
+      '<button class="btn-secondary" onclick="window.app.booksToggleSettings()">设置</button></div></div>' +
+      '<div id="booksSyncBar" class="books-sync-bar"></div>' +
+      '<div id="booksSettingsPanel" class="books-settings hidden">' +
+      '<h3>nhentai 与仓库设置</h3>' +
+      '<label>API Key<input id="booksApiKey" type="password" autocomplete="off"></label>' +
+      '<label>User Token（可选）<input id="booksUserToken" type="password" autocomplete="off"></label>' +
+      '<label>本地仓库目录<input id="booksRoot" type="text"></label>' +
+      '<label>代理（可选）<input id="booksProxy" type="text" placeholder="http://127.0.0.1:7890"></label>' +
+      '<label>API 地址<input id="booksBase" type="text"></label>' +
+      '<label class="books-check"><input id="booksAutoDownload" type="checkbox"> 同步时自动下载缺失本子为 zip</label>' +
+      '<div class="books-settings-actions"><button class="btn-primary" onclick="window.app.booksSaveSettings()">保存</button></div>' +
+      '<p class="books-hint">API Key / Token 只保存在本机 sqlite 配置中，不会上传到 GitHub。API v2 的 API Key 可在 nhentai 账号设置中创建。</p>' +
+      '</div>' +
+      '<div class="books-toolbar"><input id="booksSearchInput" type="search" placeholder="搜索标题…" value="' + esc(booksState.q) + '">' +
+      '<div class="books-tag-filter" id="booksTagFilter"></div></div>' +
+      '<div class="books-grid" id="booksGrid"><div class="books-empty">加载中…</div></div>' +
+      '<button class="btn-secondary books-more" id="booksMoreBtn" style="display:none" onclick="window.app.booksLoadMore()">加载更多</button>' +
+      '</div>';
+    var input = document.getElementById('booksSearchInput');
+    if (input) input.addEventListener('keydown', function(e) {
+      if (e.key !== 'Enter') return;
+      var p = new URLSearchParams();
+      if (booksState.tag) p.set('tag', booksState.tag);
+      if (input.value.trim()) p.set('q', input.value.trim());
+      navigate('/books' + (p.toString() ? '?' + p.toString() : ''));
+    });
+    try {
+      var tags = await booksApi('/tags');
+      var filter = document.getElementById('booksTagFilter');
+      if (filter) {
+        var html = '<button class="book-tag' + (!booksState.tag ? ' active' : '') + '" onclick="window.app.booksSetTag(\'\')">全部</button>';
+        (tags.tags || []).slice(0, 40).forEach(function(t) {
+          html += '<button class="book-tag' + (booksState.tag === t.slug ? ' active' : '') + '" onclick="window.app.booksSetTag(\'' +
+            esc(t.slug) + '\')">' + esc(t.name) + ' <small>' + t.count + '</small></button>';
+        });
+        filter.innerHTML = html;
+      }
+    } catch (e) {}
+    booksState.offset = 0;
+    booksState.total = 0;
+    loadBooksList(false);
+    booksApi('/sync/status').then(function(s) {
+      renderBooksSync(s);
+      if (s.state === 'running') booksState.syncTimer = setTimeout(booksPollSync, 1000);
+    }).catch(function() {});
+  }
+
+  async function showBookDetailPage(id) {
+    $('#pageTitle').textContent = '本子';
+    var content = document.getElementById('content');
+    content.innerHTML = '<div class="loading">加载本子…</div>';
+    try {
+      var book = await booksApi('/' + id);
+      var tags = (book.tags || []).map(function(t) {
+        return '<button class="book-tag" onclick="window.app.booksSetTag(\'' + esc(t.slug) + '\')">' +
+          esc(t.type ? t.type + ':' : '') + esc(t.name) + '</button>';
+      }).join('');
+      content.innerHTML = '<div class="book-detail fade-in">' +
+        '<button class="book-back" onclick="window.app.navigate(\'/books\')">← 返回本子</button>' +
+        '<div class="book-detail-main"><div class="book-detail-cover"><img src="' + esc(booksEndpoint('/' + book.id + '/cover')) + '" alt=""></div>' +
+        '<div class="book-detail-info"><h1>' + esc(book.title || '') + '</h1>' +
+        '<p class="books-sub">#' + Number(book.id) + ' · ' + (book.pages || 0) + ' 页' +
+        (book.favorite_rank ? ' · 收藏顺序 #' + book.favorite_rank : '') + '</p>' +
+        '<div class="book-detail-tags">' + tags + '</div>' +
+        '<div class="book-detail-actions">' +
+        '<button class="btn-primary" id="bookDetailRead" onclick="window.app.booksRead(' + Number(book.id) + ')"' + (book.readable ? '' : ' disabled') + '>' + (book.readable ? '开始阅读' : '未下载') + '</button>' +
+        (book.readable ? '' : '<button class="btn-secondary" id="bookDownloadBtn" onclick="window.app.booksDownload(' + Number(book.id) + ')">下载缺失本子</button>') +
+        '</div>' +
+        (book.readable ? '<p class="books-hint">共 ' + (book.pages || 0) + ' 页，阅读器支持左右键翻页。</p>' : '<p class="books-hint">点击下载会保存为 zip 并解压到本地仓库。</p>') +
+        '</div></div></div>';
+    } catch (err) {
+      content.innerHTML = '<div class="books-empty">加载失败：' + esc(err.message || '未知错误') + '</div>';
+    }
+  }
+
+  function bookReaderUpdate() {
+    if (!bookReaderState) return;
+    var img = document.getElementById('bookReaderImage');
+    var counter = document.getElementById('bookReaderCounter');
+    if (!img) return;
+    img.src = booksEndpoint('/' + bookReaderState.id + '/page/' + (bookReaderState.index + 1));
+    if (counter) counter.textContent = (bookReaderState.index + 1) + ' / ' + bookReaderState.pages;
+  }
+
+  self.booksReaderPrev = function() {
+    if (!bookReaderState || bookReaderState.index <= 0) return;
+    bookReaderState.index--;
+    bookReaderUpdate();
+  };
+  self.booksReaderNext = function() {
+    if (!bookReaderState || bookReaderState.index >= bookReaderState.pages - 1) return;
+    bookReaderState.index++;
+    bookReaderUpdate();
+  };
+
+  async function showBookReaderPage(id) {
+    $('#pageTitle').textContent = '阅读';
+    var content = document.getElementById('content');
+    content.innerHTML = '<div class="loading">加载阅读器…</div>';
+    try {
+      var book = await booksApi('/' + id);
+      if (!book.readable) { content.innerHTML = '<div class="books-empty">还没有下载整本，请先返回本子详情下载。</div>'; return; }
+      bookReaderState = { id: Number(id), index: 0, pages: Number(book.pages || 0) };
+      content.innerHTML = '<div class="book-reader">' +
+        '<div class="book-reader-bar"><button class="book-back" onclick="window.app.navigate(\'/books/' + Number(id) + '\')">← 返回</button>' +
+        '<span id="bookReaderCounter">1 / ' + bookReaderState.pages + '</span>' +
+        '<span class="book-reader-title">' + esc(book.title || '') + '</span></div>' +
+        '<div class="book-reader-stage"><button class="book-reader-nav prev" onclick="window.app.booksReaderPrev()">‹</button>' +
+        '<img id="bookReaderImage" alt="">' +
+        '<button class="book-reader-nav next" onclick="window.app.booksReaderNext()">›</button></div></div>';
+      bookReaderUpdate();
+    } catch (err) {
+      content.innerHTML = '<div class="books-empty">加载阅读器失败：' + esc(err.message || '未知错误') + '</div>';
+    }
+  }
+
+  document.addEventListener('keydown', function(e) {
+    if (!bookReaderState || location.pathname.indexOf('/books/') !== 0) return;
+    if (e.key === 'ArrowLeft') { e.preventDefault(); self.booksReaderPrev(); }
+    if (e.key === 'ArrowRight') { e.preventDefault(); self.booksReaderNext(); }
+  });
 
   // ==================== 管理后台 ====================
   var adminTab = 'works', adminSocket = null, adminConfig = null, scanLogs = [], scanStatus = 'idle';

@@ -1,11 +1,11 @@
 # Kikoeru 自托管音声媒体库（定制版）
 
-> 一个面向 DLsite 同人音声收藏的 self-hosted 媒体库。基于 Kikoeru 后端，前端用原生 HTML/CSS/JS 重写，并加入本地模型全面汉化、Faster-Whisper 字幕翻译、任务队列和 Windows 守护。
+> 一个面向 DLsite 同人音声收藏的 self-hosted 媒体库。基于 Kikoeru 后端，前端用原生 HTML/CSS/JS 重写，并加入本地模型全面汉化、Faster-Whisper 字幕翻译、任务队列、Windows 守护，以及 nhentai 收藏同步的本子图库。
 >
 > 所有翻译都在你自己的电脑上完成，不上传音声、字幕或文本到在线翻译服务。
 
 - 仓库：<https://github.com/<your-account>/kikoeru>
-- 前端静态资源版本：`v98`
+- 前端静态资源版本：`v99`
 - 许可证：GPL-3.0
 
 ---
@@ -22,6 +22,7 @@
 6. 启动 Kikoeru 容器
 7. 启动 `translate-helper`
 8. 打开网页，登录并扫描媒体库
+9. 打开「本子」，填写 nhentai API Key 后同步收藏
 
 下面是从零开始的完整教程。
 
@@ -319,6 +320,8 @@ Copy-Item config.example.json config.json
   },
   "whisperDir": "D:\\Faster-Whisper-v1.10",
   "batFile": "运行(翻译)(GPU).bat",
+  "bookRoot": "D:\\Kikoeru\\books",
+  "nhentaiProxy": "",
   "logFile": "latest.log",
   "ffprobe": "C:\\ffmpeg\\bin\\ffprobe.exe",
   "llmBaseUrl": "http://127.0.0.1:31234/v1",
@@ -618,6 +621,46 @@ helper 会：
 
 这是**实验性功能**，翻译质量取决于本地模型和原文难度。
 
+### 10.6 本子仓库 / nhentai 收藏同步
+
+菜单 →「本子」。
+
+第一次使用：
+
+1. 点击右上角「设置」
+2. 填入 nhentai API Key（或 User Token）
+3. 确认「本地仓库目录」，默认是 `翻译数据目录/books`
+4. 确认代理；如果本机需要代理访问 nhentai，填写例如 `http://127.0.0.1:7890`
+5. 勾选「同步时自动下载缺失本子为 zip」
+6. 保存
+7. 点击「同步 nhentai 收藏」
+
+同步会：
+
+- 读取你的 nhentai 收藏夹全部分页；
+- 按收藏夹返回顺序保存序号；
+- 拉取每个本子的标题、封面、页数、作者/社团/标签；
+- 将缺失本子通过 nhentai API 下载为 zip；
+- 解压到本地仓库并生成阅读页；
+- 在「本子」页按收藏顺序展示；
+- 支持标题搜索、标签点击筛选、详情页和阅读器。
+
+阅读器：
+
+- 点击本子卡片打开详情；
+- 点击「开始阅读」；
+- 左右方向键或两侧按钮翻页；
+- 支持 `←` / `→` 翻页。
+
+说明：
+
+- 本子下载数据保存在本地仓库目录，不写入音声库；
+- nhentai API Key / Token 只保存在本机 `books.sqlite3` 的 `book_settings` 表，不提交 GitHub；
+- 收藏顺序来自 nhentai 收藏夹分页返回顺序；
+- 一次只同步一个收藏任务，避免 API 限流；
+- 下载较大的本子会耗时，请保持电脑开机；
+- nhentai API v2 的下载功能可能受站点策略/账号权限影响，失败会显示在同步状态里。
+
 ---
 
 ## 11. 翻译行为说明
@@ -674,6 +717,7 @@ kikoeru-source/
 ├── dist/                      # 运行时前端
 ├── translate-helper/          # 本地翻译 helper
 │   ├── server.js
+│   ├── books.js
 │   ├── config.example.json
 │   ├── install-autostart.js
 │   ├── watchdog.js
@@ -830,6 +874,7 @@ sqlite\zh-cache.sqlite3
 node --check dist/js/app.js
 node --check dist/js/player.js
 node --check translate-helper/server.js
+node --check translate-helper/books.js
 ```
 
 资源版本：
@@ -855,6 +900,8 @@ Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
 - 音声、字幕、封面和数据库不要提交到 GitHub；
 - `translate-helper/config.json` 不要提交，里面可能有本机路径；
 - `28900` 端口不要直接暴露到公网；
+- 本子同步需要 nhentai API Key/Token，只填写在本机设置页，不要提交到仓库或发到聊天；
+- 本子下载内容只保存在本机仓库目录；
 - 如果要在局域网以外访问，请使用反向代理、VPN 或认证；
 - `clientId` 只是浏览器会话隔离，不是强认证；
 - 生产环境请修改后端 `jwtsecret` 和 `md5secret`；
