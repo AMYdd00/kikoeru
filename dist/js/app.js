@@ -22,6 +22,8 @@ var allWorks = [];
     activeImages: new Set(),
     imageSamples: [],
   };
+  var NET_SPEED_KEY = 'kikoeru-net-speed-enabled';
+  var netSpeedEnabled = localStorage.getItem(NET_SPEED_KEY) !== '0';
   var netAudioState = { active: false, text: '', speed: 0, timer: 0, hash: '', size: 0, lastSec: 0, lastAt: 0, showUntil: 0 };
 
   function netFormatSpeed(bytesPerSec) {
@@ -164,6 +166,10 @@ var allWorks = [];
   function netUpdateSpeedUI() {
     var el = document.getElementById('netSpeed');
     if (!el) return;
+    if (!netSpeedEnabled) {
+      el.classList.add('hidden');
+      return;
+    }
     var labelEl = document.getElementById('netSpeedLabel');
     var valueEl = document.getElementById('netSpeedValue');
     var now = performance.now();
@@ -209,6 +215,26 @@ var allWorks = [];
     if (labelEl) labelEl.textContent = label || '加载中';
     if (valueEl) valueEl.textContent = netFormatSpeed(speed);
   }
+
+  function renderNetSpeedToggle() {
+    var btn = document.getElementById('netSpeedMenuBtn');
+    if (!btn) return;
+    btn.classList.toggle('on', netSpeedEnabled);
+    btn.setAttribute('aria-pressed', netSpeedEnabled ? 'true' : 'false');
+  }
+
+  self.toggleNetSpeed = function() {
+    netSpeedEnabled = !netSpeedEnabled;
+    localStorage.setItem(NET_SPEED_KEY, netSpeedEnabled ? '1' : '0');
+    renderNetSpeedToggle();
+    if (netSpeedEnabled) {
+      netUpdateSpeedUI();
+    } else {
+      var el = document.getElementById('netSpeed');
+      if (el) el.classList.add('hidden');
+    }
+    toast(netSpeedEnabled ? '已开启加载网速' : '已关闭加载网速');
+  };
 
   function netAudioStreamUrl(track) {
     var token = API.getToken();
@@ -3163,7 +3189,8 @@ var seekOpts = [5,10,15,30,60];
 
   function applyBooksColumns() {
     document.querySelectorAll('.books-grid').forEach(function(grid) {
-      if (bookMasonryStates.has(grid)) renderBookMasonry(grid);
+      var state = bookMasonryStates.get(grid);
+      if (state) renderBookMasonry(grid, state.fastLayout === true);
     });
   }
 
@@ -3212,17 +3239,37 @@ var seekOpts = [5,10,15,30,60];
     ]);
   }
 
+  function prepareBookCoverPlaceholders(cards) {
+    cards.forEach(function(card) {
+      var cover = card.querySelector('.book-cover');
+      var img = cover && cover.querySelector('img');
+      if (!cover || !img || img.complete) return;
+      cover.classList.add('book-cover-pending');
+      if (cover.dataset.bookCoverListening) return;
+      cover.dataset.bookCoverListening = '1';
+      var clearPending = function() {
+        cover.classList.remove('book-cover-pending');
+        img.removeEventListener('load', clearPending);
+        img.removeEventListener('error', clearPending);
+        cover.dataset.bookCoverListening = '';
+      };
+      img.addEventListener('load', clearPending);
+      img.addEventListener('error', clearPending);
+    });
+  }
+
   function scheduleBookMasonry(grid) {
     if (!grid || !bookMasonryStates.has(grid)) return;
     var old = bookMasonryTimers.get(grid);
     if (old) clearTimeout(old);
     bookMasonryTimers.set(grid, setTimeout(function() {
       bookMasonryTimers.delete(grid);
-      if (grid.isConnected) renderBookMasonry(grid);
+      var gridState = bookMasonryStates.get(grid);
+      if (grid.isConnected) renderBookMasonry(grid, gridState && gridState.fastLayout === true);
     }, 140));
   }
 
-  async function renderBookMasonry(grid) {
+  async function renderBookMasonry(grid, fastLayout) {
     var state = bookMasonryStates.get(grid);
     if (!state || !state.cards.length || !grid.isConnected) return;
     if (state.running) {
@@ -3232,6 +3279,8 @@ var seekOpts = [5,10,15,30,60];
     state.running = (async function() {
       do {
         state.pending = false;
+        var fast = fastLayout === true || state.fastLayout === true;
+        state.fastLayout = fast;
         var cards = state.cards.slice();
         var cols = Math.max(1, parseInt(currentCols) || 4);
         var gridWidth = grid.clientWidth || 1100;
@@ -3241,7 +3290,8 @@ var seekOpts = [5,10,15,30,60];
         measure.style.cssText = 'position:absolute;left:-99999px;top:0;visibility:hidden;pointer-events:none;width:' + colWidth + 'px;';
         document.body.appendChild(measure);
         cards.forEach(function(card) { measure.appendChild(card); });
-        await waitBookImages(cards, 6000);
+        if (fast) prepareBookCoverPlaceholders(cards);
+        else await waitBookImages(cards, 6000);
         if (bookMasonryStates.get(grid) !== state || !grid.isConnected) {
           measure.remove();
           return;
@@ -3274,19 +3324,21 @@ var seekOpts = [5,10,15,30,60];
         measure.remove();
         state.colCount = cols;
         state.rendered = true;
-        cards.forEach(function(card) {
-          card.querySelectorAll('img').forEach(function(img) {
-            if (img.complete || img.dataset.bookMasonryBound) return;
-            img.dataset.bookMasonryBound = '1';
-            var onDone = function() {
-              img.removeEventListener('load', onDone);
-              img.removeEventListener('error', onDone);
-              scheduleBookMasonry(grid);
-            };
-            img.addEventListener('load', onDone);
-            img.addEventListener('error', onDone);
+        if (!fast) {
+          cards.forEach(function(card) {
+            card.querySelectorAll('img').forEach(function(img) {
+              if (img.complete || img.dataset.bookMasonryBound) return;
+              img.dataset.bookMasonryBound = '1';
+              var onDone = function() {
+                img.removeEventListener('load', onDone);
+                img.removeEventListener('error', onDone);
+                scheduleBookMasonry(grid);
+              };
+              img.addEventListener('load', onDone);
+              img.addEventListener('error', onDone);
+            });
           });
-        });
+        }
       } while (state.pending);
     })().catch(function() {}).finally(function() { state.running = null; });
     return state.running;
@@ -3303,19 +3355,7 @@ var seekOpts = [5,10,15,30,60];
     if (columns.length !== cols) return false;
     var gap = 14;
     var width = columns[0].getBoundingClientRect().width || 200;
-    cards.forEach(function(card) {
-      var cover = card.querySelector('.book-cover');
-      var img = cover && cover.querySelector('img');
-      if (!cover || !img || img.complete) return;
-      cover.classList.add('book-cover-pending');
-      var clearPending = function() {
-        cover.classList.remove('book-cover-pending');
-        img.removeEventListener('load', clearPending);
-        img.removeEventListener('error', clearPending);
-      };
-      img.addEventListener('load', clearPending);
-      img.addEventListener('error', clearPending);
-    });
+    prepareBookCoverPlaceholders(cards);
     var measure = document.createElement('div');
     measure.style.cssText = 'position:absolute;left:-99999px;top:0;visibility:hidden;pointer-events:none;width:' + width + 'px;';
     document.body.appendChild(measure);
@@ -3446,7 +3486,7 @@ var seekOpts = [5,10,15,30,60];
       var data = await booksApi('?' + query.toString());
       if (!document.getElementById('booksGrid')) return;
       var books = data.books || [];
-      var newCards = books.map(function(book) { return bookCardElement(book, !!append); });
+      var newCards = books.map(function(book) { return bookCardElement(book, true); });
       var state = bookMasonryStates.get(grid);
       if (!append) {
         state = { cards: newCards };
@@ -3454,12 +3494,12 @@ var seekOpts = [5,10,15,30,60];
         if (!state.cards.length) {
           grid.innerHTML = '<div class="books-empty">' + (booksState.tag ? '没有找到这个标签下的本子。' : '还没有本子。点击「同步收藏」开始。') + '</div>';
         } else {
-          await renderBookMasonry(grid);
+          await renderBookMasonry(grid, true);
         }
       } else if (!state) {
         state = { cards: newCards };
         bookMasonryStates.set(grid, state);
-        if (state.cards.length) await renderBookMasonry(grid);
+        if (state.cards.length) await renderBookMasonry(grid, true);
       } else if (newCards.length) {
         state.cards.push.apply(state.cards, newCards);
         var appended = state.rendered && !state.running ? await appendBookCardsToMasonry(grid, newCards) : false;
@@ -3743,7 +3783,7 @@ var seekOpts = [5,10,15,30,60];
         }
       };
       requestAnimationFrame(applyBooksRestore);
-      setTimeout(applyBooksRestore, 300);
+      [300, 800, 1600].forEach(function(ms) { setTimeout(applyBooksRestore, ms); });
     }
     booksApi('/sync/status').then(function(s) {
       renderBooksSync(s);
@@ -6251,13 +6291,13 @@ var seekOpts = [5,10,15,30,60];
     clearTimeout(menuCloseTimer);
     menuOpen = !menuOpen;
     $('#sideMenu').classList.toggle('closed', !menuOpen);
-    if (menuOpen) { updateSideMenu(); renderThemeSwitchers(); renderMenuColSlider(); renderMenuTagSlider(); renderFullZhToggle(); }
+    if (menuOpen) { updateSideMenu(); renderThemeSwitchers(); renderMenuColSlider(); renderMenuTagSlider(); renderFullZhToggle(); renderNetSpeedToggle(); }
   };
   self.openMenu = function() {
     clearTimeout(menuCloseTimer);
     menuOpen = true;
     $('#sideMenu').classList.remove('closed');
-    updateSideMenu(); renderThemeSwitchers(); renderMenuColSlider(); renderMenuTagSlider(); renderFullZhToggle();
+    updateSideMenu(); renderThemeSwitchers(); renderMenuColSlider(); renderMenuTagSlider(); renderFullZhToggle(); renderNetSpeedToggle();
   };
   self.stayMenu = function() { clearTimeout(menuCloseTimer); };
   function closeMenuNow() {
@@ -6321,7 +6361,7 @@ var seekOpts = [5,10,15,30,60];
   function fmt(s) { if (!s || isNaN(s)) return ''; var m = Math.floor(s / 60); return m + ':' + String(Math.floor(s % 60)).padStart(2, '0'); }
   function formatHours(s) { if (!s || s <= 0) return ''; var h = s / 3600; return h >= 10 ? Math.round(h) + 'h' : h.toFixed(1) + 'h'; }
 
-  initTheme(); updateSideMenu(); renderThemeSwitchers(); renderFullZhToggle();
+  initTheme(); updateSideMenu(); renderThemeSwitchers(); renderFullZhToggle(); renderNetSpeedToggle();
   if (fullChinese) startFullChinese();
   document.addEventListener('scroll', scheduleZhVisibleScan, true);
   window.addEventListener('resize', scheduleZhVisibleScan);
