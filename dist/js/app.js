@@ -3226,6 +3226,7 @@ var seekOpts = [5,10,15,30,60];
         grid.appendChild(row);
         measure.remove();
         state.colCount = cols;
+        state.rendered = true;
         cards.forEach(function(card) {
           card.querySelectorAll('img').forEach(function(img) {
             if (img.complete || img.dataset.bookMasonryBound) return;
@@ -3242,6 +3243,40 @@ var seekOpts = [5,10,15,30,60];
       } while (state.pending);
     })().catch(function() {}).finally(function() { state.running = null; });
     return state.running;
+  }
+
+  async function appendBookCardsToMasonry(grid, cards) {
+    var state = bookMasonryStates.get(grid);
+    var cols = Math.max(1, parseInt(currentCols) || 4);
+    if (!state || !state.rendered || state.running || state.colCount !== cols) return false;
+    var row = grid.querySelector('.masonry-row');
+    var columns = row ? Array.prototype.slice.call(row.children).filter(function(el) {
+      return el.classList && el.classList.contains('masonry-col');
+    }) : [];
+    if (columns.length !== cols) return false;
+    var gap = 14;
+    var width = columns[0].getBoundingClientRect().width || 200;
+    var measure = document.createElement('div');
+    measure.style.cssText = 'position:absolute;left:-99999px;top:0;visibility:hidden;pointer-events:none;width:' + width + 'px;';
+    document.body.appendChild(measure);
+    cards.forEach(function(card) { measure.appendChild(card); });
+    await waitBookImages(cards, 6000);
+    if (bookMasonryStates.get(grid) !== state || !grid.isConnected || state.running) {
+      measure.remove();
+      return false;
+    }
+    var heights = cards.map(function(card) { return card.getBoundingClientRect().height + gap; });
+    var colHeights = columns.map(function(col) { return col.getBoundingClientRect().height + gap; });
+    cards.forEach(function(card, i) {
+      var min = 0;
+      for (var j = 1; j < cols; j++) {
+        if (colHeights[j] < colHeights[min]) min = j;
+      }
+      columns[min].appendChild(card);
+      colHeights[min] += heights[i];
+    });
+    measure.remove();
+    return true;
   }
 
   function booksApi(path, options) {
@@ -3348,32 +3383,52 @@ var seekOpts = [5,10,15,30,60];
       var data = await booksApi('?' + query.toString());
       if (!document.getElementById('booksGrid')) return;
       var books = data.books || [];
+      var newCards = books.map(bookCardElement);
       var state = bookMasonryStates.get(grid);
-      if (!append || !state) {
-        state = { cards: [] };
+      if (!append) {
+        state = { cards: newCards };
         bookMasonryStates.set(grid, state);
-      }
-      if (!append) state.cards = [];
-      books.forEach(function(book) { state.cards.push(bookCardElement(book)); });
-      if (!state.cards.length) {
-        grid.innerHTML = '<div class="books-empty">还没有本子。点击「同步收藏」开始。</div>';
-      } else {
-        await renderBookMasonry(grid);
+        if (!state.cards.length) {
+          grid.innerHTML = '<div class="books-empty">还没有本子。点击「同步收藏」开始。</div>';
+        } else {
+          await renderBookMasonry(grid);
+        }
+      } else if (!state) {
+        state = { cards: newCards };
+        bookMasonryStates.set(grid, state);
+        if (state.cards.length) await renderBookMasonry(grid);
+      } else if (newCards.length) {
+        state.cards.push.apply(state.cards, newCards);
+        var appended = state.rendered && !state.running ? await appendBookCardsToMasonry(grid, newCards) : false;
+        if (!appended) await renderBookMasonry(grid);
       }
       booksState.offset = append ? booksState.offset + books.length : books.length;
       booksState.total = data.total || 0;
       var count = document.getElementById('booksCount');
       if (count) count.textContent = booksState.total + ' 本';
-      var more = document.getElementById('booksMoreBtn');
-      if (more) more.style.display = booksState.offset < booksState.total ? '' : 'none';
+      var hint = document.getElementById('booksLoadHint');
+      if (hint) hint.textContent = booksState.offset < booksState.total ? '继续向下滚动，自动加载更多…' : (booksState.total ? '已经到底了' : '');
     } catch (err) {
-      grid.innerHTML = '<div class="books-empty">加载失败：' + esc(err.message || '未知错误') + '</div>';
+      if (append) {
+        var hint = document.getElementById('booksLoadHint');
+        if (hint) hint.textContent = '加载更多失败：' + (err.message || '未知错误') + '，继续滑动重试';
+      } else {
+        grid.innerHTML = '<div class="books-empty">加载失败：' + esc(err.message || '未知错误') + '</div>';
+      }
     } finally {
       booksState.loading = false;
     }
   }
 
   self.booksLoadMore = function() { loadBooksList(true); };
+
+  function booksHandleScroll() {
+    if (location.pathname !== '/books' || booksState.loading) return;
+    if (!booksState.total || booksState.offset >= booksState.total) return;
+    var content = document.getElementById('content');
+    if (!content || !document.getElementById('booksGrid')) return;
+    if (content.scrollHeight - content.scrollTop - content.clientHeight < 700) loadBooksList(true);
+  }
 
   function booksPollSync() {
     if (booksState.syncTimer) clearTimeout(booksState.syncTimer);
@@ -3553,11 +3608,15 @@ var seekOpts = [5,10,15,30,60];
       '<p class="books-hint">API Key / Token 只保存在本机 sqlite 配置中，不会上传到 GitHub。API v2 的 API Key 可在 nhentai 账号设置中创建。</p>' +
       '</div>' +
       '<div class="books-grid" id="booksGrid"><div class="books-empty">加载中…</div></div>' +
-      '<button class="btn-secondary books-more" id="booksMoreBtn" style="display:none" onclick="window.app.booksLoadMore()">加载更多</button>' +
+      '<div id="booksLoadHint" class="books-load-hint"></div>' +
       '</div>';
     content.scrollTop = 0;
     booksState.offset = 0;
     booksState.total = 0;
+    if (!booksState.scrollBound) {
+      booksState.scrollBound = true;
+      content.addEventListener('scroll', booksHandleScroll, { passive: true });
+    }
     var nhentaiInput = document.getElementById('nhentaiSearchInput');
     if (nhentaiInput) nhentaiInput.addEventListener('keydown', function(e) {
       if (e.key === 'Enter') { e.preventDefault(); self.nhentaiSearch(); }
