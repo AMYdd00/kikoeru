@@ -53,8 +53,10 @@ const defaults = {
   proxy: appConfig.nhentaiProxy || '',
   autoDownload: appConfig.bookAutoDownload !== false,
   bookRoot: appConfig.bookRoot || path.join(dataDir, 'books'),
+  coverRoot: appConfig.coverRoot || '',
   nhentaiBase: appConfig.nhentaiBase || 'https://nhentai.net/api/v2',
 };
+if (!defaults.coverRoot) defaults.coverRoot = path.join(defaults.bookRoot, 'covers');
 for (const [key, value] of Object.entries(defaults)) {
   const row = db.prepare('SELECT value FROM book_settings WHERE key = ?').get(key);
   if (!row) db.prepare('INSERT INTO book_settings (key, value) VALUES (?, ?)').run(key, String(value));
@@ -74,10 +76,11 @@ function bookRoot() {
 }
 function mediaDirs() {
   const root = bookRoot();
+  const coverRoot = setting('coverRoot') || defaults.coverRoot || path.join(root, 'covers');
   const dirs = {
     zip: path.join(root, 'zips'),
     extract: path.join(root, 'extracted'),
-    cover: path.join(root, 'covers'),
+    cover: coverRoot,
     temp: path.join(root, 'temp'),
   };
   for (const dir of Object.values(dirs)) fs.mkdirSync(dir, { recursive: true });
@@ -530,6 +533,7 @@ async function handle(req, res, url) {
     if (req.method === 'GET' && p === '/api/books/settings') {
       return sendJson(res, 200, {
         bookRoot: bookRoot(),
+        coverRoot: setting('coverRoot') || defaults.coverRoot,
         proxy: setting('proxy'),
         autoDownload: setting('autoDownload') !== 'false',
         hasApiKey: !!setting('apiKey'),
@@ -539,7 +543,7 @@ async function handle(req, res, url) {
     }
     if (req.method === 'POST' && p === '/api/books/settings') {
       const body = await readBody(req);
-      for (const key of ['proxy', 'bookRoot', 'nhentaiBase']) {
+      for (const key of ['proxy', 'bookRoot', 'coverRoot', 'nhentaiBase']) {
         if (Object.prototype.hasOwnProperty.call(body, key)) setSetting(key, body[key] == null ? '' : String(body[key]).trim());
       }
       if (body.apiKey != null && String(body.apiKey).trim()) setSetting('apiKey', String(body.apiKey).trim());

@@ -7,6 +7,7 @@
   "whisperDir": "C:\\path\\to\\Faster-Whisper",
   "batFile": "运行(翻译)(GPU).bat",
   "bookRoot": "C:\\path\\to\\kikoeru\\books",
+  "coverRoot": "C:\\path\\to\\kikoeru\\books\\covers",
   "nhentaiProxy": "",
   "nhentaiApiKey": "",
   "nhentaiApiIntervalMs": 2000,

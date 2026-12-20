@@ -3096,6 +3096,8 @@ var seekOpts = [5,10,15,30,60];
         if (token) token.placeholder = s.hasUserToken ? '已配置，留空保持不变' : '或粘贴 User Token';
         var root = document.getElementById('booksRoot');
         if (root) root.value = s.bookRoot || '';
+        var coverRoot = document.getElementById('booksCoverRoot');
+        if (coverRoot) coverRoot.value = s.coverRoot || '';
         var proxy = document.getElementById('booksProxy');
         if (proxy) proxy.value = s.proxy || '';
         var auto = document.getElementById('booksAutoDownload');
@@ -3109,6 +3111,7 @@ var seekOpts = [5,10,15,30,60];
   self.booksSaveSettings = function() {
     var body = {
       bookRoot: (document.getElementById('booksRoot') || {}).value || '',
+      coverRoot: (document.getElementById('booksCoverRoot') || {}).value || '',
       proxy: (document.getElementById('booksProxy') || {}).value || '',
       autoDownload: !!(document.getElementById('booksAutoDownload') || {}).checked,
       nhentaiBase: (document.getElementById('booksBase') || {}).value || '',
@@ -3160,6 +3163,7 @@ var seekOpts = [5,10,15,30,60];
       '<label>API Key<input id="booksApiKey" type="password" autocomplete="off"></label>' +
       '<label>User Token（可选）<input id="booksUserToken" type="password" autocomplete="off"></label>' +
       '<label>本地仓库目录<input id="booksRoot" type="text"></label>' +
+      '<label>封面目录<input id="booksCoverRoot" type="text"></label>' +
       '<label>代理（可选）<input id="booksProxy" type="text" placeholder="http://127.0.0.1:7890"></label>' +
       '<label>API 地址<input id="booksBase" type="text"></label>' +
       '<label class="books-check"><input id="booksAutoDownload" type="checkbox"> 同步时自动下载缺失本子为 zip</label>' +

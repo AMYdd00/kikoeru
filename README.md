@@ -5,7 +5,7 @@
 > 所有翻译都在你自己的电脑上完成，不上传音声、字幕或文本到在线翻译服务。
 
 - 仓库：<https://github.com/<your-account>/kikoeru>
-- 前端静态资源版本：`v110`
+- 前端静态资源版本：`v111`
 - 许可证：GPL-3.0
 
 ---
@@ -321,6 +321,7 @@ Copy-Item config.example.json config.json
   "whisperDir": "D:\\Faster-Whisper-v1.10",
   "batFile": "运行(翻译)(GPU).bat",
   "bookRoot": "D:\\Kikoeru\\books",
+  "coverRoot": "D:\\Kikoeru\\books\\covers",
   "nhentaiProxy": "",
   "logFile": "latest.log",
   "ffprobe": "C:\\ffmpeg\\bin\\ffprobe.exe",
@@ -674,6 +675,8 @@ helper 会：
 说明：
 
 - 本子下载数据保存在本地仓库目录，不写入音声库；
+- `bookRoot` 存放 zip 和阅读页图片；`coverRoot` 可以单独留在 SSD，提升主页封面首次加载速度；
+- 设置页可分别填写「本地仓库目录」和「封面目录」；
 - nhentai API Key / Token 只保存在本机 `books.sqlite3` 的 `book_settings` 表，不提交 GitHub；
 - 收藏顺序来自 nhentai 收藏夹分页返回顺序；
 - 一次只同步一个收藏任务，避免 API 限流；
