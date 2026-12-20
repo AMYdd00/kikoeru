@@ -2912,6 +2912,7 @@ self.setCols = function(n) {
     html += renderSettingsGroup('搜索', renderSearchSettings());
     html += renderSettingsGroup('字幕', renderSubtitleSettings());
     html += renderSettingsGroup('音频格式优先级', renderFormatSettings());
+    html += renderSettingsGroup('账号', '<button type="button" class="settings-logout-btn" onclick="window.app.logout()"><span class="material-symbols-rounded">logout</span><span>退出登录</span></button>');
     html += '</div>';
     $('#content').innerHTML = html;
   }
