@@ -4643,7 +4643,7 @@ var seekOpts = [5,10,15,30,60];
       var actionsHtml = audioToggleHtml ? '<div class="recording-player-actions">' + audioToggleHtml + '</div>' : '';
       var variantsRowHtml = variants.length > 1 ? '<div class="recording-variant-row">' + variantsHtml + '</div>' : '';
       var mediaBlockHtml = '<div class="recording-player-media">' + mediaHtml + '<div id="recordingMediaStatus" class="recording-media-status show">' +
-        (invalidSourceVideo ? '文件尚未生成完或已损坏，正在检查…' : (audioElementMode ? '正在加载音频…' : '正在加载视频…')) + '</div></div>';
+        (invalidSourceVideo ? '这个录播文件尚未处理完或已损坏，正在检查…' : (audioElementMode ? '正在加载音频…' : '正在加载视频…')) + '</div></div>';
       if (audioElementMode) {
         content.innerHTML = '<div class="recording-player-page recording-player-audio fade-in">' +
           '<div class="recording-audio-hero">' +
@@ -4691,7 +4691,7 @@ var seekOpts = [5,10,15,30,60];
           clearLoadGuard();
           var code = media.error ? media.error.code : 0;
           errorShown = true;
-          setMediaStatus('播放失败：' + (invalidSourceVideo ? '文件尚未生成完或已损坏' : (code === 2 ? '网络读取失败' : ((code === 3 || code === 4) ? '当前浏览器无法解码这个视频，可以点「仅播放音频」' : '文件损坏或格式不受支持'))));
+          setMediaStatus('播放失败：' + (invalidSourceVideo ? '这个录播文件尚未处理完或已损坏' : (code === 2 ? '网络读取失败' : ((code === 3 || code === 4) ? '当前浏览器无法解码这个视频，可以点「仅播放音频」' : '文件损坏或格式不受支持'))));
         });
         var applyResumeAndPlay = function() {
           clearLoadGuard();
@@ -4710,7 +4710,7 @@ var seekOpts = [5,10,15,30,60];
           loadGuard = 0;
           if (!media.isConnected || media.readyState >= 1 || media.error || errorShown) return;
           errorShown = true;
-          setMediaStatus(invalidSourceVideo ? '文件尚未生成完或已损坏，无法播放；请等文件处理完成后刷新' : (audioElementMode ? '音频加载超时，请检查网络或切换其他格式' : '视频加载超时，请检查网络或文件是否已生成完'));
+          setMediaStatus(invalidSourceVideo ? '这个录播文件尚未处理完或已损坏，暂时无法播放；请稍后刷新' : (audioElementMode ? '音频加载超时，请检查网络或切换其他格式' : '视频未能开始播放：可能是当前浏览器不支持此视频编码，或网络较慢；可以尝试「仅播放音频」'));
         }, invalidSourceVideo ? 2500 : (audioElementMode ? 10000 : 8000));
         if (media.readyState >= 1) applyResumeAndPlay();
         else media.addEventListener('loadedmetadata', applyResumeAndPlay, { once: true });
