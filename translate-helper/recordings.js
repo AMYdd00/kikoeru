@@ -6,7 +6,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { execFile } = require('child_process');
+const { execFile, execFileSync, spawn } = require('child_process');
 const { promisify } = require('util');
 
 const execFileAsync = promisify(execFile);
@@ -26,6 +26,8 @@ const INDEX_TTL_MS = 20000;
 let indexCache = null;
 let indexAt = 0;
 const thumbPromises = new Map();
+let compatEncoder = null;
+const codecCache = new Map();
 
 function normalizeTitle(text) {
   return String(text || '').replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
@@ -176,6 +178,38 @@ function ffmpegPath() {
   if (probe) return path.join(path.dirname(probe), process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
   return 'ffmpeg';
 }
+function ffprobePath() {
+  return String(appConfig.ffprobe || 'ffprobe');
+}
+async function videoCodecFor(id, file) {
+  if (codecCache.has(id)) return codecCache.get(id);
+  let codec = 'unknown';
+  try {
+    const result = await execFileAsync(ffprobePath(), ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name', '-of', 'default=nw=1:nk=1', file], {
+      windowsHide: true, timeout: 8000, maxBuffer: 1024 * 1024,
+    });
+    codec = String(result.stdout || '').trim().toLowerCase() || 'unknown';
+  } catch (e) { codec = 'invalid'; }
+  codecCache.set(id, codec);
+  return codec;
+}
+function pickCompatEncoder() {
+  if (compatEncoder) return compatEncoder;
+  const configured = String(appConfig.recordingCompatEncoder || 'auto').trim();
+  if (configured && configured !== 'auto') {
+    compatEncoder = configured;
+    return compatEncoder;
+  }
+  try {
+    const out = execFileSync(ffmpegPath(), ['-hide_banner', '-encoders'], {
+      encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    compatEncoder = /h264_nvenc/.test(out) ? 'h264_nvenc' : 'libx264';
+  } catch (e) {
+    compatEncoder = 'libx264';
+  }
+  return compatEncoder;
+}
 async function ensureThumb(item) {
   const target = path.join(coverRoot, item.id + '.jpg');
   try { if (fs.existsSync(target) && fs.statSync(target).size > 100) return target; } catch (e) {}
@@ -249,7 +283,10 @@ async function handle(req, res, url) {
     if (req.method === 'GET' && p === '/api/recordings/item') {
       const item = indexCache.byId.get(String(url.searchParams.get('id') || ''));
       if (!item) return sendJson(res, 404, { error: '录播不存在或已从目录移除' });
-      return sendJson(res, 200, publicItem(item));
+      const out = publicItem(item);
+      const video = item.variants.find(function(v) { return v.kind === 'video'; });
+      if (video) out.videoCodec = await videoCodecFor(item.id, video.path);
+      return sendJson(res, 200, out);
     }
     if ((req.method === 'GET' || req.method === 'HEAD') && p === '/api/recordings/thumb') {
       const item = indexCache.byId.get(String(url.searchParams.get('id') || ''));
@@ -264,6 +301,60 @@ async function handle(req, res, url) {
       const svg = fallbackSvg(item);
       res.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Content-Length': svg.length, 'Cache-Control': 'private, max-age=3600' });
       return res.end(req.method === 'HEAD' ? undefined : svg);
+    }
+    if (req.method === 'GET' && p === '/api/recordings/compat') {
+      const item = indexCache.byId.get(String(url.searchParams.get('id') || ''));
+      if (!item) return sendJson(res, 404, { error: '录播不存在' });
+      const ext = String(url.searchParams.get('ext') || item.primaryExt).toLowerCase();
+      const fresh = buildIndex(false).byId.get(item.id) || item;
+      const variant = fresh.variants.find(function(v) { return v.ext === ext && v.kind === 'video'; });
+      if (!variant || !variant.path) return sendJson(res, 400, { error: '没有可转码的视频文件' });
+      const encoder = pickCompatEncoder();
+      const args = ['-hide_banner', '-loglevel', 'error', '-i', variant.path,
+        '-map', '0:v:0?', '-map', '0:a:0?', '-c:v', encoder];
+      if (encoder === 'h264_nvenc') {
+        args.push('-preset', 'p4', '-tune', 'll', '-g', '30', '-keyint_min', '30', '-sc_threshold', '0', '-bf', '0', '-b:v', '4M', '-maxrate', '6M', '-bufsize', '12M');
+      } else {
+        args.push('-preset', 'veryfast', '-crf', '26', '-g', '30', '-keyint_min', '30', '-bf', '0', '-maxrate', '6M', '-bufsize', '12M');
+      }
+      args.push('-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-ac', '2',
+        '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1');
+      let child;
+      try {
+        child = spawn(ffmpegPath(), args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (e) {
+        return sendJson(res, 500, { error: '转码进程启动失败' });
+      }
+      let started = false;
+      let stderr = '';
+      let sentError = false;
+      const fail = function(status, message) {
+        if (sentError || res.headersSent || res.destroyed) return;
+        sentError = true;
+        sendJson(res, status, { error: message, detail: stderr.slice(-400) });
+      };
+      child.stdout.once('data', function(chunk) {
+        if (res.destroyed) { try { child.kill(); } catch (e) {} return; }
+        started = true;
+        res.writeHead(200, {
+          'Content-Type': 'video/mp4',
+          'Cache-Control': 'no-store',
+          'Accept-Ranges': 'none',
+          'X-Compat-Encoder': encoder,
+        });
+        res.write(chunk);
+        child.stdout.pipe(res);
+      });
+      child.stderr.on('data', function(chunk) { stderr = (stderr + chunk.toString()).slice(-1200); });
+      child.on('error', function() { fail(500, '转码进程启动失败'); });
+      child.on('close', function(code) {
+        if (!started) fail(503, '兼容转码失败：' + (stderr || ('ffmpeg exit ' + code)));
+        else if (!res.writableEnded) res.end();
+      });
+      res.on('close', function() {
+        try { child.kill(); } catch (e) {}
+      });
+      return;
     }
     if ((req.method === 'GET' || req.method === 'HEAD') && p === '/api/recordings/media') {
       const item = indexCache.byId.get(String(url.searchParams.get('id') || ''));

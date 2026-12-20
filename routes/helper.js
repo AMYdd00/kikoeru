@@ -47,6 +47,11 @@ function proxyToHelper(helperBasePath, helperPort) {
       if (!res.headersSent) res.status(502).json({ error: '本子服务暂时不可用' });
       else res.destroy();
     });
+    res.on('close', function() {
+      // Stop an upstream stream (for example recordings compatibility
+      // transcoding) as soon as the browser stops reading it.
+      if (!res.writableFinished && !upstream.destroyed) upstream.destroy();
+    });
     if (payload) upstream.write(payload);
     upstream.end();
   };
