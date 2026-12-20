@@ -1740,7 +1740,11 @@ body {
 .book-reader-zoom button:hover:not(:disabled) { background: rgba(255,255,255,0.18); }
 .book-reader-zoom button:disabled { opacity: 0.35; cursor: default; }
 .book-reader-zoom-value { min-width: 42px; text-align: center; font-size: 0.72rem; color: rgba(255,255,255,0.78); font-variant-numeric: tabular-nums; }
-.book-reader-footer { position: relative; z-index: 5; display: flex; align-items: center; justify-content: center; gap: 12px; padding: 9px calc(12px + var(--safe-right)) calc(9px + var(--safe-bottom)) calc(12px + var(--safe-left)); background: rgba(12,12,14,0.96); border-top: 1px solid rgba(255,255,255,0.1); flex: 0 0 auto; }
+.book-reader-footer { position: relative; z-index: 5; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 9px calc(12px + var(--safe-right)) calc(9px + var(--safe-bottom)) calc(12px + var(--safe-left)); background: rgba(12,12,14,0.96); border-top: 1px solid rgba(255,255,255,0.1); flex: 0 0 auto; }
+.book-reader-size-row { display: flex; align-items: center; gap: 10px; width: 100%; max-width: 680px; padding: 0 4px; }
+.book-reader-size-row label { color: rgba(255,255,255,0.7); font-size: 0.72rem; white-space: nowrap; }
+.book-reader-size-row input[type="range"] { flex: 1; min-width: 0; accent-color: #fff; height: 20px; }
+.book-reader-footer-buttons { display: flex; align-items: center; justify-content: center; gap: 12px; width: 100%; }
 .book-reader-footer button { border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.08); color: #fff; border-radius: 8px; padding: 8px 18px; cursor: pointer; font-size: 0.82rem; }
 .book-reader-footer button:hover:not(:disabled) { background: rgba(255,255,255,0.16); }
 .book-reader-footer button:disabled { opacity: 0.35; cursor: not-allowed; }
@@ -1754,6 +1758,7 @@ body {
   .book-reader-bar { padding: calc(6px + var(--safe-top)) calc(9px + var(--safe-right)) 6px calc(9px + var(--safe-left)); gap: 8px; }
   .book-reader-title { display: none; }
   .book-reader-footer { gap: 8px; padding-left: calc(9px + var(--safe-left)); padding-right: calc(9px + var(--safe-right)); }
+  .book-reader-footer-buttons { gap: 8px; }
   .book-reader-footer button { padding: 8px 12px; }
 }
 

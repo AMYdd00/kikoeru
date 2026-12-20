@@ -3831,7 +3831,7 @@ var seekOpts = [5,10,15,30,60];
 
   function bookReaderClampZoom(value) {
     var zoom = Number(value) || 1;
-    return Math.max(1, Math.min(4, Math.round(zoom * 100) / 100));
+    return Math.max(0.5, Math.min(4, Math.round(zoom * 100) / 100));
   }
 
   function bookReaderZoomHtml() {
@@ -3839,6 +3839,14 @@ var seekOpts = [5,10,15,30,60];
       '<button type="button" id="bookReaderZoomOut" aria-label="缩小" onclick="window.app.booksReaderZoom(-1)">−</button>' +
       '<span id="bookReaderZoomValue" class="book-reader-zoom-value">100%</span>' +
       '<button type="button" id="bookReaderZoomIn" aria-label="放大" onclick="window.app.booksReaderZoom(1)">＋</button>' +
+      '</div>';
+  }
+
+  function bookReaderSizeRowHtml() {
+    return '<div class="book-reader-size-row">' +
+      '<label for="bookReaderZoomSlider">图片高度</label>' +
+      '<input id="bookReaderZoomSlider" type="range" min="50" max="400" step="5" value="100" aria-label="图片高度" oninput="window.app.booksReaderZoomPercent(this.value)">' +
+      '<span id="bookReaderZoomSliderValue" class="book-reader-zoom-value">100%</span>' +
       '</div>';
   }
 
@@ -3850,8 +3858,12 @@ var seekOpts = [5,10,15,30,60];
     if (img) img.style.width = (zoom * 100) + '%';
     var valueEl = document.getElementById('bookReaderZoomValue');
     if (valueEl) valueEl.textContent = Math.round(zoom * 100) + '%';
+    var slider = document.getElementById('bookReaderZoomSlider');
+    if (slider) slider.value = String(Math.round(zoom * 100));
+    var sliderValue = document.getElementById('bookReaderZoomSliderValue');
+    if (sliderValue) sliderValue.textContent = Math.round(zoom * 100) + '%';
     var out = document.getElementById('bookReaderZoomOut');
-    if (out) out.disabled = zoom <= 1.001;
+    if (out) out.disabled = zoom <= 0.501;
     var inn = document.getElementById('bookReaderZoomIn');
     if (inn) inn.disabled = zoom >= 3.999;
   }
@@ -3881,6 +3893,11 @@ var seekOpts = [5,10,15,30,60];
     if (!bookReaderState) return;
     var currentZoom = bookReaderClampZoom(bookReaderState.zoom);
     bookReaderSetZoom(currentZoom + (Number(direction) < 0 ? -0.25 : 0.25));
+  };
+
+  self.booksReaderZoomPercent = function(percent) {
+    if (!bookReaderState) return;
+    bookReaderSetZoom((Number(percent) || 100) / 100);
   };
 
   function bookReaderUpdate() {
@@ -4056,11 +4073,12 @@ var seekOpts = [5,10,15,30,60];
         '<span class="book-reader-title">' + esc(book.title || '') + '</span>' +
         bookReaderZoomHtml() + '</div>' +
         '<div class="book-reader-stage" onclick="window.app.booksReaderClick(event)"><img id="bookReaderImage" alt=""></div>' +
-        '<div class="book-reader-footer">' +
+        '<div class="book-reader-footer">' + bookReaderSizeRowHtml() +
+        '<div class="book-reader-footer-buttons">' +
         '<button id="bookReaderPrev" onclick="window.app.booksReaderPrev()">← 上一页</button>' +
         '<button id="bookReaderBack" onclick="window.app.navigate(\'/books/' + Number(id) + '\')">返回详情</button>' +
         '<button id="bookReaderNext" onclick="window.app.booksReaderNext()">下一页 →</button>' +
-        '</div></div>';
+        '</div></div></div>';
       bookReaderUpdate();
       booksReaderBindDrag();
     } catch (err) {
@@ -4428,11 +4446,12 @@ var seekOpts = [5,10,15,30,60];
         '<span class="book-reader-title">' + esc(book.title || '') + '</span>' +
         bookReaderZoomHtml() + '</div>' +
         '<div class="book-reader-stage" onclick="window.app.booksReaderClick(event)"><img id="bookReaderImage" alt=""></div>' +
-        '<div class="book-reader-footer">' +
+        '<div class="book-reader-footer">' + bookReaderSizeRowHtml() +
+        '<div class="book-reader-footer-buttons">' +
         '<button id="bookReaderPrev" onclick="window.app.booksReaderPrev()">← 上一页</button>' +
         '<button onclick="window.app.navigate(\'/telegram/' + Number(id) + '\')">返回详情</button>' +
         '<button id="bookReaderNext" onclick="window.app.booksReaderNext()">下一页 →</button>' +
-        '</div></div>';
+        '</div></div></div>';
       bookReaderUpdate();
       booksReaderBindDrag();
     } catch (err) {
