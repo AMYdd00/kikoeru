@@ -6791,7 +6791,7 @@ var seekOpts = [5,10,15,30,60];
     var wrap = document.getElementById('menuColSliderWrap');
     if (!wrap) return;
     var pct = ((currentCols - 1) / 7) * 100;
-    var sliderHTML = '<div class="menu-slider-label">列数</div><div class="menu-col-slider"><span class="material-symbols-rounded" style="font-size:20px">grid_view</span><input type="range" min="1" max="8" value="' + currentCols + '" style="--col-pct:' + pct + '%" oninput="this.style.setProperty(\'--col-pct\',((this.value-1)/7)*100+\'%\');window.app.setCols(this.value)"><span id="menuColLabel">' + currentCols + '</span></div>';
+    var sliderHTML = '<div class="menu-col-slider"><span class="material-symbols-rounded" style="font-size:20px">grid_view</span><input type="range" min="1" max="8" value="' + currentCols + '" style="--col-pct:' + pct + '%" oninput="this.style.setProperty(\'--col-pct\',((this.value-1)/7)*100+\'%\');window.app.setCols(this.value)" onchange="document.getElementById(\'menuColLabel\').textContent=\'列数\'"><span id="menuColLabel">列数</span></div>';
     wrap.innerHTML = sliderHTML;
   }
 
@@ -6801,7 +6801,7 @@ var seekOpts = [5,10,15,30,60];
     var limit = parseInt(currentTagLimit);
     var disp = limit === 0 ? 13 : limit;
     var pct = ((disp - 3) / 10) * 100;
-    var sliderHTML = '<div class="menu-slider-label">标签数</div><div class="menu-col-slider"><span class="material-symbols-rounded" style="font-size:20px">label</span><input type="range" min="3" max="13" value="' + disp + '" style="--col-pct:' + pct + '%" oninput="var v=parseInt(this.value);var tagVal=v===13?0:v;this.style.setProperty(\'--col-pct\',((v-3)/10)*100+\'%\');window.app.setTagLimit(tagVal)"><span id="menuTagLabel">' + (limit === 0 ? '全部' : limit) + '</span></div>';
+    var sliderHTML = '<div class="menu-col-slider"><span class="material-symbols-rounded" style="font-size:20px">label</span><input type="range" min="3" max="13" value="' + disp + '" style="--col-pct:' + pct + '%" oninput="var v=parseInt(this.value);var tagVal=v===13?0:v;this.style.setProperty(\'--col-pct\',((v-3)/10)*100+\'%\');window.app.setTagLimit(tagVal);document.getElementById(\'menuTagLabel\').textContent=v" onchange="document.getElementById(\'menuTagLabel\').textContent=\'标签数\'"><span id="menuTagLabel">标签数</span></div>';
     wrap.innerHTML = sliderHTML;
   }
 
