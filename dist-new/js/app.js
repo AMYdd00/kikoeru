@@ -3483,9 +3483,9 @@ var seekOpts = [5,10,15,30,60];
     var content = document.getElementById('content');
     content.innerHTML = '<div class="books-page tg-page fade-in">' +
       '<div class="books-head"><div class="books-title-row"><h1>TG 本子</h1></div></div>' +
-      '<div class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="粘贴 Telegram 帖子链接，例如 https://t.me/channel/123"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button>' +
+      '<div class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="粘贴 t.me 帖子链接或 telegra.ph 本子预览链接"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button>' +
       '<button id="tgScanBtn" class="tg-scan-btn" onclick="window.app.telegramScanSaved()">扫描收藏</button></div>' +
-      '<div class="books-hint tg-scan-note">「扫描收藏」会读取 Telegram 的已保存消息，只提取其中的 t.me 帖子链接并下载；不会删除或修改消息。</div>' +
+      '<div class="books-hint tg-scan-note">「扫描收藏」会读取 Telegram 的已保存消息，提取其中的 Telegraph 本子预览链接；不会下载视频预览封面，也不会删除或修改消息。</div>' +
       '<div id="tgHint" class="books-hint"></div>' +
       '<div id="tgStatus" class="books-sync-bar"></div>' +
       '<div class="books-grid" id="tgBooksGrid"><div class="books-empty">加载中…</div></div>' +

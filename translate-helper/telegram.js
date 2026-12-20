@@ -7,7 +7,11 @@
 
 const fs = require('fs');
 const path = require('path');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
 const { DatabaseSync } = require('node:sqlite');
+
+const execFileAsync = promisify(execFile);
 
 const BASE = __dirname;
 const appConfig = JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
@@ -166,6 +170,129 @@ function pageFiles(row) {
   return fs.readdirSync(row.dir).filter(function(name) { return /^(\d+)\.(?:jpe?g|png|webp|gif)$/i.test(name); }).sort();
 }
 
+function isTelegraphLink(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    return /^(?:www\.)?telegra\.ph$/i.test(u.hostname);
+  } catch (e) { return false; }
+}
+
+function extractTelegraphLinks(message) {
+  const found = [];
+  const seen = new Set();
+  function push(raw) {
+    let link = String(raw || '').trim().replace(/[),.;!?，。；、）】]+$/u, '');
+    if (!isTelegraphLink(link) || seen.has(link)) return;
+    seen.add(link);
+    found.push(link);
+  }
+  const text = String((message && message.message) || '');
+  (text.match(/https?:\/\/(?:www\.)?telegra\.ph\/[^\s<>"']+/gi) || []).forEach(push);
+  for (const entity of ((message && message.entities) || [])) {
+    if (entity && typeof entity.url === 'string') push(entity.url);
+  }
+  return found;
+}
+
+function decodeHtml(value) {
+  return String(value || '')
+    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;|&#x27;/g, "'")
+    .replace(/&#(\d+);/g, function(_, n) { try { return String.fromCodePoint(Number(n)); } catch (e) { return ''; } })
+    .replace(/&#x([0-9a-f]+);/gi, function(_, n) { try { return String.fromCodePoint(parseInt(n, 16)); } catch (e) { return ''; } });
+}
+
+async function fetchUrlText(url) {
+  const args = ['-sS', '-L', '--fail', '--max-time', '60'];
+  const proxy = String(appConfig.nhentaiProxy || '').trim();
+  if (proxy) args.push('--proxy', proxy);
+  args.push(url);
+  const result = await execFileAsync('curl.exe', args, { maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+  return result.stdout;
+}
+
+async function downloadUrlToFile(url, file) {
+  const args = ['-sS', '-L', '--fail', '--max-time', '120', '-o', file];
+  const proxy = String(appConfig.nhentaiProxy || '').trim();
+  if (proxy) args.push('--proxy', proxy);
+  args.push(url);
+  await execFileAsync('curl.exe', args, { maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+  if (!fs.existsSync(file) || fs.statSync(file).size === 0) throw jsonError('图片下载失败', 500, 'TG_DOWNLOAD');
+}
+
+function imageExtFromUrl(url, fallback) {
+  try {
+    const ext = path.extname(new URL(url).pathname).toLowerCase();
+    if (/^\.(?:jpe?g|png|webp|gif)$/i.test(ext)) return ext;
+  } catch (e) {}
+  return fallback || '.jpg';
+}
+
+async function fetchTelegraphBook(url) {
+  const html = await fetchUrlText(url);
+  const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
+  let title = decodeHtml(titleMatch ? titleMatch[1] : '').replace(/\s*[–-]\s*Telegraph\s*$/i, '').trim();
+  if (!title) title = 'Telegraph 本子';
+  const articleMatch = html.match(/<article[^>]*class="[^"]*tl_article_content[^"]*"[^>]*>([\s\S]*?)<\/article>/i);
+  const scope = articleMatch ? articleMatch[1] : html;
+  const images = [];
+  const seen = new Set();
+  const re = /<img[^>]+(?:src|data-src)="([^"]+)"/gi;
+  let match;
+  while ((match = re.exec(scope))) {
+    let src = decodeHtml(match[1]);
+    if (!src || src.startsWith('data:')) continue;
+    try { src = new URL(src, url).href; } catch (e) { continue; }
+    if (seen.has(src)) continue;
+    seen.add(src);
+    images.push(src);
+  }
+  if (!images.length) throw jsonError('Telegraph 预览页没有找到图片', 400, 'TG_TELEGRAPH_NO_IMAGES');
+  return { title: title, images: images };
+}
+
+async function downloadTelegraphBook(rawUrl, progress) {
+  let rowId = null;
+  try {
+    const existing = db.prepare('SELECT id, status, dir, cover_file FROM tg_books WHERE source_url = ?').get(String(rawUrl).trim());
+    if (existing) {
+      if (existing.status === 'done') throw jsonError('这个 Telegraph 链接已经下载过', 409, 'TG_DUPLICATE');
+      if (existing.dir) { try { fs.rmSync(existing.dir, { recursive: true, force: true }); } catch (e) {} }
+      if (existing.cover_file) { try { fs.rmSync(existing.cover_file, { force: true }); } catch (e) {} }
+      db.prepare('DELETE FROM tg_books WHERE id = ?').run(existing.id);
+    }
+    if (progress) progress({ message: '读取 Telegraph 预览…' });
+    const data = await fetchTelegraphBook(rawUrl);
+    const title = data.title.slice(0, 500);
+    if (progress) progress({ title: title, pagesTotal: data.images.length, total: data.images.length });
+    const now = Date.now();
+    const info = db.prepare(`INSERT INTO tg_books (source_url, username, chat_id, message_id, title, caption, page_count, dir, status, created_at, updated_at)
+      VALUES (?, 'telegraph', '', 0, ?, '', 0, '', 'downloading', ?, ?)`).run(String(rawUrl).trim(), title, now, now);
+    rowId = Number(info.lastInsertRowid);
+    const bookDir = path.join(root, String(rowId));
+    fs.mkdirSync(bookDir, { recursive: true });
+    db.prepare('UPDATE tg_books SET dir = ?, updated_at = ? WHERE id = ?').run(bookDir, Date.now(), rowId);
+    for (let i = 0; i < data.images.length; i++) {
+      if (progress) progress({ page: i + 1, message: '下载预览图片 ' + (i + 1) + ' / ' + data.images.length });
+      const file = path.join(bookDir, String(i + 1).padStart(4, '0') + imageExtFromUrl(data.images[i], '.jpg'));
+      await downloadUrlToFile(data.images[i], file);
+    }
+    const files = fs.readdirSync(bookDir).filter(function(n) { return /^(\d+)\.(?:jpe?g|png|webp|gif)$/i.test(n); }).sort();
+    if (!files.length) throw jsonError('没有下载到图片', 500, 'TG_NO_IMAGES');
+    const coverSource = path.join(bookDir, files[0]);
+    const coverTarget = path.join(coverRoot, String(rowId) + path.extname(coverSource).toLowerCase());
+    fs.copyFileSync(coverSource, coverTarget);
+    db.prepare('UPDATE tg_books SET page_count = ?, cover_file = ?, status = ?, error = NULL, updated_at = ? WHERE id = ?')
+      .run(files.length, coverTarget, 'done', Date.now(), rowId);
+    return { id: rowId, title: title, count: files.length };
+  } catch (err) {
+    if (rowId) {
+      try { db.prepare('UPDATE tg_books SET status = ?, error = ?, updated_at = ? WHERE id = ?').run('error', String(err.message || err), Date.now(), rowId); } catch (e) {}
+    }
+    throw err;
+  }
+}
+
 function isTelegramPostLink(link) {
   try {
     const u = new URL(link);
@@ -212,7 +339,7 @@ async function scanSavedLinks(onProgress) {
     const messages = await tgClient.getMessages('me', params);
     if (!messages || !messages.length) break;
     for (const message of messages) {
-      for (const link of extractTelegramLinks(message)) {
+      for (const link of extractTelegraphLinks(message)) {
         if (done.has(link) || seen.has(link)) continue;
         seen.add(link);
         links.push(link);
@@ -228,6 +355,7 @@ async function scanSavedLinks(onProgress) {
 }
 
 async function downloadOneLink(rawUrl, progress) {
+  if (isTelegraphLink(rawUrl)) return downloadTelegraphBook(rawUrl, progress);
   let rowId = null;
   try {
     const parsed = parseTelegramLink(rawUrl);
@@ -280,7 +408,7 @@ function isExpectedScanSkip(err) {
   const code = String(err.code || '');
   const message = String(err.message || '');
   if (code === 'TG_DUPLICATE') return true;
-  if (['TG_NO_IMAGES', 'TG_MESSAGE_NOT_FOUND', 'TG_BAD_LINK', 'TG_INVITE'].includes(code)) return true;
+  if (['TG_NO_IMAGES', 'TG_MESSAGE_NOT_FOUND', 'TG_BAD_LINK', 'TG_INVITE', 'TG_TELEGRAPH_NO_IMAGES'].includes(code)) return true;
   return /No user has|username is not valid|USERNAME_NOT_OCCUPIED|USERNAME_INVALID|CHANNEL_PRIVATE|CHAT_ADMIN_REQUIRED|PEER_ID_INVALID|message not found/i.test(message);
 }
 
@@ -298,7 +426,7 @@ function startBatch(urls, scanMode) {
       let links = urls.slice();
       if (scanMode) {
         links = await scanSavedLinks(function(read, found) {
-          job.message = '扫描收藏：已读 ' + read + ' 条，发现 ' + found + ' 个链接…';
+          job.message = '扫描收藏：已读 ' + read + ' 条，发现 ' + found + ' 个 Telegraph 预览链接…';
         });
         job.total = links.length;
       }
