@@ -680,6 +680,7 @@ var allWorks = [];
     var content = $('#content');
     var isWorkDetail = /^\/work\//.test(pathOnly);
     content.classList.toggle('work-detail-active', isWorkDetail);
+    content.classList.remove('reading-active');
     if (!isWorkDetail) {
       content.style.removeProperty('--work-color');
       content.style.removeProperty('--work-rgb');
@@ -2744,6 +2745,7 @@ var seekOpts = [5,10,15,30,60];
   // ==================== 本子图库 / nhentai 收藏同步 ====================
   var booksState = { tag: '', q: '', settings: null, syncTimer: 0, offset: 0, total: 0, loading: false };
   var bookReaderState = null;
+  var bookReaderDragged = false;
 
   function booksEndpoint(path) {
     return translateEndpoint() + '/api/books' + (path || '');
@@ -3032,6 +3034,10 @@ var seekOpts = [5,10,15,30,60];
     if (!img) return;
     img.src = booksEndpoint('/' + bookReaderState.id + '/page/' + (bookReaderState.index + 1));
     if (counter) counter.textContent = (bookReaderState.index + 1) + ' / ' + bookReaderState.pages;
+    var prev = document.getElementById('bookReaderPrev');
+    var next = document.getElementById('bookReaderNext');
+    if (prev) prev.disabled = bookReaderState.index <= 0;
+    if (next) next.disabled = bookReaderState.index >= bookReaderState.pages - 1;
     var stage = document.querySelector('.book-reader-stage');
     if (stage) stage.scrollTop = 0;
     if (bookReaderState.index + 1 < bookReaderState.pages) {
@@ -3054,11 +3060,44 @@ var seekOpts = [5,10,15,30,60];
     navigate('/books/' + Number(id) + '/read' + (page ? '?page=' + Number(page) : ''));
   };
   self.booksReaderClick = function(e) {
+    if (bookReaderDragged) { bookReaderDragged = false; return; }
     if (!bookReaderState) return;
     var rect = e.currentTarget.getBoundingClientRect();
     if (e.clientX - rect.left < rect.width / 2) self.booksReaderPrev();
     else self.booksReaderNext();
   };
+
+  function booksReaderBindDrag() {
+    var stage = document.querySelector('.book-reader-stage');
+    if (!stage) return;
+    var drag = null;
+    stage.addEventListener('pointerdown', function(e) {
+      if (e.pointerType !== 'mouse' || e.button !== 0) return;
+      bookReaderDragged = false;
+      drag = { y: e.clientY, top: stage.scrollTop, moved: false };
+      try { stage.setPointerCapture(e.pointerId); } catch (err) {}
+      stage.classList.add('dragging');
+    });
+    stage.addEventListener('pointermove', function(e) {
+      if (!drag) return;
+      var dy = e.clientY - drag.y;
+      if (Math.abs(dy) > 4) drag.moved = true;
+      if (drag.moved) stage.scrollTop = drag.top - dy;
+    });
+    function endDrag(e) {
+      if (!drag) return;
+      var moved = drag.moved;
+      drag = null;
+      try { stage.releasePointerCapture(e.pointerId); } catch (err) {}
+      stage.classList.remove('dragging');
+      if (moved) {
+        bookReaderDragged = true;
+        setTimeout(function() { bookReaderDragged = false; }, 80);
+      }
+    }
+    stage.addEventListener('pointerup', endDrag);
+    stage.addEventListener('pointercancel', endDrag);
+  }
 
   async function showBookReaderPage(id) {
     $('#pageTitle').textContent = '阅读';
@@ -3070,12 +3109,19 @@ var seekOpts = [5,10,15,30,60];
       var readerParams = new URLSearchParams(location.search);
       var startPage = Math.max(1, Math.min(Number(book.pages || 1), Number(readerParams.get('page')) || 1));
       bookReaderState = { id: Number(id), index: startPage - 1, pages: Number(book.pages || 0) };
+      content.classList.add('reading-active');
       content.innerHTML = '<div class="book-reader">' +
         '<div class="book-reader-bar"><button class="book-back" onclick="window.app.navigate(\'/books/' + Number(id) + '\')">← 返回</button>' +
         '<span id="bookReaderCounter">' + startPage + ' / ' + bookReaderState.pages + '</span>' +
         '<span class="book-reader-title">' + esc(book.title || '') + '</span></div>' +
-        '<div class="book-reader-stage" onclick="window.app.booksReaderClick(event)"><img id="bookReaderImage" alt=""></div></div>';
+        '<div class="book-reader-stage" onclick="window.app.booksReaderClick(event)"><img id="bookReaderImage" alt=""></div>' +
+        '<div class="book-reader-footer">' +
+        '<button id="bookReaderPrev" onclick="window.app.booksReaderPrev()">← 上一页</button>' +
+        '<button id="bookReaderBack" onclick="window.app.navigate(\'/books/' + Number(id) + '\')">返回详情</button>' +
+        '<button id="bookReaderNext" onclick="window.app.booksReaderNext()">下一页 →</button>' +
+        '</div></div>';
       bookReaderUpdate();
+      booksReaderBindDrag();
     } catch (err) {
       content.innerHTML = '<div class="books-empty">加载阅读器失败：' + esc(err.message || '未知错误') + '</div>';
     }
