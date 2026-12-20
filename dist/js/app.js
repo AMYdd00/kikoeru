@@ -4399,7 +4399,7 @@ var seekOpts = [5,10,15,30,60];
   }
 
   // ==================== 录播 ====================
-  var recordingsState = { items: null, sources: [], q: '', source: '', loading: false };
+  var recordingsState = { items: null, sources: [], q: '', source: '', loading: false, metaPending: 0, metaTimer: 0 };
   var recordingPlayerState = null;
   var recordingPlayResume = null;
   function recordingsEndpoint(path) {
@@ -4446,14 +4446,25 @@ var seekOpts = [5,10,15,30,60];
     if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(0) + ' MB';
     return Math.max(1, Math.round(n / 1024)) + ' KB';
   }
+  function recordingDurationText(seconds) {
+    var total = Math.round(Number(seconds) || 0);
+    if (!total) return '';
+    var h = Math.floor(total / 3600);
+    var m = Math.floor((total % 3600) / 60);
+    var s = total % 60;
+    if (h > 0) return h + ':' + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+    return m + ':' + String(s).padStart(2, '0');
+  }
   function recordingCardHtml(item) {
     var thumb = withHelperToken(recordingsEndpoint('/thumb?id=' + encodeURIComponent(item.id)));
-    var formats = (item.variants || []).map(function(v) { return String(v.ext || '').toUpperCase(); }).join(' / ');
-    var meta = [item.date || '', item.source || '', formats].filter(Boolean).join(' · ');
+    var durText = recordingDurationText(item.duration);
+    var hasAudio = item.hasAudio !== false;
     return '<article class="recording-card" data-recording-id="' + esc(item.id) + '" onclick="window.app.navigate(\'/recordings/' + esc(item.id) + '\')">' +
-      '<div class="recording-thumb"><img loading="lazy" decoding="async" src="' + esc(thumb) + '" alt=""><span class="recording-play-badge">▶</span></div>' +
-      '<div class="recording-card-body"><h3 class="recording-card-title">' + esc(item.title || '') + '</h3>' +
-      '<div class="recording-card-meta">' + esc(meta) + '</div></div></article>';
+      '<div class="recording-thumb"><img loading="lazy" decoding="async" src="' + esc(thumb) + '" alt="">' +
+      '<span class="recording-badge recording-audio-badge' + (hasAudio ? '' : ' no-audio') + '">' + (hasAudio ? '有音频' : '无音频') + '</span>' +
+      (durText ? '<span class="recording-badge recording-duration-badge">' + esc(durText) + '</span>' : '') +
+      '</div>' +
+      '<div class="recording-card-body"><h3 class="recording-card-title">' + esc(item.title || '') + '</h3></div></article>';
   }
   function renderRecordingSourceChips() {
     var wrap = document.getElementById('recordingSources');
@@ -4483,6 +4494,24 @@ var seekOpts = [5,10,15,30,60];
     }
     grid.innerHTML = items.map(recordingCardHtml).join('');
   }
+  function scheduleRecordingsMetaRefresh(delay) {
+    if (recordingsState.metaTimer) clearTimeout(recordingsState.metaTimer);
+    recordingsState.metaTimer = setTimeout(async function() {
+      recordingsState.metaTimer = 0;
+      if (!document.getElementById('recordingsGrid')) return;
+      try {
+        var data = await recordingsApi('/list');
+        if (!document.getElementById('recordingsGrid')) return;
+        recordingsState.items = data.items || [];
+        recordingsState.sources = data.sources || recordingsState.sources;
+        recordingsState.metaPending = Number(data.metaPending) || 0;
+        renderRecordingsList();
+        if (recordingsState.metaPending > 0) scheduleRecordingsMetaRefresh(1800);
+      } catch (e) {
+        scheduleRecordingsMetaRefresh(3000);
+      }
+    }, delay);
+  }
   async function loadRecordingsData(refresh) {
     if (recordingsState.loading) return;
     recordingsState.loading = true;
@@ -4490,8 +4519,10 @@ var seekOpts = [5,10,15,30,60];
       var data = await recordingsApi('/list' + (refresh ? '?refresh=1' : ''));
       recordingsState.items = data.items || [];
       recordingsState.sources = data.sources || [];
+      recordingsState.metaPending = Number(data.metaPending) || 0;
       if (recordingsState.source && recordingsState.sources.indexOf(recordingsState.source) < 0) recordingsState.source = '';
       renderRecordingsList();
+      if (recordingsState.metaPending > 0) scheduleRecordingsMetaRefresh(1500);
     } catch (err) {
       var grid = document.getElementById('recordingsGrid');
       if (grid) grid.innerHTML = '<div class="books-empty">加载录播失败：' + esc(err.message || '未知错误') + '</div>';
@@ -4517,7 +4548,10 @@ var seekOpts = [5,10,15,30,60];
       input.addEventListener('keydown', function(e) { if (e.key === 'Enter') { e.preventDefault(); self.recordingsSearch(); } });
     }
     if (!recordingsState.items) await loadRecordingsData(false);
-    else renderRecordingsList();
+    else {
+      renderRecordingsList();
+      if (recordingsState.metaPending > 0) scheduleRecordingsMetaRefresh(1200);
+    }
   }
   self.recordingsSearch = function() {
     var input = document.getElementById('recordingSearchInput');
@@ -4539,6 +4573,7 @@ var seekOpts = [5,10,15,30,60];
     navigate('/recordings');
   };
   self.recordingsRefresh = function() {
+    if (recordingsState.metaTimer) { clearTimeout(recordingsState.metaTimer); recordingsState.metaTimer = 0; }
     recordingsState.items = null;
     var grid = document.getElementById('recordingsGrid');
     if (grid) grid.innerHTML = '<div class="books-empty">加载中…</div>';

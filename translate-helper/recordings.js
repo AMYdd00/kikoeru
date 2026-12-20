@@ -125,10 +125,13 @@ function buildIndex(force) {
 }
 
 function publicItem(item) {
+  const meta = metaForItem(item);
   return {
     id: item.id, title: item.title, date: item.date, source: item.source, folder: item.folder,
     primaryExt: item.primaryExt, primaryKind: item.primaryKind,
     variants: item.variants.map(function(v) { return { ext: v.ext, size: v.size, kind: v.kind }; }),
+    duration: meta && typeof meta.duration === 'number' ? meta.duration : null,
+    hasAudio: meta && typeof meta.hasAudio === 'boolean' ? meta.hasAudio : null,
   };
 }
 function indexOrReply() {
@@ -192,6 +195,110 @@ async function videoCodecFor(id, file) {
   } catch (e) { codec = 'invalid'; }
   codecCache.set(id, codec);
   return codec;
+}
+const metaCachePath = appConfig.recordingMetaPath || path.join(dataDir, 'recordings-meta-cache.json');
+let metaCache = null;
+let metaSaveTimer = 0;
+let metaActive = 0;
+const metaQueue = [];
+const metaQueued = new Set();
+const META_CONCURRENCY = 4;
+function loadMetaCache() {
+  if (metaCache) return metaCache;
+  try {
+    const raw = JSON.parse(fs.readFileSync(metaCachePath, 'utf8'));
+    metaCache = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch (e) { metaCache = {}; }
+  return metaCache;
+}
+function saveMetaCacheSoon() {
+  if (metaSaveTimer) return;
+  metaSaveTimer = setTimeout(function() {
+    metaSaveTimer = 0;
+    try {
+      fs.mkdirSync(path.dirname(metaCachePath), { recursive: true });
+      const tmp = metaCachePath + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(metaCache || {}), 'utf8');
+      fs.renameSync(tmp, metaCachePath);
+    } catch (e) {}
+  }, 1000);
+}
+function metaSignature(item) {
+  const primary = item.variants && item.variants[0];
+  return item.primaryExt + '|' + (primary ? primary.size : 0) + '|' + Math.round(Number(item.mtime) || 0);
+}
+function metaForItem(item) {
+  const cache = loadMetaCache();
+  const meta = cache[item.id];
+  return meta && meta.sig === metaSignature(item) ? meta : null;
+}
+async function probeFormatDuration(file) {
+  const result = await execFileAsync(ffprobePath(), ['-v', 'error', '-show_entries', 'format=duration', '-of', 'json', file], {
+    windowsHide: true, timeout: 12000, maxBuffer: 1024 * 1024,
+  });
+  try {
+    const data = JSON.parse(result.stdout || '{}');
+    const duration = parseFloat(data.format && data.format.duration);
+    return isFinite(duration) && duration > 0 ? duration : null;
+  } catch (e) { return null; }
+}
+async function probeMeta(item) {
+  const primary = item.variants && item.variants[0];
+  if (!primary || !primary.path) return null;
+  let hasAudio = item.variants.some(function(v) { return v.kind === 'audio'; });
+  let duration = null;
+  try {
+    const result = await execFileAsync(ffprobePath(), ['-v', 'error', '-show_entries', 'format=duration', '-show_entries', 'stream=codec_type', '-of', 'json', primary.path], {
+      windowsHide: true, timeout: 12000, maxBuffer: 1024 * 1024,
+    });
+    const data = JSON.parse(result.stdout || '{}');
+    const streams = Array.isArray(data.streams) ? data.streams : [];
+    if (streams.some(function(s) { return s.codec_type === 'audio'; })) hasAudio = true;
+    const d = parseFloat(data.format && data.format.duration);
+    if (isFinite(d) && d > 0) duration = d;
+  } catch (e) {}
+  if (duration === null) {
+    const alt = item.variants.find(function(v) { return v.path !== primary.path; });
+    if (alt && alt.path) {
+      try { duration = await probeFormatDuration(alt.path); } catch (e) {}
+    }
+  }
+  return { sig: metaSignature(item), duration: duration !== null ? Math.round(duration * 10) / 10 : null, hasAudio: hasAudio };
+}
+function pumpMeta() {
+  while (metaActive < META_CONCURRENCY && metaQueue.length) {
+    const id = metaQueue.shift();
+    const idx = indexCache;
+    const item = idx && idx.byId.get(id);
+    if (!item || metaForItem(item)) { metaQueued.delete(id); continue; }
+    metaActive++;
+    probeMeta(item).then(function(meta) {
+      if (!meta) return;
+      const cache = loadMetaCache();
+      cache[id] = meta;
+      saveMetaCacheSoon();
+    }).catch(function() {}).finally(function() {
+      metaActive--;
+      metaQueued.delete(id);
+      pumpMeta();
+    });
+  }
+}
+function warmMeta(entries) {
+  loadMetaCache();
+  let queued = 0;
+  for (const item of entries) {
+    if (metaForItem(item) || metaQueued.has(item.id)) continue;
+    metaQueued.add(item.id);
+    metaQueue.push(item.id);
+    queued++;
+  }
+  if (queued) pumpMeta();
+}
+function metaPendingCount(entries) {
+  let pending = 0;
+  for (const item of entries) if (!metaForItem(item)) pending++;
+  return pending;
 }
 function pickCompatEncoder() {
   if (compatEncoder) return compatEncoder;
@@ -278,7 +385,12 @@ async function handle(req, res, url) {
       let items = idx.entries;
       if (source) items = items.filter(function(it) { return it.source === source; });
       if (q) items = items.filter(function(it) { return (it.title + ' ' + it.source + ' ' + it.folder).toLowerCase().indexOf(q) >= 0; });
-      return sendJson(res, 200, { items: items.map(publicItem), total: items.length, allTotal: idx.entries.length, sources: idx.roots.map(function(r) { return r.name; }), updatedAt: idx.at });
+      warmMeta(idx.entries);
+      return sendJson(res, 200, {
+        items: items.map(publicItem), total: items.length, allTotal: idx.entries.length,
+        sources: idx.roots.map(function(r) { return r.name; }), updatedAt: idx.at,
+        metaPending: metaPendingCount(idx.entries),
+      });
     }
     if (req.method === 'GET' && p === '/api/recordings/item') {
       const item = indexCache.byId.get(String(url.searchParams.get('id') || ''));
@@ -397,5 +509,14 @@ async function handle(req, res, url) {
     if (!res.headersSent) return sendJson(res, 500, { error: String(err.message || err) });
   }
 }
+
+// Warm duration/audio metadata in the background after startup so the
+// recordings gallery can render it without delaying the list response.
+setTimeout(function() {
+  try {
+    const idx = buildIndex(false);
+    warmMeta(idx.entries);
+  } catch (e) {}
+}, 1200);
 
 module.exports = { handle };
