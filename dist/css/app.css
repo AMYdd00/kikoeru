@@ -1632,6 +1632,10 @@ body {
 .book-detail-info { min-width: 0; }
 .book-detail-info h1 { font-size: 1.35rem; margin: 0 0 8px; line-height: 1.35; }
 .book-detail-tags { display: flex; gap: 6px; flex-wrap: wrap; margin: 16px 0; }
+.book-tag-sections { display: grid; gap: 11px; margin: 15px 0 0; }
+.book-tag-section h2 { font-size: 0.73rem; font-weight: 600; color: var(--text-dim); margin: 0 0 5px; letter-spacing: 0.02em; }
+.book-tag-section .book-detail-tags { margin: 0; }
+.book-tag-empty { color: var(--text-dim); font-size: 0.72rem; padding: 3px 0; }
 .book-detail-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 18px 0 0; }
 .book-detail-actions .btn-primary, .book-detail-actions .btn-secondary { border: 0; border-radius: 9px; padding: 9px 16px; cursor: pointer; font-size: 0.82rem; }
 .book-detail-actions .btn-secondary { background: var(--hover); color: var(--text); }

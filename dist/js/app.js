@@ -44,13 +44,14 @@ var allWorks = [];
   var zhLoadingHoldUntil = 0;
   var zhServiceWarned = false;
   var zhLoadingHideTimer = 0;
-  var ZH_FLASH_SELECTOR = '.work-title, .work-detail-info h1, .track-title, .file-name, .folder-name, .collection-title, #pageTitle, .title-seg, #playerSubtitle, #miniSubtitle';
+  var ZH_FLASH_SELECTOR = '.work-title, .work-detail-info h1, .track-title, .file-name, .folder-name, .collection-title, #pageTitle, .title-seg, #playerSubtitle, #miniSubtitle, .book-card-title, .book-detail-title, .book-tag-name, .book-reader-title';
   var ZH_SELECTOR = [
     '.work-title',
     '.work-detail-info h1',
     '.track-title', '.file-name', '.folder-name', '.path-crumb',
     '.collection-title',
-    '#pageTitle', '#playerTopTitle', '#playerTrackTitle', '#miniTitle', '.title-seg'
+    '#pageTitle', '#playerTopTitle', '#playerTrackTitle', '#miniTitle', '.title-seg',
+    '.book-card-title', '.book-detail-title', '.book-tag-name', '.book-reader-title'
   ].join(',');
 
   function zhEndpoint() {
@@ -2768,11 +2769,39 @@ var seekOpts = [5,10,15,30,60];
 
   function booksTagHtml(tag) {
     return '<button class="book-tag" onclick="event.stopPropagation();window.app.booksSetTag(\'' +
-      esc(tag.slug || '') + '\')">' + esc(tag.name || '') + '</button>';
+      esc(tag.slug || '') + '\')"><span class="book-tag-name">' + esc(tag.name || '') + '</span></button>';
+  }
+
+  var BOOK_TAG_GROUPS = [
+    { type: 'artist', title: '作者', always: true, empty: '未知' },
+    { type: 'group', title: '团队', always: true, empty: '未知' },
+    { type: 'parody', title: '原作', always: false },
+    { type: 'character', title: '角色', always: false },
+    { type: 'tag', title: '标签', always: true, empty: '无标签' },
+    { type: 'language', title: '语言', always: false },
+    { type: 'category', title: '类型', always: false },
+  ];
+
+  function bookTagSectionsHtml(allTags) {
+    var tags = Array.isArray(allTags) ? allTags : [];
+    var known = new Set(BOOK_TAG_GROUPS.map(function(g) { return g.type; }));
+    var unknown = tags.filter(function(t) { return t && t.type && !known.has(t.type); });
+    var groups = BOOK_TAG_GROUPS.map(function(group) {
+      return { title: group.title, always: group.always, empty: group.empty, tags: tags.filter(function(t) { return t && t.type === group.type; }) };
+    });
+    if (unknown.length) groups.push({ title: '其他', always: false, tags: unknown });
+    return '<div class="book-tag-sections">' + groups.map(function(group) {
+      if (!group.always && !group.tags.length) return '';
+      var body = group.tags.length ? group.tags.map(booksTagHtml).join('') :
+        '<span class="book-tag-empty">' + esc(group.empty || '无') + '</span>';
+      return '<section class="book-tag-section"><h2>' + esc(group.title) + '</h2><div class="book-detail-tags">' + body + '</div></section>';
+    }).join('') + '</div>';
   }
 
   function booksCardHtml(book) {
-    var tags = (book.tags || []).slice(0, 6).map(booksTagHtml).join('');
+    var cardTags = (book.tags || []).filter(function(t) { return t && t.type === 'tag'; });
+    if (!cardTags.length) cardTags = book.tags || [];
+    var tags = cardTags.slice(0, 6).map(booksTagHtml).join('');
     return '<article class="book-card" onclick="window.app.navigate(\'/books/' + Number(book.id) + '\')">' +
       '<div class="book-cover"><img loading="lazy" src="' + esc(booksEndpoint('/' + book.id + '/cover')) + '" alt=""></div>' +
       '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('#' + book.id)) + '</h3>' +
@@ -2975,7 +3004,7 @@ var seekOpts = [5,10,15,30,60];
         var html = '<button class="book-tag' + (!booksState.tag ? ' active' : '') + '" onclick="window.app.booksSetTag(\'\')">全部</button>';
         (tags.tags || []).slice(0, 40).forEach(function(t) {
           html += '<button class="book-tag' + (booksState.tag === t.slug ? ' active' : '') + '" onclick="window.app.booksSetTag(\'' +
-            esc(t.slug) + '\')">' + esc(t.name) + ' <small>' + t.count + '</small></button>';
+            esc(t.slug) + '\')"><span class="book-tag-name">' + esc(t.name) + '</span> <small>' + t.count + '</small></button>';
         });
         filter.innerHTML = html;
       }
@@ -2995,10 +3024,7 @@ var seekOpts = [5,10,15,30,60];
     content.innerHTML = '<div class="loading">加载本子…</div>';
     try {
       var book = await booksApi('/' + id);
-      var tags = (book.tags || []).map(function(t) {
-        return '<button class="book-tag" onclick="window.app.booksSetTag(\'' + esc(t.slug) + '\')">' +
-          esc(t.type ? t.type + ':' : '') + esc(t.name) + '</button>';
-      }).join('');
+      var tagSections = bookTagSectionsHtml(book.tags);
       var previewHtml = '';
       if (book.readable) {
         var thumbs = '';
@@ -3012,10 +3038,10 @@ var seekOpts = [5,10,15,30,60];
       content.innerHTML = '<div class="book-detail fade-in">' +
         '<button class="book-back" onclick="window.app.navigate(\'/books\')">← 返回本子</button>' +
         '<div class="book-detail-main"><div class="book-detail-cover"><img src="' + esc(booksEndpoint('/' + book.id + '/cover')) + '" alt=""></div>' +
-        '<div class="book-detail-info"><h1>' + esc(book.title || '') + '</h1>' +
+        '<div class="book-detail-info"><h1 class="book-detail-title">' + esc(book.title || '') + '</h1>' +
         '<p class="books-sub">#' + Number(book.id) + ' · ' + (book.pages || 0) + ' 页' +
         (book.favorite_rank ? ' · 收藏顺序 #' + book.favorite_rank : '') + '</p>' +
-        '<div class="book-detail-tags">' + tags + '</div>' +
+        tagSections +
         '<div class="book-detail-actions">' +
         '<button class="btn-primary" id="bookDetailRead" onclick="window.app.booksRead(' + Number(book.id) + ')"' + (book.readable ? '' : ' disabled') + '>' + (book.readable ? '开始阅读' : '未下载') + '</button>' +
         (book.readable ? '' : '<button class="btn-secondary" id="bookDownloadBtn" onclick="window.app.booksDownload(' + Number(book.id) + ')">下载缺失本子</button>') +

@@ -70,7 +70,7 @@ function fixMediaTerms(source, translated) {
   return out;
 }
 const REFUSAL_RE = /(?:我|抱歉|很抱歉|对不起|很遗憾)[^。！？\n]{0,40}(?:无法|不能|没办法|不可以|拒绝)[^。！？\n]{0,20}(?:翻译|处理|回答|协助|提供|满足|完成|帮助)|(?:无法|不能|没办法)(?:翻译|处理|回答|协助|提供|满足|完成|帮助)|不(?:适|正)当的内容|不适宜的内容|作为(?:一个)?(?:AI|人工智能)|I(?:'m| am)? (?:sorry|unable)|I (?:can(?:no|')t|cannot)/i;
-const PROMPT_LEAK_RE = /(?:^你上次(?:残留|输出|使用|没有|翻译|的译文)|质检退回|残留了日语假名|不合格项|必须将所有日语|这是(?:不可接受的|一次严重错误)|再次失败将|请重新翻译成|只输出修正后的译文|普通话简体中文翻译器)/;
+const PROMPT_LEAK_RE = /(?:^你上次(?:残留|保留|输出|使用|没有|翻译|的译文)|质检退回|残留了日语假名|不合格项|必须将所有日语|必须逐字转换成简体中文|这是(?:不可接受的|一次严重错误|不合格的)|再次失败将|请重新翻译成|只输出修正后的译文|普通话简体中文翻译器|必须输出中文|必须真正翻译|不得照抄|不允许照抄|上次译文仍然不合格)/;
 try {
   const zhCachePath = config.zhCachePath || path.join(path.dirname(config.dbPath), 'zh-cache.sqlite3');
   fs.mkdirSync(path.dirname(zhCachePath), { recursive: true });
