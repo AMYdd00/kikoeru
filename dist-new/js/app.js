@@ -3829,6 +3829,60 @@ var seekOpts = [5,10,15,30,60];
     }
   }
 
+  function bookReaderClampZoom(value) {
+    var zoom = Number(value) || 1;
+    return Math.max(1, Math.min(4, Math.round(zoom * 100) / 100));
+  }
+
+  function bookReaderZoomHtml() {
+    return '<div class="book-reader-zoom" onclick="event.stopPropagation()">' +
+      '<button type="button" id="bookReaderZoomOut" aria-label="缩小" onclick="window.app.booksReaderZoom(-1)">−</button>' +
+      '<span id="bookReaderZoomValue" class="book-reader-zoom-value">100%</span>' +
+      '<button type="button" id="bookReaderZoomIn" aria-label="放大" onclick="window.app.booksReaderZoom(1)">＋</button>' +
+      '</div>';
+  }
+
+  function bookReaderApplyZoom() {
+    if (!bookReaderState) return;
+    var zoom = bookReaderClampZoom(bookReaderState.zoom);
+    bookReaderState.zoom = zoom;
+    var img = document.getElementById('bookReaderImage');
+    if (img) img.style.width = (zoom * 100) + '%';
+    var valueEl = document.getElementById('bookReaderZoomValue');
+    if (valueEl) valueEl.textContent = Math.round(zoom * 100) + '%';
+    var out = document.getElementById('bookReaderZoomOut');
+    if (out) out.disabled = zoom <= 1.001;
+    var inn = document.getElementById('bookReaderZoomIn');
+    if (inn) inn.disabled = zoom >= 3.999;
+  }
+
+  function bookReaderSetZoom(nextZoom) {
+    if (!bookReaderState) return;
+    nextZoom = bookReaderClampZoom(nextZoom);
+    var currentZoom = bookReaderClampZoom(bookReaderState.zoom);
+    if (Math.abs(nextZoom - currentZoom) < 0.001) return;
+    var stage = document.querySelector('.book-reader-stage');
+    var fx = 0.5, fy = 0.5;
+    if (stage) {
+      fx = (stage.scrollLeft + stage.clientWidth / 2) / Math.max(1, stage.scrollWidth);
+      fy = (stage.scrollTop + stage.clientHeight / 2) / Math.max(1, stage.scrollHeight);
+    }
+    bookReaderState.zoom = nextZoom;
+    bookReaderApplyZoom();
+    if (!stage) return;
+    requestAnimationFrame(function() {
+      if (!bookReaderState || !stage.isConnected) return;
+      stage.scrollLeft = Math.max(0, fx * stage.scrollWidth - stage.clientWidth / 2);
+      stage.scrollTop = Math.max(0, fy * stage.scrollHeight - stage.clientHeight / 2);
+    });
+  }
+
+  self.booksReaderZoom = function(direction) {
+    if (!bookReaderState) return;
+    var currentZoom = bookReaderClampZoom(bookReaderState.zoom);
+    bookReaderSetZoom(currentZoom + (Number(direction) < 0 ? -0.25 : 0.25));
+  };
+
   function bookReaderUpdate() {
     if (!bookReaderState) return;
     var img = document.getElementById('bookReaderImage');
@@ -3845,7 +3899,11 @@ var seekOpts = [5,10,15,30,60];
     if (prev) prev.disabled = bookReaderState.index <= 0;
     if (next) next.disabled = bookReaderState.index >= bookReaderState.pages - 1;
     var stage = document.querySelector('.book-reader-stage');
-    if (stage) stage.scrollTop = 0;
+    if (stage) {
+      stage.scrollTop = 0;
+      stage.scrollLeft = 0;
+    }
+    bookReaderApplyZoom();
     if (bookReaderState.index + 1 < bookReaderState.pages) {
       var preload = new Image();
       var preloadNumber = bookReaderState.index + 2;
@@ -3884,15 +3942,19 @@ var seekOpts = [5,10,15,30,60];
     stage.addEventListener('pointerdown', function(e) {
       if (e.pointerType !== 'mouse' || e.button !== 0) return;
       bookReaderDragged = false;
-      drag = { y: e.clientY, top: stage.scrollTop, moved: false };
+      drag = { x: e.clientX, y: e.clientY, left: stage.scrollLeft, top: stage.scrollTop, moved: false };
       try { stage.setPointerCapture(e.pointerId); } catch (err) {}
       stage.classList.add('dragging');
     });
     stage.addEventListener('pointermove', function(e) {
       if (!drag) return;
+      var dx = e.clientX - drag.x;
       var dy = e.clientY - drag.y;
-      if (Math.abs(dy) > 4) drag.moved = true;
-      if (drag.moved) stage.scrollTop = drag.top - dy;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) drag.moved = true;
+      if (drag.moved) {
+        stage.scrollLeft = drag.left - dx;
+        stage.scrollTop = drag.top - dy;
+      }
     });
     function endDrag(e) {
       if (!drag) return;
@@ -3907,6 +3969,74 @@ var seekOpts = [5,10,15,30,60];
     }
     stage.addEventListener('pointerup', endDrag);
     stage.addEventListener('pointercancel', endDrag);
+
+    stage.addEventListener('wheel', function(e) {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      self.booksReaderZoom(e.deltaY < 0 ? 1 : -1);
+    }, { passive: false });
+
+    var touch = null;
+    stage.addEventListener('touchstart', function(e) {
+      if (e.touches.length === 2) {
+        var a = e.touches[0], b = e.touches[1];
+        var cx = (a.clientX + b.clientX) / 2, cy = (a.clientY + b.clientY) / 2;
+        var rect = stage.getBoundingClientRect();
+        touch = {
+          mode: 'pinch',
+          startDist: Math.max(1, Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY)),
+          startZoom: bookReaderState ? bookReaderClampZoom(bookReaderState.zoom) : 1,
+          focalX: (stage.scrollLeft + (cx - rect.left)) / Math.max(1, stage.scrollWidth),
+          focalY: (stage.scrollTop + (cy - rect.top)) / Math.max(1, stage.scrollHeight),
+        };
+        bookReaderDragged = true;
+        e.preventDefault();
+      } else if (e.touches.length === 1 && !touch) {
+        var t = e.touches[0];
+        touch = {
+          mode: 'swipe', startX: t.clientX, startY: t.clientY,
+          scrollable: stage.scrollHeight > stage.clientHeight + 2 || stage.scrollWidth > stage.clientWidth + 2,
+        };
+      }
+    }, { passive: false });
+    stage.addEventListener('touchmove', function(e) {
+      if (!touch) return;
+      if (touch.mode === 'pinch' && e.touches.length === 2) {
+        e.preventDefault();
+        if (!bookReaderState) return;
+        var a = e.touches[0], b = e.touches[1];
+        var cx = (a.clientX + b.clientX) / 2, cy = (a.clientY + b.clientY) / 2;
+        var rect = stage.getBoundingClientRect();
+        var dist = Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY);
+        bookReaderState.zoom = bookReaderClampZoom(touch.startZoom * dist / touch.startDist);
+        bookReaderApplyZoom();
+        stage.scrollLeft = Math.max(0, touch.focalX * stage.scrollWidth - (cx - rect.left));
+        stage.scrollTop = Math.max(0, touch.focalY * stage.scrollHeight - (cy - rect.top));
+      }
+    }, { passive: false });
+    function endTouch(e) {
+      if (!touch) return;
+      if (touch.mode === 'pinch') {
+        if (e.touches.length < 2) {
+          touch = null;
+          setTimeout(function() { bookReaderDragged = false; }, 300);
+        }
+        return;
+      }
+      if (e.touches.length === 0) {
+        var t = e.changedTouches[0];
+        var dy = (t ? t.clientY : 0) - touch.startY;
+        var dx = (t ? t.clientX : 0) - touch.startX;
+        if (!touch.scrollable && Math.abs(dy) > 60 && Math.abs(dy) > Math.abs(dx) * 1.5) {
+          if (dy < 0) self.booksReaderNext(); else self.booksReaderPrev();
+          bookReaderDragged = true;
+          setTimeout(function() { bookReaderDragged = false; }, 400);
+        }
+        touch = null;
+      }
+    }
+    stage.addEventListener('touchend', endTouch);
+    stage.addEventListener('touchcancel', function() { touch = null; bookReaderDragged = false; });
   }
 
   async function showBookReaderPage(id) {
@@ -3918,12 +4048,13 @@ var seekOpts = [5,10,15,30,60];
       if (!book.readable) { content.innerHTML = '<div class="books-empty">还没有下载整本，请先返回本子详情下载。</div>'; return; }
       var readerParams = new URLSearchParams(location.search);
       var startPage = Math.max(1, Math.min(Number(book.pages || 1), Number(readerParams.get('page')) || 1));
-      bookReaderState = { id: Number(id), index: startPage - 1, pages: Number(book.pages || 0) };
+      bookReaderState = { id: Number(id), index: startPage - 1, pages: Number(book.pages || 0), zoom: 1 };
       content.classList.add('reading-active');
       content.innerHTML = '<div class="book-reader">' +
         '<div class="book-reader-bar"><button class="book-back" onclick="window.app.navigate(\'/books/' + Number(id) + '\')">← 返回</button>' +
         '<span id="bookReaderCounter">' + startPage + ' / ' + bookReaderState.pages + '</span>' +
-        '<span class="book-reader-title">' + esc(book.title || '') + '</span></div>' +
+        '<span class="book-reader-title">' + esc(book.title || '') + '</span>' +
+        bookReaderZoomHtml() + '</div>' +
         '<div class="book-reader-stage" onclick="window.app.booksReaderClick(event)"><img id="bookReaderImage" alt=""></div>' +
         '<div class="book-reader-footer">' +
         '<button id="bookReaderPrev" onclick="window.app.booksReaderPrev()">← 上一页</button>' +
@@ -4288,12 +4419,14 @@ var seekOpts = [5,10,15,30,60];
       bookReaderState = {
         id: Number(id), index: start - 1, pages: Number(book.pages || 0),
         imageBase: telegramEndpoint('/books/' + id + '/page/'),
+        zoom: 1,
       };
       content.classList.add('reading-active');
       content.innerHTML = '<div class="book-reader">' +
         '<div class="book-reader-bar"><button class="book-back" onclick="window.app.navigate(\'/telegram/' + Number(id) + '\')">← 返回</button>' +
         '<span id="bookReaderCounter">' + start + ' / ' + bookReaderState.pages + '</span>' +
-        '<span class="book-reader-title">' + esc(book.title || '') + '</span></div>' +
+        '<span class="book-reader-title">' + esc(book.title || '') + '</span>' +
+        bookReaderZoomHtml() + '</div>' +
         '<div class="book-reader-stage" onclick="window.app.booksReaderClick(event)"><img id="bookReaderImage" alt=""></div>' +
         '<div class="book-reader-footer">' +
         '<button id="bookReaderPrev" onclick="window.app.booksReaderPrev()">← 上一页</button>' +

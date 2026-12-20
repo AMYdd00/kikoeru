@@ -1729,13 +1729,18 @@ body {
 .book-preview-item { display: block; width: 100%; aspect-ratio: 3 / 4; height: auto; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #151517; cursor: pointer; }
 .book-preview-item img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .book-reader { position: fixed; inset: 0; z-index: 20000; background: #000; color: #fff; display: flex; flex-direction: column; }
-.book-reader-bar { position: relative; z-index: 5; display: flex; align-items: center; gap: 14px; padding: 8px 12px; background: rgba(12,12,14,0.94); border-bottom: 1px solid rgba(255,255,255,0.1); flex: 0 0 auto; }
+.book-reader-bar { position: relative; z-index: 5; display: flex; align-items: center; gap: 10px; padding: calc(8px + var(--safe-top)) calc(12px + var(--safe-right)) 8px calc(12px + var(--safe-left)); background: rgba(12,12,14,0.94); border-bottom: 1px solid rgba(255,255,255,0.1); flex: 0 0 auto; }
 .book-reader-bar .book-back { color: #fff; margin: 0; }
 .book-reader-title { color: rgba(255,255,255,0.6); font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; text-align: right; }
-.book-reader-stage { position: relative; z-index: 1; flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 0; margin: 0; display: block; background: #000; cursor: grab; touch-action: pan-y; -webkit-overflow-scrolling: touch; }
+.book-reader-stage { position: relative; z-index: 1; flex: 1; min-height: 0; overflow-y: auto; overflow-x: auto; padding: 0 var(--safe-right) 0 var(--safe-left); margin: 0; display: block; background: #000; cursor: grab; touch-action: pan-x pan-y; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
 .book-reader-stage.dragging { cursor: grabbing; }
-.book-reader-stage img { display: block; width: 100%; max-width: none; height: auto; margin: 0; border: 0; user-select: none; -webkit-user-drag: none; }
-.book-reader-footer { position: relative; z-index: 5; display: flex; align-items: center; justify-content: center; gap: 12px; padding: 9px 12px; background: rgba(12,12,14,0.96); border-top: 1px solid rgba(255,255,255,0.1); flex: 0 0 auto; }
+.book-reader-stage img { display: block; width: 100%; max-width: none; height: auto; margin: 0 auto; border: 0; user-select: none; -webkit-user-drag: none; }
+.book-reader-zoom { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; margin-left: auto; }
+.book-reader-zoom button { border: 1px solid rgba(255,255,255,0.22); background: rgba(255,255,255,0.08); color: #fff; border-radius: 7px; width: 28px; height: 28px; padding: 0; line-height: 1; font-size: 1rem; cursor: pointer; }
+.book-reader-zoom button:hover:not(:disabled) { background: rgba(255,255,255,0.18); }
+.book-reader-zoom button:disabled { opacity: 0.35; cursor: default; }
+.book-reader-zoom-value { min-width: 42px; text-align: center; font-size: 0.72rem; color: rgba(255,255,255,0.78); font-variant-numeric: tabular-nums; }
+.book-reader-footer { position: relative; z-index: 5; display: flex; align-items: center; justify-content: center; gap: 12px; padding: 9px calc(12px + var(--safe-right)) calc(9px + var(--safe-bottom)) calc(12px + var(--safe-left)); background: rgba(12,12,14,0.96); border-top: 1px solid rgba(255,255,255,0.1); flex: 0 0 auto; }
 .book-reader-footer button { border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.08); color: #fff; border-radius: 8px; padding: 8px 18px; cursor: pointer; font-size: 0.82rem; }
 .book-reader-footer button:hover:not(:disabled) { background: rgba(255,255,255,0.16); }
 .book-reader-footer button:disabled { opacity: 0.35; cursor: not-allowed; }
@@ -1746,7 +1751,10 @@ body {
   .book-detail-main { flex-direction: column; }
   .book-detail-cover { width: min(220px, 62vw); }
   .book-preview-grid { display: block; }
-  .book-reader-bar { padding: 6px 9px; }
+  .book-reader-bar { padding: calc(6px + var(--safe-top)) calc(9px + var(--safe-right)) 6px calc(9px + var(--safe-left)); gap: 8px; }
+  .book-reader-title { display: none; }
+  .book-reader-footer { gap: 8px; padding-left: calc(9px + var(--safe-left)); padding-right: calc(9px + var(--safe-right)); }
+  .book-reader-footer button { padding: 8px 12px; }
 }
 
 /* ===== Mobile responsive detail ===== */
