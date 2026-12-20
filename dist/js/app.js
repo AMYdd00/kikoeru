@@ -337,6 +337,8 @@ var allWorks = [];
   var homeSnapshot = null;
   var homeViewMode = 'feed'; // 'feed' | 'search'
   var currentViewPath = null;
+  var currentViewRoute = null;
+  var routeScrollMemory = new Map();
   var forceWorkRoot = false; // one-shot: show /work/:id root even when smart-path is enabled
   var activeRenderSeq = 0; // ignore stale async renders after a newer navigation
   var FULL_ZH_KEY = 'kikoeru-full-chinese-v2';
@@ -1001,11 +1003,19 @@ var allWorks = [];
     history.replaceState(null, '', path);
     await render(path, { restore: path === '/' });
   }
+  function isGenericScrollRoute(route) {
+    var pathname = String(route || '').split('?')[0];
+    if (!pathname) return false;
+    if (pathname === '/' || pathname === '/books' || pathname === '/telegram' || pathname === '/admin' || pathname === '/login' || pathname === '/register') return false;
+    if (/^\/work\/\d+/.test(pathname)) return false;
+    return true;
+  }
   async function render(path, opts) {
     opts = opts || {};
     var renderSeq = ++activeRenderSeq;
     var preserveScroll = !!opts.preserveScroll;
     var pathOnly = String(path || '').split('?')[0];
+    var targetRoute = String(path || '');
     setBookReaderZoomViewport(false);
     if (path !== '/login' && path !== '/register') {
       try {
@@ -1066,10 +1076,14 @@ var allWorks = [];
       }
       tgLastView = { scrollTop: content.scrollTop, anchorId: tgAnchorId, anchorOffset: tgAnchorOffset };
     }
+    if (currentViewRoute && currentViewRoute !== targetRoute && isGenericScrollRoute(currentViewRoute)) {
+      routeScrollMemory.set(currentViewRoute, content.scrollTop);
+    }
     // Leaving the home feed: keep its real DOM + scroll state so going back is instant and exact.
     if (currentViewPath === '/' && pathOnly !== '/' && !location.search && homeViewMode !== 'search') saveHomeSnapshot();
     if (pathOnly === '/' && opts.restore && !location.search && restoreHomeSnapshot()) {
       currentViewPath = '/';
+      currentViewRoute = location.pathname + location.search;
       return;
     }
     // A new view owns the scroll container; stale home handlers must not run on other pages.
@@ -1091,8 +1105,18 @@ var allWorks = [];
       // The route is rendered synchronously enough for heights to be known here;
       // restore on the next frame so the new content can lay out first.
       requestAnimationFrame(function() { content.scrollTop = savedScrollTop; });
+    } else if (isGenericScrollRoute(targetRoute) && routeScrollMemory.has(targetRoute)) {
+      var rememberedScrollTop = routeScrollMemory.get(targetRoute);
+      var restoreGenericScroll = function() {
+        if (renderSeq !== activeRenderSeq) return;
+        content.scrollTop = rememberedScrollTop;
+      };
+      requestAnimationFrame(restoreGenericScroll);
+      setTimeout(restoreGenericScroll, 250);
+      setTimeout(restoreGenericScroll, 800);
     }
     currentViewPath = location.pathname;
+    currentViewRoute = location.pathname + location.search;
   }
 
   function updateSideMenu() {
