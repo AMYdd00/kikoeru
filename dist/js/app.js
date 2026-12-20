@@ -3466,10 +3466,9 @@ var seekOpts = [5,10,15,30,60];
 
   function booksCardHtml(book, lazy) {
     return '<article class="book-card" data-book-id="' + Number(book.id) + '" onclick="window.app.navigate(\'/books/' + Number(book.id) + '\')">' +
-      '<div class="book-cover"><img loading="' + (lazy ? 'lazy' : 'eager') + '" decoding="async" src="' + esc(withHelperToken(booksEndpoint('/' + book.id + '/cover'))) + '" alt=""></div>' +
-      '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('#' + book.id)) + '</h3>' +
-      '<div class="book-card-meta">' + (book.pages || 0) + ' 页' +
-      (book.favorite_rank ? ' · #' + book.favorite_rank : '') + '</div></div></article>';
+      '<div class="book-cover"><img loading="' + (lazy ? 'lazy' : 'eager') + '" decoding="async" src="' + esc(withHelperToken(booksEndpoint('/' + book.id + '/cover'))) + '" alt="">' +
+      '<span class="book-pages-badge">' + (Number(book.pages) || 0) + ' 页</span></div>' +
+      '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('#' + book.id)) + '</h3></div></article>';
   }
 
   function booksFormatSpeed(bytes) {
@@ -3774,7 +3773,7 @@ var seekOpts = [5,10,15,30,60];
       '<div class="books-head"><div class="books-title-row"><h1>我的本子</h1>' +
       '<div class="books-head-actions"><button class="btn-primary" id="booksSyncBtn" onclick="window.app.booksSync()">同步收藏</button>' +
       '<button class="books-settings-icon" onclick="window.app.booksToggleSettings()" title="设置" aria-label="设置"><span class="material-symbols-rounded">settings</span></button></div></div>' +
-      '<span class="books-count-inline"><span id="booksCount">0 本</span> · 收藏顺序</span></div>' +
+      '<span class="books-count-inline"><span id="booksCount">0 本</span></span></div>' +
       '<div class="tg-import-row books-search-row"><input id="nhentaiSearchInput" type="text" placeholder="nhentai 本子号或链接" autocomplete="off"><button id="nhentaiSearchBtn" class="nhentai-search-btn" onclick="window.app.nhentaiSearch()">搜索本子</button></div>' +
       '<div id="booksSyncBar" class="books-sync-bar"></div>' +
       '<div id="booksSettingsPanel" class="books-settings hidden">' +
@@ -3849,8 +3848,7 @@ var seekOpts = [5,10,15,30,60];
         '<button class="book-back" onclick="window.app.navigate(\'/books\')">← 返回本子</button>' +
         '<div class="book-detail-main"><div class="book-detail-cover"><img src="' + esc(coverUrl) + '" alt=""></div>' +
         '<div class="book-detail-info"><h1 class="book-detail-title">' + esc(book.title || '') + '</h1>' +
-        '<p class="books-sub">#' + Number(book.id) + ' · ' + (book.pages || 0) + ' 页' +
-        (book.favorite_rank ? ' · 收藏顺序 #' + book.favorite_rank : '') + '</p>' +
+        '<p class="books-sub">#' + Number(book.id) + ' · ' + (book.pages || 0) + ' 页</p>' +
         tagSections +
         '<div class="book-detail-actions">' +
         '<button class="btn-primary" id="bookDetailRead" onclick="window.app.booksRead(' + Number(book.id) + ')"' + (book.readable ? '' : ' disabled') + '>' + (book.readable ? '开始阅读' : '未下载') + '</button>' +
@@ -4152,9 +4150,9 @@ var seekOpts = [5,10,15,30,60];
 
   function telegramCardHtml(book) {
     return '<article class="book-card" data-book-id="' + Number(book.id) + '" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '\')">' +
-      '<div class="book-cover"><img loading="eager" src="' + esc(withHelperToken(telegramEndpoint('/books/' + book.id + '/cover'))) + '" alt=""></div>' +
-      '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('Telegram #' + book.id)) + '</h3>' +
-      '<div class="book-card-meta">' + (book.pages || 0) + ' 页 · Telegram</div></div></article>';
+      '<div class="book-cover"><img loading="eager" src="' + esc(withHelperToken(telegramEndpoint('/books/' + book.id + '/cover'))) + '" alt="">' +
+      '<span class="book-pages-badge">' + (Number(book.pages) || 0) + ' 页</span></div>' +
+      '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('Telegram #' + book.id)) + '</h3></div></article>';
   }
 
   function telegramCardElement(book) {
