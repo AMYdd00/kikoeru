@@ -2851,23 +2851,37 @@ var seekOpts = [5,10,15,30,60];
       (book.favorite_rank ? ' · #' + book.favorite_rank : '') + '</div></div></article>';
   }
 
+  function booksFormatSpeed(bytes) {
+    bytes = Number(bytes) || 0;
+    if (bytes <= 0) return '';
+    if (bytes < 1024) return Math.round(bytes) + ' B/s';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB/s';
+    if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB/s';
+    return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB/s';
+  }
+
   function renderBooksSync(status) {
     var el = document.getElementById('booksSyncBar');
     if (!el) return;
-    if (!status || status.state === 'idle') { el.textContent = ''; el.classList.remove('show'); return; }
+    if (!status || status.state === 'idle') { el.innerHTML = ''; el.classList.remove('show'); return; }
     el.classList.add('show');
+    var text = '';
+    var speed = 0;
     if (status.state === 'running') {
-      el.textContent = (status.message || '同步中') + ' · ' + (status.processed || 0) + '/' + (status.total || 0) +
+      text = (status.message || '同步中') + ' · ' + (status.processed || 0) + '/' + (status.total || 0) +
         (status.downloaded ? ' · 已下载 ' + status.downloaded : '') +
         (status.failed ? ' · 失败 ' + status.failed + (status.lastError ? '（' + status.lastError + '）' : '') : '');
+      if (status.message && status.message.indexOf('下载本子') === 0) speed = Number(status.downloadSpeed) || 0;
     } else if (status.state === 'done') {
-      el.textContent = (status.message || '收藏同步完成') +
+      text = (status.message || '收藏同步完成') +
         (status.failed ? ' · 失败 ' + status.failed + (status.lastError ? '（' + status.lastError + '）' : '') : '');
     } else if (status.state === 'error') {
-      el.textContent = '同步失败：' + (status.error || '未知错误');
+      text = '同步失败：' + (status.error || '未知错误');
     } else {
-      el.textContent = status.message || status.state;
+      text = status.message || status.state;
     }
+    el.innerHTML = '<span class="books-sync-text">' + esc(text) + '</span>' +
+      (speed > 0 ? '<span class="books-sync-speed">' + esc(booksFormatSpeed(speed)) + '</span>' : '');
   }
 
   async function loadBooksList(append) {
@@ -3003,9 +3017,10 @@ var seekOpts = [5,10,15,30,60];
     var restore = booksLastView;
     booksLastView = null;
     content.innerHTML = '<div class="books-page fade-in">' +
-      '<div class="books-head"><div><h1>我的本子</h1><p class="books-sub"><span id="booksCount">0 本</span> · 收藏顺序</p></div>' +
+      '<div class="books-head"><div class="books-title-row"><h1>我的本子</h1>' +
       '<div class="books-head-actions"><button class="btn-primary" id="booksSyncBtn" onclick="window.app.booksSync()">同步收藏</button>' +
       '<button class="books-settings-icon" onclick="window.app.booksToggleSettings()" title="设置" aria-label="设置"><span class="material-symbols-rounded">settings</span></button></div></div>' +
+      '<span class="books-count-inline"><span id="booksCount">0 本</span> · 收藏顺序</span></div>' +
       '<div id="booksSyncBar" class="books-sync-bar"></div>' +
       '<div id="booksSettingsPanel" class="books-settings hidden">' +
       '<h3>nhentai 与仓库设置</h3>' +

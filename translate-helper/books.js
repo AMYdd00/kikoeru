@@ -310,7 +310,30 @@ async function downloadZipFor(id, detail, skipDetail = false) {
   if (!download || !download.url) throw jsonError('nhentai 没有返回下载地址', 502, 'NH_NO_DOWNLOAD_URL');
   const zipPath = path.join(dirs.zip, id + '.zip');
   const tmpPath = zipPath + '.part';
-  await curlDownload(download.url, tmpPath);
+  fs.rmSync(tmpPath, { force: true });
+  let speedLastBytes = 0;
+  let speedLastAt = 0;
+  let speedSmoothed = 0;
+  const speedMonitor = setInterval(() => {
+    try {
+      const size = fs.existsSync(tmpPath) ? fs.statSync(tmpPath).size : 0;
+      const now = Date.now();
+      if (speedLastAt && now > speedLastAt && size > speedLastBytes) {
+        const instant = (size - speedLastBytes) * 1000 / (now - speedLastAt);
+        speedSmoothed = speedSmoothed ? (speedSmoothed * 0.6 + instant * 0.4) : instant;
+      }
+      speedLastBytes = size;
+      speedLastAt = now;
+      syncJob.downloadBytes = size;
+      syncJob.downloadSpeed = speedSmoothed;
+    } catch (e) { /* file may be renamed at the end */ }
+  }, 500);
+  try {
+    await curlDownload(download.url, tmpPath);
+  } finally {
+    clearInterval(speedMonitor);
+    syncJob.downloadSpeed = 0;
+  }
   if (!fs.existsSync(tmpPath) || fs.statSync(tmpPath).size < 100) throw jsonError('下载的压缩包为空', 502, 'NH_EMPTY_ZIP');
   fs.renameSync(tmpPath, zipPath);
   const extractDir = path.join(dirs.extract, String(id));
@@ -341,7 +364,7 @@ async function ensureCover(id) {
   return target;
 }
 
-let syncJob = { state: 'idle', total: 0, processed: 0, downloaded: 0, failed: 0, current: '', message: '', error: '', lastError: '', startedAt: 0, finishedAt: 0 };
+let syncJob = { state: 'idle', total: 0, processed: 0, downloaded: 0, failed: 0, current: '', message: '', error: '', lastError: '', downloadSpeed: 0, downloadBytes: 0, startedAt: 0, finishedAt: 0 };
 let syncRunning = false;
 let syncCancelled = false;
 
@@ -351,7 +374,7 @@ async function syncFavorites(download) {
   if (!apiKey && !token) throw jsonError('请先在设置里填写 nhentai API Key 或 User Token', 401, 'NH_AUTH_MISSING');
   syncRunning = true;
   syncCancelled = false;
-  syncJob = { state: 'running', total: 0, processed: 0, downloaded: 0, failed: 0, current: '', message: '读取收藏夹…', error: '', lastError: '', startedAt: Date.now(), finishedAt: 0 };
+  syncJob = { state: 'running', total: 0, processed: 0, downloaded: 0, failed: 0, current: '', message: '读取收藏夹…', error: '', lastError: '', downloadSpeed: 0, downloadBytes: 0, startedAt: Date.now(), finishedAt: 0 };
   try {
     const items = [];
     let page = 1;

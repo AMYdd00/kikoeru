@@ -1590,17 +1590,21 @@ body {
 
 /* ===== Books / nhentai-style gallery ===== */
 .books-page { max-width: 1280px; margin: 0 auto; padding: 22px 20px 90px; }
-.books-head { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-bottom: 14px; }
-.books-head h1 { margin: 0 0 4px; font-size: 1.55rem; }
+.books-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.books-head h1 { margin: 0; font-size: 1.55rem; }
+.books-title-row { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .books-sub { margin: 0; color: var(--text-dim); font-size: 0.86rem; }
+.books-count-inline { margin-left: auto; color: var(--text-dim); font-size: 0.82rem; white-space: nowrap; }
 .books-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
 .books-head-actions .btn-primary, .books-head-actions .btn-secondary { border: 0; border-radius: 9px; padding: 9px 14px; cursor: pointer; font-size: 0.82rem; width: auto; margin-top: 0; }
 .books-head-actions .btn-secondary { background: var(--hover); color: var(--text); }
 .books-settings-icon { width: 35px; height: 35px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); color: var(--text-dim); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; }
 .books-settings-icon:hover { background: var(--hover); color: var(--text); }
 .books-settings-icon .material-symbols-rounded { font-size: 20px; }
-.books-sync-bar { display: none; margin: 0 0 12px; padding: 9px 12px; border-radius: 9px; background: var(--primary-light); color: var(--primary); font-size: 0.78rem; }
-.books-sync-bar.show { display: block; }
+.books-sync-bar { display: none; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; padding: 9px 12px; border-radius: 9px; background: var(--primary-light); color: var(--primary); font-size: 0.78rem; }
+.books-sync-bar.show { display: flex; }
+.books-sync-text { min-width: 0; overflow-wrap: anywhere; }
+.books-sync-speed { flex: 0 0 auto; font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
 .books-settings { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; margin: 0 0 16px; }
 .books-settings h3 { margin: 0 0 10px; font-size: 0.95rem; }
 .books-settings label { display: block; font-size: 0.76rem; color: var(--text-dim); margin: 0 0 9px; }
