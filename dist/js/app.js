@@ -4623,7 +4623,7 @@ var seekOpts = [5,10,15,30,60];
       var thumbUrl = withHelperToken(recordingsEndpoint('/thumb?id=' + encodeURIComponent(item.id)));
       var mediaHtml;
       if (audioElementMode) {
-        mediaHtml = '<div class="recording-audio-wrap"><img class="recording-audio-cover" loading="eager" src="' + esc(thumbUrl) + '" alt=""><audio id="recordingMedia" class="recording-media recording-audio" controls playsinline preload="metadata"><source src="' + esc(mediaUrl) + '"></audio></div>';
+        mediaHtml = '<audio id="recordingMedia" class="recording-media recording-audio" controls playsinline preload="metadata"><source src="' + esc(mediaUrl) + '"></audio>';
       } else {
         mediaHtml = '<video id="recordingMedia" class="recording-media" controls playsinline preload="metadata" poster="' + esc(thumbUrl) + '"><source src="' + esc(mediaUrl) + '" type="' + (compatRequested ? 'video/mp4' : esc(recordingMime(variant.ext))) + '"></video>';
       }
@@ -4641,15 +4641,31 @@ var seekOpts = [5,10,15,30,60];
             : '<button type="button" class="recording-audio-only-btn" onclick="window.app.recordingPlayCompat()"><span class="material-symbols-rounded">movie</span>兼容播放</button>');
       }
       recordingPlayerState = { id: item.id, item: item, selectedVariant: variant, playVariant: playVariant, audioOnly: audioOnly, compat: compatRequested };
-      content.innerHTML = '<div class="recording-player-page fade-in">' +
-        '<button class="book-back" onclick="window.app.navigate(\'/recordings\')">← 返回录播</button>' +
-        '<h1 class="recording-player-title">' + esc(item.title || '') + '</h1>' +
-        '<p class="recording-player-meta">' + esc([item.source || '', item.date || ''].filter(Boolean).join(' · ')) + (audioOnly ? ' · 仅音频' : (compatRequested ? ' · 兼容播放' : '')) + '</p>' +
-        (audioToggleHtml ? '<div class="recording-player-actions">' + audioToggleHtml + '</div>' : '') +
-        '<div class="recording-player-media">' + mediaHtml + '<div id="recordingMediaStatus" class="recording-media-status show">' +
-          (compatRequested ? '正在切换兼容播放…' : (audioElementMode ? '正在加载音频…' : '正在加载视频…')) + '</div></div>' +
-        (variants.length > 1 ? '<div class="recording-variant-row">' + variantsHtml + '</div>' : '') +
-        '</div>';
+      var backHtml = '<button class="book-back" onclick="window.app.navigate(\'/recordings\')">← 返回录播</button>';
+      var titleHtml = '<h1 class="recording-player-title">' + esc(item.title || '') + '</h1>';
+      var metaHtml = '<p class="recording-player-meta">' + esc([item.source || '', item.date || ''].filter(Boolean).join(' · ')) + (audioOnly ? ' · 仅音频' : (compatRequested ? ' · 兼容播放' : '')) + '</p>';
+      var actionsHtml = audioToggleHtml ? '<div class="recording-player-actions">' + audioToggleHtml + '</div>' : '';
+      var variantsRowHtml = variants.length > 1 ? '<div class="recording-variant-row">' + variantsHtml + '</div>' : '';
+      var mediaBlockHtml = '<div class="recording-player-media">' + mediaHtml + '<div id="recordingMediaStatus" class="recording-media-status show">' +
+        (compatRequested ? '正在切换兼容播放…' : (audioElementMode ? '正在加载音频…' : '正在加载视频…')) + '</div></div>';
+      if (audioElementMode) {
+        content.innerHTML = '<div class="recording-player-page recording-player-audio fade-in">' +
+          '<div class="recording-audio-hero">' +
+          '<div class="recording-audio-hero-bg" style="background-image:url(\'' + esc(thumbUrl) + '\')"></div>' +
+          '<div class="recording-audio-hero-shade"></div>' +
+          '<div class="recording-audio-hero-inner">' +
+          backHtml +
+          '<img class="recording-player-cover" loading="eager" src="' + esc(thumbUrl) + '" alt="">' +
+          titleHtml + metaHtml + actionsHtml + mediaBlockHtml + variantsRowHtml +
+          '</div></div></div>';
+      } else {
+        content.innerHTML = '<div class="recording-player-page recording-player-video fade-in">' +
+          '<div class="recording-player-ambient" aria-hidden="true"></div>' +
+          '<div class="recording-player-content">' +
+          backHtml + titleHtml + metaHtml + actionsHtml + mediaBlockHtml + variantsRowHtml +
+          '</div></div>';
+      }
+      applyWorkCoverColor(thumbUrl, '.recording-player-page');
       content.scrollTop = 0;
       var resume = recordingPlayResume && recordingPlayResume.id === item.id ? recordingPlayResume : null;
       recordingPlayResume = null;
