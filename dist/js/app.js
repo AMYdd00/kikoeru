@@ -3424,11 +3424,37 @@ var seekOpts = [5,10,15,30,60];
     var bar = document.getElementById('tgStatus');
     if (!bar) return;
     var job = status && status.job;
-    if (!job || job.state === 'idle') { bar.classList.remove('show'); bar.textContent = ''; return; }
+    var progress = document.getElementById('tgProgress');
+    var fill = document.getElementById('tgProgressFill');
+    if (!job || job.state === 'idle') {
+      bar.classList.remove('show');
+      bar.textContent = '';
+      if (progress) progress.classList.remove('show');
+      if (fill) fill.style.width = '0%';
+      return;
+    }
     bar.classList.add('show');
-    if (job.state === 'running') bar.textContent = job.message || '正在下载…';
-    else if (job.state === 'done') bar.textContent = job.message || ('下载完成：' + (job.title || ''));
-    else bar.textContent = '下载失败：' + (job.error || job.message || '未知错误');
+    var fraction = 0;
+    var totalLinks = Number(job.total) || 0;
+    var processedLinks = Number(job.processed) || 0;
+    var pagesTotal = Number(job.pagesTotal) || 0;
+    var currentPage = Number(job.page) || 0;
+    if (job.state === 'done') fraction = 1;
+    else if (job.state === 'running' && totalLinks > 0) {
+      fraction = (processedLinks + (pagesTotal > 0 ? Math.min(1, Math.max(0, currentPage / pagesTotal)) : 0)) / totalLinks;
+      fraction = Math.min(1, Math.max(0, fraction));
+    }
+    if (progress) progress.classList.toggle('show', true);
+    if (fill) fill.style.width = Math.round(fraction * 100) + '%';
+    if (job.state === 'running') {
+      var overall = totalLinks > 1 ? '整体 ' + processedLinks + '/' + totalLinks + ' 本' : '';
+      if (pagesTotal > 0) overall += (overall ? ' · ' : '') + '当前 ' + currentPage + '/' + pagesTotal + ' 页';
+      bar.textContent = (overall ? overall + ' · ' : '') + (job.message || '正在下载…');
+    } else if (job.state === 'done') {
+      bar.textContent = job.message || ('下载完成：' + (job.title || ''));
+    } else {
+      bar.textContent = '下载失败：' + (job.error || job.message || '未知错误');
+    }
   }
 
   function telegramPoll() {
@@ -3488,6 +3514,7 @@ var seekOpts = [5,10,15,30,60];
       '<div class="books-hint tg-scan-note">「扫描收藏」会读取 Telegram 的已保存消息，提取其中的 Telegraph 本子预览链接；不会下载视频预览封面，也不会删除或修改消息。</div>' +
       '<div id="tgHint" class="books-hint"></div>' +
       '<div id="tgStatus" class="books-sync-bar"></div>' +
+      '<div id="tgProgress" class="tg-progress"><div id="tgProgressFill" class="tg-progress-fill"></div></div>' +
       '<div class="books-grid" id="tgBooksGrid"><div class="books-empty">加载中…</div></div>' +
       '</div>';
     content.scrollTop = 0;

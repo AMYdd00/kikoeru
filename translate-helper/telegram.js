@@ -39,10 +39,17 @@ db.exec(`
     dir TEXT,
     status TEXT DEFAULT 'downloading',
     error TEXT,
+    source_date INTEGER DEFAULT 0,
     created_at INTEGER,
     updated_at INTEGER
   );
 `);
+{
+  const columns = db.prepare('PRAGMA table_info(tg_books)').all();
+  if (!columns.some(function(c) { return c.name === 'source_date'; })) {
+    db.exec('ALTER TABLE tg_books ADD COLUMN source_date INTEGER DEFAULT 0');
+  }
+}
 
 let client = null;
 let importing = false;
@@ -152,7 +159,7 @@ async function fetchPostMedia(tgClient, parsed) {
   return { anchor, media };
 }
 function listBooks() {
-  return db.prepare("SELECT id, source_url, username, chat_id, message_id, title, page_count, status, error, created_at FROM tg_books ORDER BY id DESC").all().map(function(row) {
+  return db.prepare("SELECT id, source_url, username, chat_id, message_id, title, page_count, status, error, source_date, created_at FROM tg_books ORDER BY COALESCE(NULLIF(source_date, 0), created_at) DESC, id DESC").all().map(function(row) {
     return {
       id: row.id, source_url: row.source_url, username: row.username, chat_id: row.chat_id,
       message_id: row.message_id, title: row.title || ('Telegram #' + row.id),
@@ -251,7 +258,7 @@ async function fetchTelegraphBook(url) {
   return { title: title, images: images };
 }
 
-async function downloadTelegraphBook(rawUrl, progress) {
+async function downloadTelegraphBook(rawUrl, progress, meta) {
   let rowId = null;
   try {
     const existing = db.prepare('SELECT id, status, dir, cover_file FROM tg_books WHERE source_url = ?').get(String(rawUrl).trim());
@@ -266,8 +273,10 @@ async function downloadTelegraphBook(rawUrl, progress) {
     const title = data.title.slice(0, 500);
     if (progress) progress({ title: title, pagesTotal: data.images.length, total: data.images.length });
     const now = Date.now();
-    const info = db.prepare(`INSERT INTO tg_books (source_url, username, chat_id, message_id, title, caption, page_count, dir, status, created_at, updated_at)
-      VALUES (?, 'telegraph', '', 0, ?, '', 0, '', 'downloading', ?, ?)`).run(String(rawUrl).trim(), title, now, now);
+    const sourceDate = Number(meta && meta.sourceDate) || 0;
+    const sourceMessageId = Number(meta && meta.sourceMessageId) || 0;
+    const info = db.prepare(`INSERT INTO tg_books (source_url, username, chat_id, message_id, title, caption, page_count, dir, status, created_at, updated_at, source_date)
+      VALUES (?, 'telegraph', '', ?, ?, '', 0, '', 'downloading', ?, ?, ?)`).run(String(rawUrl).trim(), sourceMessageId, title, now, now, sourceDate);
     rowId = Number(info.lastInsertRowid);
     const bookDir = path.join(root, String(rowId));
     fs.mkdirSync(bookDir, { recursive: true });
@@ -328,7 +337,7 @@ function extractTelegramLinks(message) {
 
 async function scanSavedLinks(onProgress) {
   const tgClient = await getClient();
-  const links = [];
+  const entries = [];
   const seen = new Set();
   const done = new Set(db.prepare("SELECT source_url FROM tg_books WHERE status = 'done'").all().map(function(r) { return String(r.source_url || ''); }));
   let offsetId = 0;
@@ -339,23 +348,26 @@ async function scanSavedLinks(onProgress) {
     const messages = await tgClient.getMessages('me', params);
     if (!messages || !messages.length) break;
     for (const message of messages) {
+      const messageDateRaw = Number(message.date);
+      const sourceDate = messageDateRaw > 0 ? (messageDateRaw < 1e12 ? messageDateRaw * 1000 : messageDateRaw) : 0;
+      const sourceMessageId = Number(message.id) || 0;
       for (const link of extractTelegraphLinks(message)) {
         if (done.has(link) || seen.has(link)) continue;
         seen.add(link);
-        links.push(link);
+        entries.push({ url: link, sourceDate: sourceDate, sourceMessageId: sourceMessageId });
       }
     }
     read += messages.length;
-    if (onProgress) onProgress(read, links.length);
+    if (onProgress) onProgress(read, entries.length);
     if (messages.length < 100) break;
     offsetId = messages[messages.length - 1].id;
     if (!offsetId) break;
   }
-  return links;
+  return entries;
 }
 
-async function downloadOneLink(rawUrl, progress) {
-  if (isTelegraphLink(rawUrl)) return downloadTelegraphBook(rawUrl, progress);
+async function downloadOneLink(rawUrl, progress, meta) {
+  if (isTelegraphLink(rawUrl)) return downloadTelegraphBook(rawUrl, progress, meta);
   let rowId = null;
   try {
     const parsed = parseTelegramLink(rawUrl);
@@ -423,7 +435,9 @@ function startBatch(urls, scanMode) {
   };
   (async function() {
     try {
-      let links = urls.slice();
+      let links = (urls || []).map(function(item) {
+        return typeof item === 'string' ? { url: item, sourceDate: 0, sourceMessageId: 0 } : item;
+      });
       if (scanMode) {
         links = await scanSavedLinks(function(read, found) {
           job.message = '扫描收藏：已读 ' + read + ' 条，发现 ' + found + ' 个 Telegraph 预览链接…';
@@ -437,15 +451,16 @@ function startBatch(urls, scanMode) {
         return;
       }
       for (let i = 0; i < links.length; i++) {
-        job.url = links[i];
+        const entry = links[i];
+        job.url = entry.url;
         job.message = '处理 ' + (i + 1) + ' / ' + links.length;
         try {
-          const result = await downloadOneLink(links[i], function(p) {
+          const result = await downloadOneLink(entry.url, function(p) {
             if (p.message) job.message = p.message;
             if (p.title) job.title = p.title;
             if (p.page != null) job.page = p.page;
             if (p.pagesTotal != null) job.pagesTotal = p.pagesTotal;
-          });
+          }, entry);
           job.downloaded++;
           job.title = result.title;
           job.pagesTotal = result.count;
