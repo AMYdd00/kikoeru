@@ -3841,20 +3841,18 @@ var seekOpts = [5,10,15,30,60];
           thumbs += '<button class="book-preview-item" onclick="window.app.booksOpenReader(' + Number(book.id) + ',' + pi + ')">' +
             '<img loading="eager" src="' + esc(withHelperToken(booksEndpoint('/' + book.id + '/page/' + pi))) + '" alt="第 ' + pi + ' 页"></button>';
         }
-        previewHtml = '<div class="book-preview"><div class="book-preview-head"><h2>预览</h2><span>' + (book.pages || 0) + ' 页</span></div>' +
+        previewHtml = '<div class="book-preview"><div class="book-preview-head"><h2>预览</h2><span class="book-preview-tip">任意点击开始全屏阅读</span><span class="book-preview-count">' + (book.pages || 0) + ' 页</span></div>' +
           '<div class="books-grid book-preview-grid" id="bookPreviewGrid">' + thumbs + '</div></div>';
       }
       content.innerHTML = '<div class="book-detail fade-in">' +
-        '<button class="book-back" onclick="window.app.navigate(\'/books\')">← 返回本子</button>' +
         '<div class="book-detail-main"><div class="book-detail-cover"><img src="' + esc(coverUrl) + '" alt=""></div>' +
         '<div class="book-detail-info"><h1 class="book-detail-title">' + esc(book.title || '') + '</h1>' +
-        '<p class="books-sub">#' + Number(book.id) + ' · ' + (book.pages || 0) + ' 页</p>' +
+        '<p class="books-sub">#' + Number(book.id) + ' · ' + (book.pages || 0) + ' 页 · ' +
+        '<a class="tg-source-link" href="https://nhentai.net/g/' + Number(book.id) + '/" target="_blank" rel="noopener noreferrer">打开 nhentai 原帖</a></p>' +
         tagSections +
-        '<div class="book-detail-actions">' +
-        '<button class="btn-primary" id="bookDetailRead" onclick="window.app.booksRead(' + Number(book.id) + ')"' + (book.readable ? '' : ' disabled') + '>' + (book.readable ? '开始阅读' : '未下载') + '</button>' +
-        (book.readable ? '' : '<button class="btn-secondary" id="bookDownloadBtn" onclick="window.app.booksDownload(' + Number(book.id) + ')">下载缺失本子</button>') +
-        '</div>' +
-        (book.readable ? '<p class="books-hint">共 ' + (book.pages || 0) + ' 页，点击右侧预览任意页开始阅读。</p>' : '<p class="books-hint">点击下载会保存为 zip 并解压到本地仓库。</p>') +
+        (book.readable ? '' : '<div class="book-detail-actions">' +
+        '<button class="btn-secondary" id="bookDownloadBtn" onclick="window.app.booksDownload(' + Number(book.id) + ')">下载缺失本子</button>' +
+        '</div><p class="books-hint">点击下载会保存为 zip 并解压到本地仓库。</p>') +
         '</div></div>' + previewHtml + '</div>';
       applyWorkCoverColor(coverUrl, '.book-detail');
       bindBookPreviewGrid('bookPreviewGrid');
@@ -4342,17 +4340,17 @@ var seekOpts = [5,10,15,30,60];
           previews += '<button class="book-preview-item" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '/read?page=' + i + '\')">' +
             '<img loading="eager" src="' + esc(withHelperToken(telegramEndpoint('/books/' + book.id + '/page/' + i))) + '" alt="第 ' + i + ' 页"></button>';
         }
-        previews = '<div class="book-preview"><div class="book-preview-head"><h2>预览</h2><span>' + book.pages + ' 页</span></div><div class="books-grid book-preview-grid" id="tgPreviewGrid">' + previews + '</div></div>';
+        previews = '<div class="book-preview"><div class="book-preview-head"><h2>预览</h2><span class="book-preview-tip">任意点击开始全屏阅读</span><span class="book-preview-count">' + book.pages + ' 页</span></div><div class="books-grid book-preview-grid" id="tgPreviewGrid">' + previews + '</div></div>';
       }
+      var tgMeta = (book.pages || 0) + ' 页' +
+        (book.username ? ' · @' + esc(book.username) : '') +
+        (book.source_url ? ' · <a class="tg-source-link" href="' + esc(book.source_url) + '" target="_blank" rel="noopener noreferrer">打开 Telegram 原帖</a>' : '');
       content.innerHTML = '<div class="book-detail fade-in">' +
-        '<button class="book-back" onclick="window.app.navigate(\'/telegram\')">← 返回 TG 本子</button>' +
         '<div class="book-detail-main"><div class="book-detail-cover"><img src="' + esc(coverUrl) + '" alt=""></div>' +
         '<div class="book-detail-info"><h1 class="book-detail-title">' + esc(book.title || '') + '</h1>' +
-        '<p class="books-sub">Telegram · ' + (book.pages || 0) + ' 页' + (book.username ? ' · @' + esc(book.username) : '') + '</p>' +
+        '<p class="books-sub">' + tgMeta + '</p>' +
         (book.caption ? '<p class="tg-detail-caption">' + esc(book.caption) + '</p>' : '') +
         tagSections +
-        (book.source_url ? '<p><a class="tg-source-link" href="' + esc(book.source_url) + '" target="_blank" rel="noopener">打开 Telegram 原帖</a></p>' : '') +
-        '<div class="book-detail-actions"><button class="btn-primary" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '/read\')" ' + (book.readable ? '' : 'disabled') + '>' + (book.readable ? '开始阅读' : '未下载') + '</button></div>' +
         '</div></div>' + previews + '</div>';
       applyWorkCoverColor(coverUrl, '.book-detail');
       bindBookPreviewGrid('tgPreviewGrid');
