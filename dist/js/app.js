@@ -1024,6 +1024,21 @@ var allWorks = [];
       }
       booksLastView = { scrollTop: content.scrollTop, offset: booksState.offset || 0, anchorId: booksAnchorId, anchorOffset: booksAnchorOffset };
     }
+    if (currentViewPath === '/telegram' && pathOnly !== '/telegram') {
+      var tgAnchorId = null;
+      var tgAnchorOffset = 0;
+      var tgContentTop = content.getBoundingClientRect().top;
+      var tgCards = content.querySelectorAll('#tgBooksGrid .book-card[data-book-id]');
+      for (var tgi = 0; tgi < tgCards.length; tgi++) {
+        var tgRect = tgCards[tgi].getBoundingClientRect();
+        if (tgRect.bottom > tgContentTop + 1) {
+          tgAnchorId = tgCards[tgi].getAttribute('data-book-id');
+          tgAnchorOffset = tgRect.top - tgContentTop;
+          break;
+        }
+      }
+      tgLastView = { scrollTop: content.scrollTop, anchorId: tgAnchorId, anchorOffset: tgAnchorOffset };
+    }
     // Leaving the home feed: keep its real DOM + scroll state so going back is instant and exact.
     if (currentViewPath === '/' && pathOnly !== '/' && !location.search && homeViewMode !== 'search') saveHomeSnapshot();
     if (pathOnly === '/' && opts.restore && !location.search && restoreHomeSnapshot()) {
@@ -3129,6 +3144,7 @@ var seekOpts = [5,10,15,30,60];
   // ==================== 本子图库 / nhentai 收藏同步 ====================
   var booksState = { tag: '', q: '', settings: null, syncTimer: 0, offset: 0, total: 0, loading: false };
   var booksLastView = null;
+  var tgLastView = null;
   var bookReaderState = null;
   var bookReaderDragged = false;
 
@@ -4008,7 +4024,7 @@ var seekOpts = [5,10,15,30,60];
   }
 
   function telegramCardHtml(book) {
-    return '<article class="book-card" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '\')">' +
+    return '<article class="book-card" data-book-id="' + Number(book.id) + '" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '\')">' +
       '<div class="book-cover"><img loading="eager" src="' + esc(withHelperToken(telegramEndpoint('/books/' + book.id + '/cover'))) + '" alt=""></div>' +
       '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('Telegram #' + book.id)) + '</h3>' +
       '<div class="book-card-meta">' + (book.pages || 0) + ' 页 · Telegram</div></div></article>';
@@ -4136,6 +4152,8 @@ var seekOpts = [5,10,15,30,60];
     $('#pageTitle').textContent = 'TG本子';
     var content = document.getElementById('content');
     var isAdmin = currentUser.group === 'administrator';
+    var restore = tgLastView;
+    tgLastView = null;
     content.innerHTML = '<div class="books-page tg-page fade-in">' +
       '<div class="books-head"><div class="books-title-row"><h1>TG 本子</h1></div></div>' +
       (isAdmin ? '<div class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="粘贴 t.me 或 telegra.ph 链接"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button>' +
@@ -4151,8 +4169,9 @@ var seekOpts = [5,10,15,30,60];
     if (input) input.addEventListener('keydown', function(e) { if (e.key === 'Enter') self.telegramImport(); });
     if (tgPollTimer) { clearTimeout(tgPollTimer); tgPollTimer = 0; }
     var telegramListPromise = loadTelegramBooks();
+    var statusPromise = Promise.resolve();
     if (isAdmin) {
-      telegramApi('/status').then(function(status) {
+      statusPromise = telegramApi('/status').then(function(status) {
         renderTelegramStatus(status);
         var running = !!(status.job && status.job.state === 'running');
         var importBtn = document.getElementById('tgImportBtn');
@@ -4163,7 +4182,20 @@ var seekOpts = [5,10,15,30,60];
         else { tgLastState = status.job ? status.job.state : 'idle'; }
       }).catch(function() {});
     }
-    await telegramListPromise;
+    await Promise.all([telegramListPromise, statusPromise]);
+    if (restore) {
+      var applyTelegramRestore = function() {
+        var anchor = restore.anchorId && content.querySelector('#tgBooksGrid .book-card[data-book-id="' + restore.anchorId + '"]');
+        if (anchor) {
+          var delta = (anchor.getBoundingClientRect().top - content.getBoundingClientRect().top) - (Number(restore.anchorOffset) || 0);
+          content.scrollTop += delta;
+        } else {
+          content.scrollTop = Number(restore.scrollTop) || 0;
+        }
+      };
+      requestAnimationFrame(applyTelegramRestore);
+      setTimeout(applyTelegramRestore, 300);
+    }
   }
 
   async function showTelegramDetailPage(id) {
