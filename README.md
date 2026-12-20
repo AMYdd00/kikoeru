@@ -1,11 +1,11 @@
-# Kikoeru 自托管音声媒体库（定制版）
+﻿# Kikoeru 自托管音声媒体库（定制版）
 
 > 一个面向 DLsite 同人音声收藏的 self-hosted 媒体库。基于 Kikoeru 后端，前端用原生 HTML/CSS/JS 重写，并加入本地模型全面汉化、Faster-Whisper 字幕翻译、任务队列、Windows 守护，以及 nhentai 收藏同步的本子图库。
 >
 > 所有翻译都在你自己的电脑上完成，不上传音声、字幕或文本到在线翻译服务。
 
 - 仓库：<https://github.com/<your-account>/kikoeru>
-- 前端静态资源版本：`v121`
+- 前端静态资源版本：`v122`
 - 许可证：GPL-3.0
 
 ---
@@ -756,7 +756,7 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - 页面加载、音声缓冲和本子图片加载时，右上角会显示实时加载速度；页面切换、音频缓冲和本子预览/阅读共用同一套测速显示。
 - 代理会校验登录 JWT，并把用户名和用户组传给 helper；helper 使用 `helperProxySecret` 校验请求确实来自 Kikoeru 后端；
 - 现有的本子库归属 `admin`；新账号初始是本子库为空的状态，不会加载卡住，也不会看到 admin 的本子；
-- 目前 nhentai 同步和 Telegram 登录是管理员单例：只有 `administrator` 用户组可以同步收藏、修改本子设置、导入/扫描 Telegram 本子。新账号要拥有自己的独立同步书库，后续需要再增加各自独立的 nhentai / Telegram 凭据绑定。
+- 每个账号都可以打开「我的本子 → 设置」，填写自己的 nhentai API Key 或 User Token，并同步自己的收藏、下载缺失本子；同步任务、收藏、封面和阅读文件都按 owner 隔离；\n- 每个账号有独立的 nhentai API Key / User Token / autoDownload 设置；仓库目录、代理和 API 地址仍由管理员统一配置；\n- Telegram 登录仍是管理员单例：只有 `administrator` 可以导入/扫描 Telegram 本子；\n- 新账号默认书库为空，填写自己的 nhentai 凭据并点击「同步收藏」后才会出现自己的本子。
 - 需要在 `docker-compose.yml` 的 kikoeru 服务设置与 helper `config.json` 相同的 `HELPER_PROXY_SECRET` / `helperProxySecret`。
 
 ---
@@ -1015,3 +1015,4 @@ Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
 - License: GPL-3.0-only，详见 [LICENSE](LICENSE)
 
 本项目保留上游版权与许可证。前端定制、翻译 helper、本地化逻辑作为同仓库扩展发布。
+

@@ -9,6 +9,7 @@ const path = require('path');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
 const { DatabaseSync } = require('node:sqlite');
+const crypto = require('crypto');
 
 const execFileAsync = promisify(execFile);
 const BASE = __dirname;
@@ -20,7 +21,7 @@ const db = new DatabaseSync(dbPath);
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec(`
   CREATE TABLE IF NOT EXISTS books (
-    id INTEGER PRIMARY KEY,
+    id INTEGER NOT NULL,
     owner TEXT NOT NULL DEFAULT 'admin',
     media_id TEXT,
     title_en TEXT NOT NULL DEFAULT '',
@@ -40,17 +41,67 @@ db.exec(`
     download_error TEXT,
     upload_date INTEGER,
     synced_at INTEGER,
-    meta_json TEXT
+    meta_json TEXT,
+    PRIMARY KEY (owner, id)
   );
   CREATE TABLE IF NOT EXISTS book_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS book_user_settings (
+    owner TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (owner, key)
+  );
 `);
 {
-  const columns = db.prepare('PRAGMA table_info(books)').all();
+  let columns = db.prepare('PRAGMA table_info(books)').all();
   if (!columns.some(function(c) { return c.name === 'owner'; })) {
     db.exec("ALTER TABLE books ADD COLUMN owner TEXT NOT NULL DEFAULT 'admin'");
+    columns = db.prepare('PRAGMA table_info(books)').all();
+  }
+  const pkNames = columns.filter(function(c) { return c.pk > 0; }).map(function(c) { return c.name; });
+  if (!(pkNames.length === 2 && pkNames.includes('owner') && pkNames.includes('id'))) {
+    db.exec('BEGIN');
+    db.exec('ALTER TABLE books RENAME TO books_old_owner_migration');
+    db.exec(`
+      CREATE TABLE books (
+        id INTEGER NOT NULL,
+        owner TEXT NOT NULL DEFAULT 'admin',
+        media_id TEXT,
+        title_en TEXT NOT NULL DEFAULT '',
+        title_ja TEXT,
+        title_pretty TEXT NOT NULL DEFAULT '',
+        num_pages INTEGER NOT NULL DEFAULT 0,
+        num_favorites INTEGER NOT NULL DEFAULT 0,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        favorite_rank INTEGER,
+        in_favorites INTEGER NOT NULL DEFAULT 1,
+        cover_path TEXT,
+        cover_file TEXT,
+        zip_file TEXT,
+        extract_dir TEXT,
+        page_files_json TEXT NOT NULL DEFAULT '[]',
+        download_state TEXT NOT NULL DEFAULT 'none',
+        download_error TEXT,
+        upload_date INTEGER,
+        synced_at INTEGER,
+        meta_json TEXT,
+        PRIMARY KEY (owner, id)
+      )
+    `);
+    db.exec(`
+      INSERT INTO books (id, owner, media_id, title_en, title_ja, title_pretty, num_pages, num_favorites,
+        tags_json, favorite_rank, in_favorites, cover_path, cover_file, zip_file, extract_dir,
+        page_files_json, download_state, download_error, upload_date, synced_at, meta_json)
+      SELECT id, owner, media_id, title_en, title_ja, title_pretty, num_pages, num_favorites,
+        tags_json, favorite_rank, in_favorites, cover_path, cover_file, zip_file, extract_dir,
+        page_files_json, download_state, download_error, upload_date, synced_at, meta_json
+      FROM books_old_owner_migration
+    `);
+    db.exec('DROP TABLE books_old_owner_migration');
+    db.exec('COMMIT');
   }
 }
 
@@ -82,11 +133,24 @@ for (const [key, value] of Object.entries(defaults)) {
   if (!row) db.prepare('INSERT INTO book_settings (key, value) VALUES (?, ?)').run(key, String(value));
 }
 
-function setting(key) {
+const perUserSettingKeys = new Set(['apiKey', 'userToken', 'autoDownload']);
+function setting(key, owner) {
+  if (perUserSettingKeys.has(key) && owner) {
+    const userRow = db.prepare('SELECT value FROM book_user_settings WHERE owner = ? AND key = ?').get(owner, key);
+    if (userRow) return userRow.value;
+    if (owner !== 'admin') return key === 'autoDownload' ? 'true' : '';
+  }
   const row = db.prepare('SELECT value FROM book_settings WHERE key = ?').get(key);
   return row ? row.value : '';
 }
-function setSetting(key, value) {
+function setSetting(key, value, owner) {
+  if (perUserSettingKeys.has(key) && owner) {
+    db.prepare('INSERT INTO book_user_settings (owner, key, value) VALUES (?, ?, ?) ON CONFLICT(owner, key) DO UPDATE SET value = excluded.value').run(owner, key, String(value));
+    return;
+  }
+  db.prepare('INSERT INTO book_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(value));
+}
+function setGlobalSetting(key, value) {
   db.prepare('INSERT INTO book_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(value));
 }
 function bookRoot() {
@@ -130,10 +194,10 @@ function jsonError(message, status = 400, code = 'BOOK_ERROR') {
   err.code = code;
   return err;
 }
-function authHeader() {
-  const apiKey = setting('apiKey').trim();
+function authHeader(owner) {
+  const apiKey = setting('apiKey', owner).trim();
   if (apiKey) return 'Key ' + apiKey;
-  const token = setting('userToken').trim();
+  const token = setting('userToken', owner).trim();
   if (token) return 'User ' + token;
   return '';
 }
@@ -145,8 +209,8 @@ function proxyArgs() {
   return proxy ? ['--proxy', proxy] : [];
 }
 
-async function curlJson(apiPath, options = {}) {
-  const auth = authHeader();
+async function curlJson(apiPath, options = {}, owner) {
+  const auth = authHeader(owner);
   if (!auth) throw jsonError('还没有配置 nhentai API Key 或 User Token', 401, 'NH_AUTH_MISSING');
   for (let attempt = 0; ; attempt++) {
     await apiSlot();
@@ -266,13 +330,18 @@ function publicBook(row) {
   };
 }
 
-function upsertListBook(item, rank) {
-  const existing = db.prepare('SELECT tags_json, cover_path, zip_file, extract_dir, page_files_json FROM books WHERE id = ?').get(item.id);
+function ownerFilePrefix(owner) {
+  if (!owner || owner === 'admin') return '';
+  return crypto.createHash('sha1').update(String(owner)).digest('hex').slice(0, 12) + '--';
+}
+
+function upsertListBook(item, rank, owner) {
+  const existing = db.prepare('SELECT tags_json, cover_path, zip_file, extract_dir, page_files_json FROM books WHERE id = ? AND owner = ?').get(item.id, owner);
   db.prepare(`
-    INSERT INTO books (id, media_id, title_en, title_ja, title_pretty, num_pages, num_favorites,
+    INSERT INTO books (id, owner, media_id, title_en, title_ja, title_pretty, num_pages, num_favorites,
       favorite_rank, in_favorites, synced_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-    ON CONFLICT(id) DO UPDATE SET
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+    ON CONFLICT(owner, id) DO UPDATE SET
       media_id = excluded.media_id,
       title_en = excluded.title_en,
       title_ja = excluded.title_ja,
@@ -283,7 +352,7 @@ function upsertListBook(item, rank) {
       in_favorites = 1,
       synced_at = excluded.synced_at
   `).run(
-    item.id, String(item.media_id || ''), item.english_title || '', item.japanese_title || null,
+    item.id, owner, String(item.media_id || ''), item.english_title || '', item.japanese_title || null,
     item.english_title || item.japanese_title || String(item.id), item.num_pages || 0,
     item.num_favorites || 0, rank, Date.now()
   );
@@ -296,11 +365,12 @@ function upsertDetail(detail, listItem) {
   const tags = normalizeTags(detail);
   const cover = detail.cover || {};
   const list = listItem || {};
+  const owner = list.owner || 'admin';
   db.prepare(`
-    INSERT INTO books (id, media_id, title_en, title_ja, title_pretty, num_pages, num_favorites,
+    INSERT INTO books (id, owner, media_id, title_en, title_ja, title_pretty, num_pages, num_favorites,
       tags_json, favorite_rank, in_favorites, cover_path, upload_date, synced_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+    ON CONFLICT(owner, id) DO UPDATE SET
       media_id = excluded.media_id,
       title_en = excluded.title_en,
       title_ja = excluded.title_ja,
@@ -314,24 +384,27 @@ function upsertDetail(detail, listItem) {
       upload_date = excluded.upload_date,
       synced_at = excluded.synced_at
   `).run(
-    detail.id, String(detail.media_id || ''), t.en, t.ja, t.pretty || t.en,
+    detail.id, owner, String(detail.media_id || ''), t.en, t.ja, t.pretty || t.en,
     detail.num_pages || 0, detail.num_favorites || 0, JSON.stringify(tags),
     list.favorite_rank == null ? null : list.favorite_rank,
     cover.path || null, detail.upload_date || null, Date.now()
   );
 }
 
-async function downloadZipFor(id, detail, skipDetail = false) {
+async function downloadZipFor(id, detail, skipDetail = false, owner, job) {
+  owner = owner || 'admin';
+  job = job || { downloadBytes: 0, downloadSpeed: 0 };
   const dirs = mediaDirs();
   let detailData = detail || null;
-  if (!detailData && !skipDetail) detailData = await curlJson('/galleries/' + id);
+  if (!detailData && !skipDetail) detailData = await curlJson('/galleries/' + id, {}, owner);
   if (detailData) {
-    const listRow = db.prepare('SELECT * FROM books WHERE id = ?').get(id);
+    const listRow = db.prepare('SELECT * FROM books WHERE id = ? AND owner = ?').get(id, owner);
     upsertDetail(detailData, listRow);
   }
-  const download = await curlJson('/galleries/' + id + '/download?format=zip', { method: 'POST', timeout: 90 });
+  const download = await curlJson('/galleries/' + id + '/download?format=zip', { method: 'POST', timeout: 90 }, owner);
   if (!download || !download.url) throw jsonError('nhentai 没有返回下载地址', 502, 'NH_NO_DOWNLOAD_URL');
-  const zipPath = path.join(dirs.zip, id + '.zip');
+  const fileBase = ownerFilePrefix(owner) + id;
+  const zipPath = path.join(dirs.zip, fileBase + '.zip');
   const tmpPath = zipPath + '.part';
   fs.rmSync(tmpPath, { force: true });
   let speedLastBytes = 0;
@@ -347,111 +420,116 @@ async function downloadZipFor(id, detail, skipDetail = false) {
       }
       speedLastBytes = size;
       speedLastAt = now;
-      syncJob.downloadBytes = size;
-      syncJob.downloadSpeed = speedSmoothed;
+      job.downloadBytes = size;
+      job.downloadSpeed = speedSmoothed;
     } catch (e) { /* file may be renamed at the end */ }
   }, 500);
   try {
     await curlDownload(download.url, tmpPath);
   } finally {
     clearInterval(speedMonitor);
-    syncJob.downloadSpeed = 0;
+    job.downloadSpeed = 0;
   }
   if (!fs.existsSync(tmpPath) || fs.statSync(tmpPath).size < 100) throw jsonError('下载的压缩包为空', 502, 'NH_EMPTY_ZIP');
   fs.renameSync(tmpPath, zipPath);
-  const extractDir = path.join(dirs.extract, String(id));
+  const extractDir = path.join(dirs.extract, fileBase);
   await extractZip(zipPath, extractDir);
   const pages = collectImages(extractDir).sort(naturalCompare);
   if (!pages.length) throw jsonError('压缩包里没有找到图片', 500, 'NH_NO_IMAGES');
-  db.prepare('UPDATE books SET zip_file = ?, extract_dir = ?, page_files_json = ?, download_state = ?, download_error = NULL WHERE id = ?')
-    .run(zipPath, extractDir, JSON.stringify(pages), 'done', id);
+  db.prepare('UPDATE books SET zip_file = ?, extract_dir = ?, page_files_json = ?, download_state = ?, download_error = NULL WHERE id = ? AND owner = ?')
+    .run(zipPath, extractDir, JSON.stringify(pages), 'done', id, owner);
   return pages.length;
 }
 
-async function ensureCover(id) {
+async function ensureCover(id, owner) {
   const dirs = mediaDirs();
-  const row = db.prepare('SELECT cover_path, cover_file FROM books WHERE id = ?').get(id);
+  const row = db.prepare('SELECT owner, cover_path, cover_file FROM books WHERE id = ? AND owner = ?').get(id, owner);
   if (!row) throw jsonError('本子不存在', 404, 'BOOK_NOT_FOUND');
   if (row.cover_file && fs.existsSync(row.cover_file)) return row.cover_file;
   if (!row.cover_path) {
-    const detail = await curlJson('/galleries/' + id);
-    upsertDetail(detail, db.prepare('SELECT * FROM books WHERE id = ?').get(id));
-    return ensureCover(id);
+    const detail = await curlJson('/galleries/' + id, {}, owner);
+    upsertDetail(detail, db.prepare('SELECT * FROM books WHERE id = ? AND owner = ?').get(id, owner));
+    return ensureCover(id, owner);
   }
   const url = /^https?:\/\//i.test(row.cover_path) ? row.cover_path : 'https://t1.nhentai.net/' + String(row.cover_path).replace(/^\/+/, '');
   const extMatch = row.cover_path.match(/\.[a-z0-9]+(?:[?#].*)?$/i);
   const ext = (extMatch ? extMatch[0].split('?')[0] : '.jpg').toLowerCase();
-  const target = path.join(dirs.cover, id + ext);
+  const target = path.join(dirs.cover, ownerFilePrefix(owner) + id + ext);
   await curlDownload(url, target, 60);
-  db.prepare('UPDATE books SET cover_file = ? WHERE id = ?').run(target, id);
+  db.prepare('UPDATE books SET cover_file = ? WHERE id = ? AND owner = ?').run(target, id, owner);
   return target;
 }
 
-let syncJob = { state: 'idle', total: 0, processed: 0, downloaded: 0, failed: 0, current: '', message: '', error: '', lastError: '', downloadSpeed: 0, downloadBytes: 0, startedAt: 0, finishedAt: 0 };
-let syncRunning = false;
-let syncCancelled = false;
+const syncJobs = new Map();
+const syncRunningOwners = new Set();
+const syncCancelledOwners = new Set();
 
-async function syncFavorites(download) {
-  const apiKey = setting('apiKey').trim();
-  const token = setting('userToken').trim();
-  if (!apiKey && !token) throw jsonError('请先在设置里填写 nhentai API Key 或 User Token', 401, 'NH_AUTH_MISSING');
-  syncRunning = true;
-  syncCancelled = false;
-  syncJob = { state: 'running', total: 0, processed: 0, downloaded: 0, failed: 0, current: '', message: '读取收藏夹…', error: '', lastError: '', downloadSpeed: 0, downloadBytes: 0, startedAt: Date.now(), finishedAt: 0 };
+function idleSyncJob() {
+  return { state: 'idle', total: 0, processed: 0, downloaded: 0, failed: 0, current: '', message: '', error: '', lastError: '', downloadSpeed: 0, downloadBytes: 0, startedAt: 0, finishedAt: 0 };
+}
+function syncJobFor(owner) {
+  return syncJobs.get(owner) || idleSyncJob();
+}
+
+async function syncFavorites(download, owner, job) {
   try {
+    const apiKey = setting('apiKey', owner).trim();
+    const token = setting('userToken', owner).trim();
+    if (!apiKey && !token) throw jsonError('请先在设置里填写 nhentai API Key 或 User Token', 401, 'NH_AUTH_MISSING');
     const items = [];
     let page = 1;
     let pages = 1;
     do {
-      const data = await curlJson('/favorites?page=' + page, { timeout: 60 });
+      const data = await curlJson('/favorites?page=' + page, { timeout: 60 }, owner);
       if (Array.isArray(data.result)) items.push(...data.result);
       pages = Number(data.num_pages) || 1;
       page++;
-      syncJob.message = '读取收藏夹 ' + Math.min(page - 1, pages) + '/' + pages;
-    } while (page <= pages && page <= 400 && !syncCancelled);
-    syncJob.total = items.length;
-    db.exec('UPDATE books SET in_favorites = 0');
-    items.forEach((item, index) => upsertListBook(item, index + 1));
+      job.message = '读取收藏夹 ' + Math.min(page - 1, pages) + '/' + pages;
+    } while (page <= pages && page <= 400 && !syncCancelledOwners.has(owner));
+    job.total = items.length;
+    db.prepare('UPDATE books SET in_favorites = 0 WHERE owner = ?').run(owner);
+    items.forEach((item, index) => upsertListBook(item, index + 1, owner));
     for (let i = 0; i < items.length; i++) {
-      if (syncCancelled) break;
+      if (syncCancelledOwners.has(owner)) break;
       const item = items[i];
-      syncJob.current = item.english_title || item.japanese_title || String(item.id);
-      syncJob.message = '同步元数据 ' + (i + 1) + ' / ' + items.length;
+      job.current = item.english_title || item.japanese_title || String(item.id);
+      job.message = '同步元数据 ' + (i + 1) + ' / ' + items.length;
       try {
-        const existing = db.prepare('SELECT tags_json, cover_path, cover_file FROM books WHERE id = ?').get(item.id);
+        const existing = db.prepare('SELECT tags_json, cover_path, cover_file FROM books WHERE id = ? AND owner = ?').get(item.id, owner);
         const hasMeta = existing && tagsFromJson(existing.tags_json).length > 0;
         let detail = null;
         if (!hasMeta) {
-          detail = await curlJson('/galleries/' + item.id, { timeout: 60 });
-          upsertDetail(detail, { favorite_rank: i + 1 });
+          detail = await curlJson('/galleries/' + item.id, { timeout: 60 }, owner);
+          upsertDetail(detail, { favorite_rank: i + 1, owner: owner });
         }
-        try { await ensureCover(item.id); } catch (e) { /* cover can be retried later */ }
+        try { await ensureCover(item.id, owner); } catch (e) { /* cover can be retried later */ }
         if (download) {
-          const row = db.prepare('SELECT zip_file FROM books WHERE id = ?').get(item.id);
+          const row = db.prepare('SELECT zip_file FROM books WHERE id = ? AND owner = ?').get(item.id, owner);
           if (!row || !row.zip_file || !fs.existsSync(row.zip_file)) {
-            syncJob.message = '下载本子 ' + (i + 1) + ' / ' + items.length;
-            db.prepare('UPDATE books SET download_state = ? WHERE id = ?').run('downloading', item.id);
-            await downloadZipFor(item.id, detail, !detail);
-            syncJob.downloaded++;
+            job.message = '下载本子 ' + (i + 1) + ' / ' + items.length;
+            db.prepare('UPDATE books SET download_state = ? WHERE id = ? AND owner = ?').run('downloading', item.id, owner);
+            await downloadZipFor(item.id, detail, !detail, owner, job);
+            job.downloaded++;
           }
         }
       } catch (err) {
-        syncJob.failed++;
-        syncJob.lastError = String(err.message || err);
-        db.prepare('UPDATE books SET download_state = ?, download_error = ? WHERE id = ?').run('error', String(err.message || err), item.id);
+        job.failed++;
+        job.lastError = String(err.message || err);
+        db.prepare('UPDATE books SET download_state = ?, download_error = ? WHERE id = ? AND owner = ?').run('error', String(err.message || err), item.id, owner);
       }
-      syncJob.processed = i + 1;
+      job.processed = i + 1;
     }
-    syncJob.state = syncCancelled ? 'cancelled' : 'done';
-    syncJob.message = syncCancelled ? '已取消同步' : '收藏同步完成';
-    syncJob.finishedAt = Date.now();
+    job.state = syncCancelledOwners.has(owner) ? 'cancelled' : 'done';
+    job.message = syncCancelledOwners.has(owner) ? '已取消同步' : '收藏同步完成';
+    job.finishedAt = Date.now();
   } catch (err) {
-    syncJob.state = 'error';
-    syncJob.error = String(err.message || err);
-    syncJob.message = syncJob.error;
-    syncJob.finishedAt = Date.now();
+    job.state = 'error';
+    job.error = String(err.message || err);
+    job.message = job.error;
+    job.finishedAt = Date.now();
   } finally {
-    syncRunning = false;
+    syncRunningOwners.delete(owner);
+    syncCancelledOwners.delete(owner);
   }
 }
 
@@ -483,16 +561,16 @@ function allTags(owner) {
   return Array.from(counts.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
 }
 
-async function downloadBook(id) {
-  const row = db.prepare('SELECT * FROM books WHERE id = ?').get(id);
+async function downloadBook(id, owner) {
+  const row = db.prepare('SELECT * FROM books WHERE id = ? AND owner = ?').get(id, owner);
   if (!row) throw jsonError('本子不存在', 404, 'BOOK_NOT_FOUND');
   try {
-    db.prepare('UPDATE books SET download_state = ?, download_error = NULL WHERE id = ?').run('downloading', id);
-    const detail = tagsFromJson(row.tags_json).length ? null : await curlJson('/galleries/' + id);
-    const pages = await downloadZipFor(id, detail, !detail);
+    db.prepare('UPDATE books SET download_state = ?, download_error = NULL WHERE id = ? AND owner = ?').run('downloading', id, owner);
+    const detail = tagsFromJson(row.tags_json).length ? null : await curlJson('/galleries/' + id, {}, owner);
+    const pages = await downloadZipFor(id, detail, !detail, owner);
     return { ok: true, pages };
   } catch (err) {
-    db.prepare('UPDATE books SET download_state = ?, download_error = ? WHERE id = ?').run('error', String(err.message || err), id);
+    db.prepare('UPDATE books SET download_state = ?, download_error = ? WHERE id = ? AND owner = ?').run('error', String(err.message || err), id, owner);
     throw err;
   }
 }
@@ -534,51 +612,52 @@ async function handle(req, res, url) {
     if (req.method === 'GET' && p === '/api/books') return sendJson(res, 200, listBooks(url, ctx.owner));
     if (req.method === 'GET' && p === '/api/books/tags') return sendJson(res, 200, { tags: allTags(ctx.owner) });
     if (req.method === 'GET' && p === '/api/books/sync/status') {
-      if (!ctx.admin) throw jsonError('仅管理员可以查看收藏同步', 403, 'ADMIN_ONLY');
-      return sendJson(res, 200, syncJob);
+      return sendJson(res, 200, syncJobFor(ctx.owner));
     }
     if (req.method === 'POST' && p === '/api/books/sync') {
-      if (!ctx.admin) throw jsonError('仅管理员可以同步收藏', 403, 'ADMIN_ONLY');
-      if (syncRunning) throw jsonError('收藏同步正在进行中', 409, 'SYNC_RUNNING');
+      if (syncRunningOwners.has(ctx.owner)) throw jsonError('收藏同步正在进行中', 409, 'SYNC_RUNNING');
       const body = await readBody(req);
-      const download = body.download == null ? setting('autoDownload') !== 'false' : !!body.download;
-      syncFavorites(download).catch(err => {
-        syncJob.state = 'error';
-        syncJob.error = String(err.message || err);
-        syncJob.message = syncJob.error;
-        syncJob.finishedAt = Date.now();
-        syncRunning = false;
+      const download = body.download == null ? setting('autoDownload', ctx.owner) !== 'false' : !!body.download;
+      const job = { state: 'running', total: 0, processed: 0, downloaded: 0, failed: 0, current: '', message: '读取收藏夹…', error: '', lastError: '', downloadSpeed: 0, downloadBytes: 0, startedAt: Date.now(), finishedAt: 0 };
+      syncJobs.set(ctx.owner, job);
+      syncRunningOwners.add(ctx.owner);
+      syncCancelledOwners.delete(ctx.owner);
+      syncFavorites(download, ctx.owner, job).catch(err => {
+        job.state = 'error';
+        job.error = String(err.message || err);
+        job.message = job.error;
+        job.finishedAt = Date.now();
+        syncRunningOwners.delete(ctx.owner);
       });
-      return sendJson(res, 202, { ok: true, job: syncJob });
+      return sendJson(res, 202, { ok: true, job: job });
     }
     if (req.method === 'POST' && p === '/api/books/sync/cancel') {
-      if (!ctx.admin) throw jsonError('仅管理员可以取消收藏同步', 403, 'ADMIN_ONLY');
-      syncCancelled = true;
-      return sendJson(res, 200, { ok: true, job: syncJob });
+      syncCancelledOwners.add(ctx.owner);
+      return sendJson(res, 200, { ok: true, job: syncJobFor(ctx.owner) });
     }
     if (req.method === 'GET' && p === '/api/books/settings') {
-      if (!ctx.admin) throw jsonError('仅管理员可以查看本子设置', 403, 'ADMIN_ONLY');
       return sendJson(res, 200, {
         bookRoot: bookRoot(),
         coverRoot: setting('coverRoot') || defaults.coverRoot,
         proxy: setting('proxy'),
-        autoDownload: setting('autoDownload') !== 'false',
-        hasApiKey: !!setting('apiKey'),
-        hasUserToken: !!setting('userToken'),
+        autoDownload: setting('autoDownload', ctx.owner) !== 'false',
+        hasApiKey: !!setting('apiKey', ctx.owner),
+        hasUserToken: !!setting('userToken', ctx.owner),
         nhentaiBase: apiBase(),
       });
     }
     if (req.method === 'POST' && p === '/api/books/settings') {
-      if (!ctx.admin) throw jsonError('仅管理员可以修改本子设置', 403, 'ADMIN_ONLY');
       const body = await readBody(req);
-      for (const key of ['proxy', 'bookRoot', 'coverRoot', 'nhentaiBase']) {
-        if (Object.prototype.hasOwnProperty.call(body, key)) setSetting(key, body[key] == null ? '' : String(body[key]).trim());
+      if (ctx.admin) {
+        for (const key of ['proxy', 'bookRoot', 'coverRoot', 'nhentaiBase']) {
+          if (Object.prototype.hasOwnProperty.call(body, key)) setGlobalSetting(key, body[key] == null ? '' : String(body[key]).trim());
+        }
       }
-      if (body.apiKey != null && String(body.apiKey).trim()) setSetting('apiKey', String(body.apiKey).trim());
-      if (body.userToken != null && String(body.userToken).trim()) setSetting('userToken', String(body.userToken).trim());
-      if (body.clearApiKey) setSetting('apiKey', '');
-      if (body.clearUserToken) setSetting('userToken', '');
-      if (Object.prototype.hasOwnProperty.call(body, 'autoDownload')) setSetting('autoDownload', body.autoDownload ? 'true' : 'false');
+      if (body.apiKey != null && String(body.apiKey).trim()) setSetting('apiKey', String(body.apiKey).trim(), ctx.owner);
+      if (body.userToken != null && String(body.userToken).trim()) setSetting('userToken', String(body.userToken).trim(), ctx.owner);
+      if (body.clearApiKey) setSetting('apiKey', '', ctx.owner);
+      if (body.clearUserToken) setSetting('userToken', '', ctx.owner);
+      if (Object.prototype.hasOwnProperty.call(body, 'autoDownload')) setSetting('autoDownload', body.autoDownload ? 'true' : 'false', ctx.owner);
       return sendJson(res, 200, { ok: true });
     }
     let m = p.match(/^\/api\/books\/(\d+)$/);
@@ -591,7 +670,7 @@ async function handle(req, res, url) {
     if (req.method === 'GET' && m) {
       const owned = db.prepare('SELECT id FROM books WHERE id = ? AND owner = ?').get(Number(m[1]), ctx.owner);
       if (!owned) throw jsonError('本子不存在', 404, 'BOOK_NOT_FOUND');
-      const file = await ensureCover(Number(m[1]));
+      const file = await ensureCover(Number(m[1]), ctx.owner);
       return sendFile(res, file);
     }
     m = p.match(/^\/api\/books\/(\d+)\/page\/(\d+)$/);
@@ -607,10 +686,9 @@ async function handle(req, res, url) {
     }
     m = p.match(/^\/api\/books\/(\d+)\/download$/);
     if (req.method === 'POST' && m) {
-      if (!ctx.admin) throw jsonError('仅管理员可以下载缺失本子', 403, 'ADMIN_ONLY');
       const owned = db.prepare('SELECT id FROM books WHERE id = ? AND owner = ?').get(Number(m[1]), ctx.owner);
       if (!owned) throw jsonError('本子不存在', 404, 'BOOK_NOT_FOUND');
-      const result = await downloadBook(Number(m[1]));
+      const result = await downloadBook(Number(m[1]), ctx.owner);
       return sendJson(res, 200, result);
     }
     return sendJson(res, 404, { error: 'Not found' });

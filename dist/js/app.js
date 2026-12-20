@@ -3356,7 +3356,7 @@ var seekOpts = [5,10,15,30,60];
       if (!append) state.cards = [];
       books.forEach(function(book) { state.cards.push(bookCardElement(book)); });
       if (!state.cards.length) {
-        grid.innerHTML = '<div class="books-empty">' + (currentUser.group === 'administrator' ? '还没有本子。点击「同步收藏」开始。' : '这个账号还没有本子。') + '</div>';
+        grid.innerHTML = '<div class="books-empty">还没有本子。点击「同步收藏」开始。</div>';
       } else {
         await renderBookMasonry(grid);
       }
@@ -3432,13 +3432,13 @@ var seekOpts = [5,10,15,30,60];
   };
 
   self.booksSaveSettings = function() {
-    var body = {
-      bookRoot: (document.getElementById('booksRoot') || {}).value || '',
-      coverRoot: (document.getElementById('booksCoverRoot') || {}).value || '',
-      proxy: (document.getElementById('booksProxy') || {}).value || '',
-      autoDownload: !!(document.getElementById('booksAutoDownload') || {}).checked,
-      nhentaiBase: (document.getElementById('booksBase') || {}).value || '',
-    };
+    var body = { autoDownload: !!(document.getElementById('booksAutoDownload') || {}).checked };
+    if (currentUser.group === 'administrator') {
+      body.bookRoot = (document.getElementById('booksRoot') || {}).value || '';
+      body.coverRoot = (document.getElementById('booksCoverRoot') || {}).value || '';
+      body.proxy = (document.getElementById('booksProxy') || {}).value || '';
+      body.nhentaiBase = (document.getElementById('booksBase') || {}).value || '';
+    }
     var key = (document.getElementById('booksApiKey') || {}).value || '';
     var token = (document.getElementById('booksUserToken') || {}).value || '';
     if (key.trim()) body.apiKey = key.trim();
@@ -3478,18 +3478,18 @@ var seekOpts = [5,10,15,30,60];
     var isAdmin = currentUser.group === 'administrator';
     content.innerHTML = '<div class="books-page fade-in">' +
       '<div class="books-head"><div class="books-title-row"><h1>我的本子</h1>' +
-      '<div class="books-head-actions">' + (isAdmin ? '<button class="btn-primary" id="booksSyncBtn" onclick="window.app.booksSync()">同步收藏</button>' +
-      '<button class="books-settings-icon" onclick="window.app.booksToggleSettings()" title="设置" aria-label="设置"><span class="material-symbols-rounded">settings</span></button>' : '') + '</div></div>' +
+      '<div class="books-head-actions"><button class="btn-primary" id="booksSyncBtn" onclick="window.app.booksSync()">同步收藏</button>' +
+      '<button class="books-settings-icon" onclick="window.app.booksToggleSettings()" title="设置" aria-label="设置"><span class="material-symbols-rounded">settings</span></button></div></div>' +
       '<span class="books-count-inline"><span id="booksCount">0 本</span> · 收藏顺序</span></div>' +
       '<div id="booksSyncBar" class="books-sync-bar"></div>' +
       '<div id="booksSettingsPanel" class="books-settings hidden">' +
-      '<h3>nhentai 与仓库设置</h3>' +
+      '<h3>nhentai 收藏设置</h3>' +
       '<label>API Key<input id="booksApiKey" type="password" autocomplete="off"></label>' +
       '<label>User Token（可选）<input id="booksUserToken" type="password" autocomplete="off"></label>' +
-      '<label>本地仓库目录<input id="booksRoot" type="text"></label>' +
+      (isAdmin ? '<label>本地仓库目录<input id="booksRoot" type="text"></label>' +
       '<label>封面目录<input id="booksCoverRoot" type="text"></label>' +
       '<label>代理（可选）<input id="booksProxy" type="text" placeholder="http://127.0.0.1:7890"></label>' +
-      '<label>API 地址<input id="booksBase" type="text"></label>' +
+      '<label>API 地址<input id="booksBase" type="text"></label>' : '') +
       '<label class="books-check"><input id="booksAutoDownload" type="checkbox"> 同步时自动下载缺失本子为 zip</label>' +
       '<div class="books-settings-actions"><button class="btn-primary" onclick="window.app.booksSaveSettings()">保存</button></div>' +
       '<p class="books-hint">API Key / Token 只保存在本机 sqlite 配置中，不会上传到 GitHub。API v2 的 API Key 可在 nhentai 账号设置中创建。</p>' +
@@ -3518,12 +3518,10 @@ var seekOpts = [5,10,15,30,60];
       requestAnimationFrame(applyBooksRestore);
       setTimeout(applyBooksRestore, 300);
     }
-    if (isAdmin) {
-      booksApi('/sync/status').then(function(s) {
-        renderBooksSync(s);
-        if (s.state === 'running') booksState.syncTimer = setTimeout(booksPollSync, 1000);
-      }).catch(function() {});
-    }
+    booksApi('/sync/status').then(function(s) {
+      renderBooksSync(s);
+      if (s.state === 'running') booksState.syncTimer = setTimeout(booksPollSync, 1000);
+    }).catch(function() {});
   }
 
   async function showBookDetailPage(id) {
