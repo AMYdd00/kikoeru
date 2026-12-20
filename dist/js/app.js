@@ -6826,8 +6826,9 @@ var seekOpts = [5,10,15,30,60];
     var wrap = document.getElementById('menuColSliderWrap');
     if (!wrap) return;
     var pct = ((currentCols - 1) / 7) * 100;
-    var sliderHTML = '<div class="menu-col-slider"><span class="material-symbols-rounded" style="font-size:20px">grid_view</span><input type="range" min="1" max="8" value="' + currentCols + '" style="--col-pct:' + pct + '%" oninput="this.style.setProperty(\'--col-pct\',((this.value-1)/7)*100+\'%\');window.app.setCols(this.value)" onchange="document.getElementById(\'menuColLabel\').textContent=\'列数\'"><span id="menuColLabel">列数</span></div>';
+    var sliderHTML = '<div class="menu-col-slider"><span class="material-symbols-rounded" style="font-size:20px">grid_view</span><input type="range" min="1" max="8" value="' + currentCols + '" style="--col-pct:' + pct + '%" oninput="this.style.setProperty(\'--col-pct\',((this.value-1)/7)*100+\'%\');window.app.setCols(this.value)"><span id="menuColLabel">列数</span></div>';
     wrap.innerHTML = sliderHTML;
+    bindMenuSliderLabel(wrap.querySelector('input'), wrap.querySelector('#menuColLabel'), '列数');
   }
 
   function renderMenuTagSlider() {
@@ -6836,9 +6837,55 @@ var seekOpts = [5,10,15,30,60];
     var limit = parseInt(currentTagLimit);
     var disp = limit === 0 ? 13 : limit;
     var pct = ((disp - 3) / 10) * 100;
-    var sliderHTML = '<div class="menu-col-slider"><span class="material-symbols-rounded" style="font-size:20px">label</span><input type="range" min="3" max="13" value="' + disp + '" style="--col-pct:' + pct + '%" oninput="var v=parseInt(this.value);var tagVal=v===13?0:v;this.style.setProperty(\'--col-pct\',((v-3)/10)*100+\'%\');window.app.setTagLimit(tagVal);document.getElementById(\'menuTagLabel\').textContent=v" onchange="document.getElementById(\'menuTagLabel\').textContent=\'标签数\'"><span id="menuTagLabel">标签数</span></div>';
+    var sliderHTML = '<div class="menu-col-slider"><span class="material-symbols-rounded" style="font-size:20px">label</span><input type="range" min="3" max="13" value="' + disp + '" style="--col-pct:' + pct + '%" oninput="var v=parseInt(this.value);var tagVal=v===13?0:v;this.style.setProperty(\'--col-pct\',((v-3)/10)*100+\'%\');window.app.setTagLimit(tagVal)"><span id="menuTagLabel">标签数</span></div>';
     wrap.innerHTML = sliderHTML;
+    bindMenuSliderLabel(wrap.querySelector('input'), wrap.querySelector('#menuTagLabel'), '标签数');
   }
+
+  var activeMenuSlider = null;
+  function finishMenuSliderAdjust() {
+    if (!activeMenuSlider) return;
+    var state = activeMenuSlider;
+    activeMenuSlider = null;
+    var label = state.label;
+    if (label._menuLabelTimer) clearTimeout(label._menuLabelTimer);
+    label.classList.remove('adjusting');
+    label.classList.add('slider-label-fade');
+    label._menuLabelTimer = setTimeout(function() {
+      label.textContent = state.defaultLabel;
+      label.classList.remove('slider-label-fade');
+      label._menuLabelTimer = 0;
+    }, 120);
+  }
+  function beginMenuSliderAdjust(input, label, defaultLabel) {
+    if (activeMenuSlider && activeMenuSlider.label !== label) finishMenuSliderAdjust();
+    if (activeMenuSlider && activeMenuSlider.label === label) return;
+    activeMenuSlider = { input: input, label: label, defaultLabel: defaultLabel };
+    if (label._menuLabelTimer) { clearTimeout(label._menuLabelTimer); label._menuLabelTimer = 0; }
+    label.classList.remove('slider-label-fade');
+    label.classList.add('adjusting');
+    label.textContent = input.value;
+  }
+  function updateMenuSliderAdjust(input, label, defaultLabel) {
+    if (!activeMenuSlider || activeMenuSlider.label !== label) beginMenuSliderAdjust(input, label, defaultLabel);
+    else label.textContent = input.value;
+  }
+  function bindMenuSliderLabel(input, label, defaultLabel) {
+    if (!input || !label) return;
+    var begin = function() { beginMenuSliderAdjust(input, label, defaultLabel); };
+    input.addEventListener('pointerdown', begin);
+    input.addEventListener('touchstart', begin, { passive: true });
+    input.addEventListener('mousedown', begin);
+    input.addEventListener('input', function() { updateMenuSliderAdjust(input, label, defaultLabel); });
+    input.addEventListener('keyup', finishMenuSliderAdjust);
+    input.addEventListener('blur', finishMenuSliderAdjust);
+  }
+  document.addEventListener('pointerup', finishMenuSliderAdjust, true);
+  document.addEventListener('pointercancel', finishMenuSliderAdjust, true);
+  document.addEventListener('touchend', finishMenuSliderAdjust, true);
+  document.addEventListener('touchcancel', finishMenuSliderAdjust, true);
+  document.addEventListener('mouseup', finishMenuSliderAdjust, true);
+  window.addEventListener('blur', finishMenuSliderAdjust);
 
   var toastTimer;
   function toast(msg, type) { clearTimeout(toastTimer); var el = $('#toast'); el.textContent = msg; el.className = 'show ' + (type || ''); toastTimer = setTimeout(function() { el.className = ''; }, 3000); }

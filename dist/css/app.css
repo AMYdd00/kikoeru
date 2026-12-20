@@ -815,6 +815,9 @@ body {
   font-size: 0.9rem; color: var(--text-dim); min-width: 42px; text-align: center; font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
+.menu-col-slider #menuColLabel, .menu-col-slider #menuTagLabel { display: inline-block; transition: opacity 0.12s ease, transform 0.12s ease, color 0.12s ease; }
+.menu-col-slider #menuColLabel.adjusting, .menu-col-slider #menuTagLabel.adjusting { color: var(--primary); transform: scale(1.08); }
+.menu-col-slider #menuColLabel.slider-label-fade, .menu-col-slider #menuTagLabel.slider-label-fade { opacity: 0; transform: scale(0.94); }
 
 /* ===== Menu Spacers ===== */
 .menu-spacer-bottom { flex:1; min-height:8px; }
