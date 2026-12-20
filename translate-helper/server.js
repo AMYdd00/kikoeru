@@ -56,7 +56,10 @@ let zhBackgroundJobs = 0;
 const CANTONESE_RE = /[係唔咗喺佢哋嘅嚟咁乜睇攞冇俾嗰啲畀嘢諗啱噉咩嚿㗎喇囉喎]/;
 // Common Traditional-only forms. Used to make sure the professional model
 // stays in Simplified Chinese.
-const TRADITIONAL_RE = /[這個說時麼愛聽覺讓過還裡後發現開關門見話語聲實對錯樣種點兒頭臉腳體經給為與從來會沒們嗎別著臺灣萬於產業員團樂習寫讀書畫電腦網際軟體檔案資訊應該將]/;
+// Keep only Traditional-only forms here. Characters shared by Simplified and
+// Traditional (案 in 档案/方案, 著 in 著名, 於 as a surname) must not reject a
+// perfectly valid Simplified translation containing a Blue Archive title.
+const TRADITIONAL_RE = /[這個說時麼愛聽覺讓過還裡後發現開關門見話語聲實對錯樣種點兒頭臉腳體經給為與從來會沒們嗎別臺灣萬產業員團樂習寫讀書畫電腦網際軟體檔資訊應該將]/;
 const JAPANESE_ONLY_RE = /[々ヶゝゞ〆気様達浜駅円歳歴戦桜鉄絵実発覚験権変辺広徳恵稲豊黒竜亀斎剤済悪髪顔歯涙楽薬臓齢暦歓観顕険検剣獣猟縄繊聴読売続経対伝転軽]/;
 const JP_TO_SIMPLIFIED = {
   '々':'々','ヶ':'个','気':'气','様':'样','達':'达','浜':'滨','駅':'驿','円':'圆','歳':'岁','歴':'历','戦':'战','桜':'樱','鉄':'铁','絵':'绘','実':'实','発':'发','覚':'觉','験':'验','権':'权','変':'变','辺':'边','広':'广','徳':'德','恵':'惠','稲':'稻','豊':'丰','黒':'黑','竜':'龙','亀':'龟','斎':'斋','剤':'剂','済':'济','悪':'恶','髪':'发','顔':'脸','歯':'齿','涙':'泪','楽':'乐','薬':'药','臓':'脏','齢':'龄','暦':'历','歓':'欢','観':'观','顕':'显','険':'险','検':'检','剣':'剑','獣':'兽','猟':'猎','縄':'绳','繊':'纤','聴':'听','読':'读','売':'卖','続':'续','経':'经','対':'对','伝':'传','転':'转','軽':'轻'
