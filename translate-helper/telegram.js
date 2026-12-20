@@ -42,7 +42,7 @@ db.exec(`
 
 let client = null;
 let importing = false;
-let job = { state: 'idle', url: '', title: '', page: 0, total: 0, message: '', error: '', startedAt: 0, finishedAt: 0 };
+let job = { state: 'idle', mode: '', url: '', title: '', page: 0, total: 0, pagesTotal: 0, processed: 0, downloaded: 0, skipped: 0, failed: 0, message: '', error: '', startedAt: 0, finishedAt: 0 };
 
 function jsonError(message, status = 400, code = 'TG_ERROR') {
   const err = new Error(message);
@@ -166,20 +166,83 @@ function pageFiles(row) {
   return fs.readdirSync(row.dir).filter(function(name) { return /^(\d+)\.(?:jpe?g|png|webp|gif)$/i.test(name); }).sort();
 }
 
-async function runImport(rawUrl) {
-  importing = true;
-  job = { state: 'running', url: rawUrl, title: '', page: 0, total: 0, message: '连接 Telegram…', error: '', startedAt: Date.now(), finishedAt: 0 };
+function isTelegramPostLink(link) {
+  try {
+    const u = new URL(link);
+    if (!/^(?:t\.me|telegram\.me)$/i.test(u.hostname)) return false;
+    const parts = u.pathname.split('/').filter(Boolean);
+    if (parts[0] === 's') parts.shift();
+    if (parts[0] === 'c') {
+      return parts.length >= 3 && /^\d+$/.test(parts[1]) && /^\d+$/.test(parts[2]);
+    }
+    if (!parts[0] || parts[0].startsWith('+')) return false;
+    return parts.length >= 2 && /^\d+$/.test(parts[1]);
+  } catch (e) { return false; }
+}
+
+function extractTelegramLinks(message) {
+  const found = [];
+  const seen = new Set();
+  function push(raw) {
+    let link = String(raw || '').trim().replace(/[),.;!?，。；、）】]+$/u, '').replace(/\/+$/, '');
+    if (!isTelegramPostLink(link)) return;
+    if (seen.has(link)) return;
+    seen.add(link);
+    found.push(link);
+  }
+  const text = String((message && message.message) || '');
+  const matches = text.match(/https?:\/\/(?:t\.me|telegram\.me)\/[^\s<>"']+/gi) || [];
+  matches.forEach(push);
+  for (const entity of ((message && message.entities) || [])) {
+    if (entity && typeof entity.url === 'string') push(entity.url);
+  }
+  return found;
+}
+
+async function scanSavedLinks(onProgress) {
+  const tgClient = await getClient();
+  const links = [];
+  const seen = new Set();
+  const done = new Set(db.prepare("SELECT source_url FROM tg_books WHERE status = 'done'").all().map(function(r) { return String(r.source_url || ''); }));
+  let offsetId = 0;
+  let read = 0;
+  while (read < 5000) {
+    const params = { limit: 100 };
+    if (offsetId) params.offsetId = offsetId;
+    const messages = await tgClient.getMessages('me', params);
+    if (!messages || !messages.length) break;
+    for (const message of messages) {
+      for (const link of extractTelegramLinks(message)) {
+        if (done.has(link) || seen.has(link)) continue;
+        seen.add(link);
+        links.push(link);
+      }
+    }
+    read += messages.length;
+    if (onProgress) onProgress(read, links.length);
+    if (messages.length < 100) break;
+    offsetId = messages[messages.length - 1].id;
+    if (!offsetId) break;
+  }
+  return links;
+}
+
+async function downloadOneLink(rawUrl, progress) {
   let rowId = null;
   try {
     const parsed = parseTelegramLink(rawUrl);
-    const existing = db.prepare('SELECT id FROM tg_books WHERE source_url = ?').get(String(rawUrl).trim());
-    if (existing) throw jsonError('这个 Telegram 链接已经下载过', 409, 'TG_DUPLICATE');
+    const existing = db.prepare('SELECT id, status, dir, cover_file FROM tg_books WHERE source_url = ?').get(String(rawUrl).trim());
+    if (existing) {
+      if (existing.status === 'done') throw jsonError('这个 Telegram 链接已经下载过', 409, 'TG_DUPLICATE');
+      if (existing.dir) { try { fs.rmSync(existing.dir, { recursive: true, force: true }); } catch (e) {} }
+      if (existing.cover_file) { try { fs.rmSync(existing.cover_file, { force: true }); } catch (e) {} }
+      db.prepare('DELETE FROM tg_books WHERE id = ?').run(existing.id);
+    }
     const tgClient = await getClient();
-    job.message = '读取帖子…';
+    if (progress) progress({ message: '读取帖子…' });
     const post = await fetchPostMedia(tgClient, parsed);
     const title = (captionOf(post.anchor) || captionOf(post.media[0]) || ('Telegram ' + (parsed.username || parsed.chatId) + ' #' + parsed.messageId)).replace(/\s+/g, ' ').slice(0, 500);
-    job.title = title;
-    job.total = post.media.length;
+    if (progress) progress({ title: title, total: post.media.length, pagesTotal: post.media.length });
     const now = Date.now();
     const insert = db.prepare(`INSERT INTO tg_books (source_url, username, chat_id, message_id, title, caption, page_count, dir, status, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, 0, '', 'downloading', ?, ?)`);
@@ -190,8 +253,7 @@ async function runImport(rawUrl) {
     fs.mkdirSync(bookDir, { recursive: true });
     db.prepare('UPDATE tg_books SET dir = ?, updated_at = ? WHERE id = ?').run(bookDir, Date.now(), rowId);
     for (let i = 0; i < post.media.length; i++) {
-      job.page = i + 1;
-      job.message = '下载图片 ' + (i + 1) + ' / ' + post.media.length;
+      if (progress) progress({ page: i + 1, message: '下载图片 ' + (i + 1) + ' / ' + post.media.length });
       const message = post.media[i];
       const file = path.join(bookDir, String(i + 1).padStart(3, '0') + imageExt(message));
       await tgClient.downloadMedia(message, { outputFile: file });
@@ -204,20 +266,86 @@ async function runImport(rawUrl) {
     fs.copyFileSync(coverSource, coverTarget);
     db.prepare('UPDATE tg_books SET page_count = ?, cover_file = ?, status = ?, error = NULL, updated_at = ? WHERE id = ?')
       .run(files.length, coverTarget, 'done', Date.now(), rowId);
-    job.state = 'done';
-    job.message = '下载完成';
-    job.finishedAt = Date.now();
+    return { id: rowId, title: title, count: files.length };
   } catch (err) {
     if (rowId) {
       try { db.prepare('UPDATE tg_books SET status = ?, error = ?, updated_at = ? WHERE id = ?').run('error', String(err.message || err), Date.now(), rowId); } catch (e) {}
     }
-    job.state = 'error';
-    job.error = String(err.message || err);
-    job.message = job.error;
-    job.finishedAt = Date.now();
-  } finally {
-    importing = false;
+    throw err;
   }
+}
+
+function isExpectedScanSkip(err) {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const message = String(err.message || '');
+  if (code === 'TG_DUPLICATE') return true;
+  if (['TG_NO_IMAGES', 'TG_MESSAGE_NOT_FOUND', 'TG_BAD_LINK', 'TG_INVITE'].includes(code)) return true;
+  return /No user has|username is not valid|USERNAME_NOT_OCCUPIED|USERNAME_INVALID|CHANNEL_PRIVATE|CHAT_ADMIN_REQUIRED|PEER_ID_INVALID|message not found/i.test(message);
+}
+
+function startBatch(urls, scanMode) {
+  importing = true;
+  job = {
+    state: 'running', mode: scanMode ? 'scan' : 'import', url: '', title: '',
+    page: 0, total: urls.length, pagesTotal: 0, processed: 0, downloaded: 0,
+    skipped: 0, failed: 0,
+    message: scanMode ? '扫描已保存的消息…' : '连接 Telegram…',
+    error: '', startedAt: Date.now(), finishedAt: 0,
+  };
+  (async function() {
+    try {
+      let links = urls.slice();
+      if (scanMode) {
+        links = await scanSavedLinks(function(read, found) {
+          job.message = '扫描收藏：已读 ' + read + ' 条，发现 ' + found + ' 个链接…';
+        });
+        job.total = links.length;
+      }
+      if (!links.length) {
+        job.state = 'done';
+        job.message = scanMode ? '收藏里没有新的 Telegram 链接' : '没有可下载的链接';
+        job.finishedAt = Date.now();
+        return;
+      }
+      for (let i = 0; i < links.length; i++) {
+        job.url = links[i];
+        job.message = '处理 ' + (i + 1) + ' / ' + links.length;
+        try {
+          const result = await downloadOneLink(links[i], function(p) {
+            if (p.message) job.message = p.message;
+            if (p.title) job.title = p.title;
+            if (p.page != null) job.page = p.page;
+            if (p.pagesTotal != null) job.pagesTotal = p.pagesTotal;
+          });
+          job.downloaded++;
+          job.title = result.title;
+          job.pagesTotal = result.count;
+        } catch (err) {
+          if (scanMode && isExpectedScanSkip(err)) job.skipped++;
+          else { job.failed++; job.error = String(err.message || err); }
+        }
+        job.processed = i + 1;
+      }
+      job.state = job.downloaded ? 'done' : (job.skipped && !job.failed ? 'done' : 'error');
+      job.message = job.state === 'done'
+        ? '完成：下载 ' + job.downloaded + ' 个，跳过 ' + job.skipped + ' 个' + (job.failed ? '，失败 ' + job.failed + ' 个' : '')
+        : '下载失败：' + (job.error || '没有可用链接');
+      job.finishedAt = Date.now();
+    } catch (err) {
+      job.state = 'error';
+      job.error = String(err.message || err);
+      job.message = job.error;
+      job.finishedAt = Date.now();
+    } finally {
+      importing = false;
+    }
+  })();
+  return job;
+}
+
+function runImport(rawUrl) {
+  return startBatch([rawUrl], false);
 }
 
 function readBody(req) {
@@ -268,6 +396,11 @@ async function handle(req, res, url) {
       const link = String(body.url || '').trim();
       if (!link) throw jsonError('请填写 Telegram 帖子链接', 400, 'TG_BAD_LINK');
       runImport(link);
+      return sendJson(res, 202, { ok: true, job: job });
+    }
+    if (req.method === 'POST' && p === '/api/telegram/scan-saved') {
+      if (importing) throw jsonError('已有 Telegram 下载任务进行中', 409, 'TG_BUSY');
+      startBatch([], true);
       return sendJson(res, 202, { ok: true, job: job });
     }
     let m = p.match(/^\/api\/telegram\/books\/(\d+)$/);

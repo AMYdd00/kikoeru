@@ -3427,7 +3427,7 @@ var seekOpts = [5,10,15,30,60];
     if (!job || job.state === 'idle') { bar.classList.remove('show'); bar.textContent = ''; return; }
     bar.classList.add('show');
     if (job.state === 'running') bar.textContent = job.message || '正在下载…';
-    else if (job.state === 'done') bar.textContent = '下载完成：' + (job.title || '');
+    else if (job.state === 'done') bar.textContent = job.message || ('下载完成：' + (job.title || ''));
     else bar.textContent = '下载失败：' + (job.error || job.message || '未知错误');
   }
 
@@ -3438,6 +3438,11 @@ var seekOpts = [5,10,15,30,60];
     telegramApi('/status').then(function(status) {
       renderTelegramStatus(status);
       var state = status.job ? status.job.state : 'idle';
+      var busy = !!status.importing;
+      var importBtn = document.getElementById('tgImportBtn');
+      var scanBtn = document.getElementById('tgScanBtn');
+      if (importBtn) importBtn.disabled = busy;
+      if (scanBtn) scanBtn.disabled = busy;
       if (state === 'running') tgPollTimer = setTimeout(telegramPoll, 1000);
       else if (state === 'done' && tgLastState !== 'done') loadTelegramBooks();
       tgLastState = state;
@@ -3460,12 +3465,27 @@ var seekOpts = [5,10,15,30,60];
     });
   };
 
+  self.telegramScanSaved = function() {
+    var btn = document.getElementById('tgScanBtn');
+    if (btn) btn.disabled = true;
+    telegramApi('/scan-saved', { method: 'POST', body: {} }).then(function(data) {
+      tgLastState = 'running';
+      renderTelegramStatus({ loggedIn: true, importing: true, job: data.job || { state: 'running', message: '扫描收藏中…' } });
+      telegramPoll();
+    }).catch(function(err) {
+      if (btn) btn.disabled = false;
+      toast(err.message || '扫描收藏失败', 'error');
+    });
+  };
+
   async function showTelegramPage() {
     $('#pageTitle').textContent = 'TG本子';
     var content = document.getElementById('content');
     content.innerHTML = '<div class="books-page tg-page fade-in">' +
       '<div class="books-head"><div class="books-title-row"><h1>TG 本子</h1></div></div>' +
-      '<div class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="粘贴 Telegram 帖子链接，例如 https://t.me/channel/123"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button></div>' +
+      '<div class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="粘贴 Telegram 帖子链接，例如 https://t.me/channel/123"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button>' +
+      '<button id="tgScanBtn" class="tg-scan-btn" onclick="window.app.telegramScanSaved()">扫描收藏</button></div>' +
+      '<div class="books-hint tg-scan-note">「扫描收藏」会读取 Telegram 的已保存消息，只提取其中的 t.me 帖子链接并下载；不会删除或修改消息。</div>' +
       '<div id="tgHint" class="books-hint"></div>' +
       '<div id="tgStatus" class="books-sync-bar"></div>' +
       '<div class="books-grid" id="tgBooksGrid"><div class="books-empty">加载中…</div></div>' +
