@@ -4085,7 +4085,10 @@ var seekOpts = [5,10,15,30,60];
     try {
       var data = await telegramApi('/books');
       if (!document.getElementById('tgBooksGrid')) return;
-      var books = data.books || [];
+      // Only completed, readable books belong in the TG bookshelf. Failed and
+      // in-progress rows have no cover/pages and stay visible only as scan
+      // progress, not as empty cards in the grid.
+      var books = (data.books || []).filter(function(book) { return !!book.readable; });
       var state = { cards: [] };
       bookMasonryStates.set(grid, state);
       state.cards = books.map(telegramCardElement);

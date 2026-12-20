@@ -178,7 +178,7 @@ async function fetchPostMedia(tgClient, parsed) {
   return { anchor, media };
 }
 function listBooks(owner) {
-  return db.prepare("SELECT id, source_url, username, chat_id, message_id, title, page_count, status, error, source_date, created_at FROM tg_books WHERE owner = ? ORDER BY COALESCE(NULLIF(source_date, 0), created_at) DESC, id DESC").all(owner).map(function(row) {
+  return db.prepare("SELECT id, source_url, username, chat_id, message_id, title, page_count, status, error, source_date, created_at FROM tg_books WHERE owner = ? AND status = 'done' AND page_count > 0 ORDER BY COALESCE(NULLIF(source_date, 0), created_at) DESC, id DESC").all(owner).map(function(row) {
     return {
       id: row.id, source_url: row.source_url, username: row.username, chat_id: row.chat_id,
       message_id: row.message_id, title: row.title || ('Telegram #' + row.id),
