@@ -59,7 +59,7 @@ var allWorks = [];
   }
 
   function zhRequest(texts) {
-    return fetch(zhEndpoint(), {
+    return fetch(withHelperToken(zhEndpoint()), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ texts: texts })
@@ -101,7 +101,7 @@ var allWorks = [];
       bases.push(base);
     });
     for (var i = 0; i < bases.length; i += 80) {
-      fetch(translateEndpoint() + '/api/zh/prefetch', {
+      fetch(withHelperToken(translateEndpoint() + '/api/zh/prefetch'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ texts: bases.slice(i, i + 80) })
@@ -123,7 +123,7 @@ var allWorks = [];
     texts.sort(function(a, b) { return (zhPriority.get(b) || 0) - (zhPriority.get(a) || 0); });
     for (var i = 0; i < texts.length; i += 80) {
       var chunk = texts.slice(i, i + 80);
-      fetch(translateEndpoint() + '/api/zh/prefetch', {
+      fetch(withHelperToken(translateEndpoint() + '/api/zh/prefetch'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ texts: chunk }),
@@ -526,7 +526,7 @@ var allWorks = [];
         zhSubtitlePrefetchCursor = Math.max(0, lyricActiveIndex);
         prefetchSubtitleWindow(zhSubtitlePrefetchCursor);
       }
-      fetch(translateEndpoint() + '/api/zh/status').then(function(r) { return r.json(); }).then(function(s) {
+      fetch(withHelperToken(translateEndpoint() + '/api/zh/status')).then(function(r) { return r.json(); }).then(function(s) {
         if (!s.ready) toast('LM Studio 的 Gemma 模型尚未就绪', 'error');
       }).catch(function() {});
       toast('已开启全面汉化');
@@ -1661,10 +1661,7 @@ self.setCols = function(n) {
   } catch (e) { translateBubblePos = null; }
 
   function translateEndpoint() {
-    var saved = localStorage.getItem('kikoeru-translate-endpoint');
-    if (saved) return saved.replace(/\/+$/, '');
-    var host = location.hostname || '127.0.0.1';
-    return location.protocol + '//' + host + ':28900';
+    return '/api/helper';
   }
 
   function translateEls() {
@@ -2063,7 +2060,7 @@ self.setCols = function(n) {
     var endpoint = translateEndpoint();
     var failures = 0;
     function tick() {
-      fetch(endpoint + '/api/translate/status?clientId=' + encodeURIComponent(translateClientId), { cache: 'no-store' }).then(function(res) {
+      fetch(withHelperToken(endpoint + '/api/translate/status?clientId=' + encodeURIComponent(translateClientId)), { cache: 'no-store' }).then(function(res) {
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.json();
       }).then(function(job) {
@@ -2096,7 +2093,7 @@ self.setCols = function(n) {
   self.checkTranslateStatus = function() {
     if (translateJobRunning) return;
     var endpoint = translateEndpoint();
-    fetch(endpoint + '/api/translate/status?clientId=' + encodeURIComponent(translateClientId), { cache: 'no-store' }).then(function(res) {
+    fetch(withHelperToken(endpoint + '/api/translate/status?clientId=' + encodeURIComponent(translateClientId)), { cache: 'no-store' }).then(function(res) {
       if (!res.ok) throw new Error('HTTP ' + res.status);
       return res.json();
     }).then(function(job) {
@@ -2152,7 +2149,7 @@ self.setCols = function(n) {
     var endpoint = translateEndpoint();
     try {
       var folders = String(subpath || '').split('/').filter(Boolean).map(decodePathPart);
-      var res = await fetch(endpoint + '/api/translate', {
+      var res = await fetch(withHelperToken(endpoint + '/api/translate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ workId: Number(workId), folders: folders, clientId: translateClientId }),
@@ -2806,8 +2803,14 @@ var seekOpts = [5,10,15,30,60];
   var bookReaderState = null;
   var bookReaderDragged = false;
 
+  function withHelperToken(url) {
+    var token = API.getToken();
+    if (!token) return url;
+    return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(token);
+  }
+
   function booksEndpoint(path) {
-    return translateEndpoint() + '/api/books' + (path || '');
+    return '/api/helper-books' + (path || '');
   }
 
   var bookMasonryStates = new WeakMap();
@@ -2946,7 +2949,12 @@ var seekOpts = [5,10,15,30,60];
     options = options || {};
     return fetch(booksEndpoint(path), {
       method: options.method || 'GET',
-      headers: { 'Content-Type': 'application/json' },
+      headers: (function() {
+        var h = { 'Content-Type': 'application/json' };
+        var token = API.getToken();
+        if (token) h.Authorization = 'Bearer ' + token;
+        return h;
+      })(),
       body: options.body ? JSON.stringify(options.body) : undefined,
       cache: 'no-store',
     }).then(function(res) {
@@ -2989,7 +2997,7 @@ var seekOpts = [5,10,15,30,60];
 
   function booksCardHtml(book) {
     return '<article class="book-card" data-book-id="' + Number(book.id) + '" onclick="window.app.navigate(\'/books/' + Number(book.id) + '\')">' +
-      '<div class="book-cover"><img loading="eager" decoding="async" src="' + esc(booksEndpoint('/' + book.id + '/cover')) + '" alt=""></div>' +
+      '<div class="book-cover"><img loading="eager" decoding="async" src="' + esc(withHelperToken(booksEndpoint('/' + book.id + '/cover'))) + '" alt=""></div>' +
       '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('#' + book.id)) + '</h3>' +
       '<div class="book-card-meta">' + (book.pages || 0) + ' 页' +
       (book.favorite_rank ? ' · #' + book.favorite_rank : '') + '</div></div></article>';
@@ -3049,7 +3057,7 @@ var seekOpts = [5,10,15,30,60];
       if (!append) state.cards = [];
       books.forEach(function(book) { state.cards.push(bookCardElement(book)); });
       if (!state.cards.length) {
-        grid.innerHTML = '<div class="books-empty">还没有本子。点击「同步收藏」开始。</div>';
+        grid.innerHTML = '<div class="books-empty">' + (currentUser.group === 'administrator' ? '还没有本子。点击「同步收藏」开始。' : '这个账号还没有本子。') + '</div>';
       } else {
         await renderBookMasonry(grid);
       }
@@ -3168,10 +3176,11 @@ var seekOpts = [5,10,15,30,60];
     var content = document.getElementById('content');
     var restore = booksLastView;
     booksLastView = null;
+    var isAdmin = currentUser.group === 'administrator';
     content.innerHTML = '<div class="books-page fade-in">' +
       '<div class="books-head"><div class="books-title-row"><h1>我的本子</h1>' +
-      '<div class="books-head-actions"><button class="btn-primary" id="booksSyncBtn" onclick="window.app.booksSync()">同步收藏</button>' +
-      '<button class="books-settings-icon" onclick="window.app.booksToggleSettings()" title="设置" aria-label="设置"><span class="material-symbols-rounded">settings</span></button></div></div>' +
+      '<div class="books-head-actions">' + (isAdmin ? '<button class="btn-primary" id="booksSyncBtn" onclick="window.app.booksSync()">同步收藏</button>' +
+      '<button class="books-settings-icon" onclick="window.app.booksToggleSettings()" title="设置" aria-label="设置"><span class="material-symbols-rounded">settings</span></button>' : '') + '</div></div>' +
       '<span class="books-count-inline"><span id="booksCount">0 本</span> · 收藏顺序</span></div>' +
       '<div id="booksSyncBar" class="books-sync-bar"></div>' +
       '<div id="booksSettingsPanel" class="books-settings hidden">' +
@@ -3210,10 +3219,12 @@ var seekOpts = [5,10,15,30,60];
       requestAnimationFrame(applyBooksRestore);
       setTimeout(applyBooksRestore, 300);
     }
-    booksApi('/sync/status').then(function(s) {
-      renderBooksSync(s);
-      if (s.state === 'running') booksState.syncTimer = setTimeout(booksPollSync, 1000);
-    }).catch(function() {});
+    if (isAdmin) {
+      booksApi('/sync/status').then(function(s) {
+        renderBooksSync(s);
+        if (s.state === 'running') booksState.syncTimer = setTimeout(booksPollSync, 1000);
+      }).catch(function() {});
+    }
   }
 
   async function showBookDetailPage(id) {
@@ -3223,13 +3234,13 @@ var seekOpts = [5,10,15,30,60];
     try {
       var book = await booksApi('/' + id);
       var tagSections = bookTagSectionsHtml(book.tags);
-      var coverUrl = booksEndpoint('/' + book.id + '/cover');
+      var coverUrl = withHelperToken(booksEndpoint('/' + book.id + '/cover'));
       var previewHtml = '';
       if (book.readable) {
         var thumbs = '';
         for (var pi = 1; pi <= book.pages; pi++) {
           thumbs += '<button class="book-preview-item" onclick="window.app.booksOpenReader(' + Number(book.id) + ',' + pi + ')">' +
-            '<img loading="eager" src="' + esc(booksEndpoint('/' + book.id + '/page/' + pi)) + '" alt="第 ' + pi + ' 页"></button>';
+            '<img loading="eager" src="' + esc(withHelperToken(booksEndpoint('/' + book.id + '/page/' + pi))) + '" alt="第 ' + pi + ' 页"></button>';
         }
         previewHtml = '<div class="book-preview"><div class="book-preview-head"><h2>预览</h2><span>' + (book.pages || 0) + ' 页</span></div>' +
           '<div class="books-grid book-preview-grid" id="bookPreviewGrid">' + thumbs + '</div></div>';
@@ -3260,9 +3271,10 @@ var seekOpts = [5,10,15,30,60];
     var counter = document.getElementById('bookReaderCounter');
     if (!img) return;
     var pageNumber = bookReaderState.index + 1;
-    img.src = bookReaderState.imageBase ?
+    var pageUrl = bookReaderState.imageBase ?
       bookReaderState.imageBase + pageNumber :
       booksEndpoint('/' + bookReaderState.id + '/page/' + pageNumber);
+    img.src = withHelperToken(pageUrl);
     if (counter) counter.textContent = pageNumber + ' / ' + bookReaderState.pages;
     var prev = document.getElementById('bookReaderPrev');
     var next = document.getElementById('bookReaderNext');
@@ -3273,9 +3285,10 @@ var seekOpts = [5,10,15,30,60];
     if (bookReaderState.index + 1 < bookReaderState.pages) {
       var preload = new Image();
       var preloadNumber = bookReaderState.index + 2;
-      preload.src = bookReaderState.imageBase ?
+      var preloadUrl = bookReaderState.imageBase ?
         bookReaderState.imageBase + preloadNumber :
         booksEndpoint('/' + bookReaderState.id + '/page/' + preloadNumber);
+      preload.src = withHelperToken(preloadUrl);
     }
   }
 
@@ -3371,14 +3384,19 @@ var seekOpts = [5,10,15,30,60];
   var tgLastState = 'idle';
 
   function telegramEndpoint(path) {
-    return translateEndpoint() + '/api/telegram' + (path || '');
+    return '/api/helper-telegram' + (path || '');
   }
 
   function telegramApi(path, options) {
     options = options || {};
     return fetch(telegramEndpoint(path), {
       method: options.method || 'GET',
-      headers: { 'Content-Type': 'application/json' },
+      headers: (function() {
+        var h = { 'Content-Type': 'application/json' };
+        var token = API.getToken();
+        if (token) h.Authorization = 'Bearer ' + token;
+        return h;
+      })(),
       body: options.body ? JSON.stringify(options.body) : undefined,
       cache: 'no-store',
     }).then(function(res) {
@@ -3391,7 +3409,7 @@ var seekOpts = [5,10,15,30,60];
 
   function telegramCardHtml(book) {
     return '<article class="book-card" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '\')">' +
-      '<div class="book-cover"><img loading="eager" src="' + esc(telegramEndpoint('/books/' + book.id + '/cover')) + '" alt=""></div>' +
+      '<div class="book-cover"><img loading="eager" src="' + esc(withHelperToken(telegramEndpoint('/books/' + book.id + '/cover'))) + '" alt=""></div>' +
       '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('Telegram #' + book.id)) + '</h3>' +
       '<div class="book-card-meta">' + (book.pages || 0) + ' 页 · Telegram</div></div></article>';
   }
@@ -3416,7 +3434,7 @@ var seekOpts = [5,10,15,30,60];
       bookMasonryStates.set(grid, state);
       state.cards = books.map(telegramCardElement);
       if (!books.length) {
-        grid.innerHTML = '<div class="books-empty">还没有 Telegram 本子。粘贴上面的帖子链接开始下载。</div>';
+        grid.innerHTML = '<div class="books-empty">' + (currentUser.group === 'administrator' ? '还没有 Telegram 本子。粘贴上面的帖子链接开始下载。' : '这个账号还没有 Telegram 本子。') + '</div>';
       } else {
         await renderBookMasonry(grid);
       }
@@ -3517,11 +3535,12 @@ var seekOpts = [5,10,15,30,60];
   async function showTelegramPage() {
     $('#pageTitle').textContent = 'TG本子';
     var content = document.getElementById('content');
+    var isAdmin = currentUser.group === 'administrator';
     content.innerHTML = '<div class="books-page tg-page fade-in">' +
       '<div class="books-head"><div class="books-title-row"><h1>TG 本子</h1></div></div>' +
-      '<div class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="粘贴 t.me 帖子链接或 telegra.ph 本子预览链接"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button>' +
+      (isAdmin ? '<div class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="粘贴 t.me 帖子链接或 telegra.ph 本子预览链接"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button>' +
       '<button id="tgScanBtn" class="tg-scan-btn" onclick="window.app.telegramScanSaved()">扫描收藏</button></div>' +
-      '<div class="books-hint tg-scan-note">「扫描收藏」会读取 Telegram 的已保存消息，提取其中的 Telegraph 本子预览链接；不会下载视频预览封面，也不会删除或修改消息。</div>' +
+      '<div class="books-hint tg-scan-note">「扫描收藏」会读取 Telegram 的已保存消息，提取其中的 Telegraph 本子预览链接；不会下载视频预览封面，也不会删除或修改消息。</div>' : '') +
       '<div id="tgHint" class="books-hint"></div>' +
       '<div id="tgStatus" class="books-sync-bar"></div>' +
       '<div id="tgProgress" class="tg-progress"><div id="tgProgressFill" class="tg-progress-fill"></div></div>' +
@@ -3531,11 +3550,13 @@ var seekOpts = [5,10,15,30,60];
     var input = document.getElementById('tgLinkInput');
     if (input) input.addEventListener('keydown', function(e) { if (e.key === 'Enter') self.telegramImport(); });
     await loadTelegramBooks();
-    telegramApi('/status').then(function(status) {
-      renderTelegramStatus(status);
-      if (status.job && status.job.state === 'running') { tgLastState = 'running'; tgPollTimer = setTimeout(telegramPoll, 1000); }
-      else { tgLastState = status.job ? status.job.state : 'idle'; }
-    }).catch(function() {});
+    if (isAdmin) {
+      telegramApi('/status').then(function(status) {
+        renderTelegramStatus(status);
+        if (status.job && status.job.state === 'running') { tgLastState = 'running'; tgPollTimer = setTimeout(telegramPoll, 1000); }
+        else { tgLastState = status.job ? status.job.state : 'idle'; }
+      }).catch(function() {});
+    }
   }
 
   async function showTelegramDetailPage(id) {
@@ -3544,12 +3565,12 @@ var seekOpts = [5,10,15,30,60];
     content.innerHTML = '<div class="loading">加载 Telegram 本子…</div>';
     try {
       var book = await telegramApi('/books/' + id);
-      var coverUrl = telegramEndpoint('/books/' + book.id + '/cover');
+      var coverUrl = withHelperToken(telegramEndpoint('/books/' + book.id + '/cover'));
       var previews = '';
       if (book.readable) {
         for (var i = 1; i <= book.pages; i++) {
           previews += '<button class="book-preview-item" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '/read?page=' + i + '\')">' +
-            '<img loading="eager" src="' + esc(telegramEndpoint('/books/' + book.id + '/page/' + i)) + '" alt="第 ' + i + ' 页"></button>';
+            '<img loading="eager" src="' + esc(withHelperToken(telegramEndpoint('/books/' + book.id + '/page/' + i))) + '" alt="第 ' + i + ' 页"></button>';
         }
         previews = '<div class="book-preview"><div class="book-preview-head"><h2>预览</h2><span>' + book.pages + ' 页</span></div><div class="books-grid book-preview-grid" id="tgPreviewGrid">' + previews + '</div></div>';
       }

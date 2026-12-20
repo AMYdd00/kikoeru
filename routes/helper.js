@@ -1,0 +1,60 @@
+// Same-origin proxy to the local translate-helper books APIs.
+// Kikoeru's JWT is verified by api.js before this router; the signed-in
+// username is passed to the helper so each account only sees its own books.
+const express = require('express');
+const http = require('http');
+
+const router = express.Router();
+
+function proxyToHelper(helperBasePath) {
+  return function(req, res) {
+    if (!req.user || !req.user.name) {
+      return res.status(401).json({ error: '需要登录' });
+    }
+    const secret = String(process.env.HELPER_PROXY_SECRET || '');
+    if (!secret) return res.status(503).json({ error: '本子代理尚未配置' });
+
+    let suffix = req.url || '/';
+    if (suffix === '/') suffix = '';
+    else if (suffix.startsWith('/?')) suffix = '?' + suffix.slice(2);
+    if (suffix.length > 1 && suffix.endsWith('/')) suffix = suffix.slice(0, -1);
+    const target = new URL('http://host.docker.internal:28900' + helperBasePath + suffix);
+    target.searchParams.delete('token');
+
+    const headers = Object.assign({}, req.headers);
+    delete headers.authorization;
+    delete headers.host;
+    delete headers['content-length'];
+    headers.host = 'host.docker.internal:28900';
+    headers['x-kikoeru-user'] = encodeURIComponent(String(req.user.name));
+    headers['x-kikoeru-group'] = encodeURIComponent(String(req.user.group || ''));
+    headers['x-kikoeru-proxy-secret'] = secret;
+
+    let payload = null;
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      payload = JSON.stringify(req.body == null ? {} : req.body);
+      headers['content-type'] = 'application/json';
+      headers['content-length'] = Buffer.byteLength(payload);
+    }
+
+    const upstream = http.request(target, { method: req.method, headers: headers }, function(upRes) {
+      res.writeHead(upRes.statusCode || 502, upRes.headers);
+      upRes.pipe(res);
+    });
+    upstream.on('error', function(err) {
+      console.error(new Date().toJSON(), 'helper proxy error:', err.message);
+      if (!res.headersSent) res.status(502).json({ error: '本子服务暂时不可用' });
+      else res.destroy();
+    });
+    if (payload) upstream.write(payload);
+    upstream.end();
+  };
+}
+
+router.use('/helper-books', proxyToHelper('/api/books'));
+router.use('/helper-telegram', proxyToHelper('/api/telegram'));
+// Translation / zh-cache helper APIs also need the same-origin authenticated path
+// when Kikoeru is accessed through a reverse proxy or Tailscale Funnel.
+router.use('/helper', proxyToHelper(''));
+
+module.exports = router;

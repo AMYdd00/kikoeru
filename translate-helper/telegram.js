@@ -28,6 +28,7 @@ db.exec('PRAGMA journal_mode = WAL;');
 db.exec(`
   CREATE TABLE IF NOT EXISTS tg_books (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner TEXT NOT NULL DEFAULT 'admin',
     source_url TEXT UNIQUE,
     username TEXT,
     chat_id TEXT,
@@ -49,6 +50,22 @@ db.exec(`
   if (!columns.some(function(c) { return c.name === 'source_date'; })) {
     db.exec('ALTER TABLE tg_books ADD COLUMN source_date INTEGER DEFAULT 0');
   }
+  if (!columns.some(function(c) { return c.name === 'owner'; })) {
+    db.exec("ALTER TABLE tg_books ADD COLUMN owner TEXT NOT NULL DEFAULT 'admin'");
+  }
+}
+
+const proxySecret = String(appConfig.helperProxySecret || '');
+function requestContext(req) {
+  if (!proxySecret || String(req.headers['x-kikoeru-proxy-secret'] || '') !== proxySecret) {
+    throw jsonError('未授权的 Telegram 本子接口请求', 401, 'TG_UNAUTHORIZED');
+  }
+  let owner = String(req.headers['x-kikoeru-user'] || '');
+  try { owner = decodeURIComponent(owner); } catch (e) {}
+  owner = owner.trim();
+  if (!owner) throw jsonError('缺少用户身份', 401, 'TG_NO_USER');
+  const group = String(req.headers['x-kikoeru-group'] || '');
+  return { owner: owner, admin: group === 'administrator' };
 }
 
 let client = null;
@@ -158,8 +175,8 @@ async function fetchPostMedia(tgClient, parsed) {
   if (!media.length) throw jsonError('该帖子没有可下载的图片/相册', 400, 'TG_NO_IMAGES');
   return { anchor, media };
 }
-function listBooks() {
-  return db.prepare("SELECT id, source_url, username, chat_id, message_id, title, page_count, status, error, source_date, created_at FROM tg_books ORDER BY COALESCE(NULLIF(source_date, 0), created_at) DESC, id DESC").all().map(function(row) {
+function listBooks(owner) {
+  return db.prepare("SELECT id, source_url, username, chat_id, message_id, title, page_count, status, error, source_date, created_at FROM tg_books WHERE owner = ? ORDER BY COALESCE(NULLIF(source_date, 0), created_at) DESC, id DESC").all(owner).map(function(row) {
     return {
       id: row.id, source_url: row.source_url, username: row.username, chat_id: row.chat_id,
       message_id: row.message_id, title: row.title || ('Telegram #' + row.id),
@@ -169,8 +186,8 @@ function listBooks() {
     };
   });
 }
-function findBook(id) {
-  return db.prepare('SELECT * FROM tg_books WHERE id = ?').get(Number(id));
+function findBook(id, owner) {
+  return db.prepare('SELECT * FROM tg_books WHERE id = ? AND owner = ?').get(Number(id), owner);
 }
 function pageFiles(row) {
   if (!row || !row.dir || !fs.existsSync(row.dir)) return [];
@@ -260,8 +277,9 @@ async function fetchTelegraphBook(url) {
 
 async function downloadTelegraphBook(rawUrl, progress, meta) {
   let rowId = null;
+  const owner = String((meta && meta.owner) || 'admin');
   try {
-    const existing = db.prepare('SELECT id, status, dir, cover_file FROM tg_books WHERE source_url = ?').get(String(rawUrl).trim());
+    const existing = db.prepare('SELECT id, status, dir, cover_file FROM tg_books WHERE source_url = ? AND owner = ?').get(String(rawUrl).trim(), owner);
     if (existing) {
       if (existing.status === 'done') throw jsonError('这个 Telegraph 链接已经下载过', 409, 'TG_DUPLICATE');
       if (existing.dir) { try { fs.rmSync(existing.dir, { recursive: true, force: true }); } catch (e) {} }
@@ -275,8 +293,8 @@ async function downloadTelegraphBook(rawUrl, progress, meta) {
     const now = Date.now();
     const sourceDate = Number(meta && meta.sourceDate) || 0;
     const sourceMessageId = Number(meta && meta.sourceMessageId) || 0;
-    const info = db.prepare(`INSERT INTO tg_books (source_url, username, chat_id, message_id, title, caption, page_count, dir, status, created_at, updated_at, source_date)
-      VALUES (?, 'telegraph', '', ?, ?, '', 0, '', 'downloading', ?, ?, ?)`).run(String(rawUrl).trim(), sourceMessageId, title, now, now, sourceDate);
+    const info = db.prepare(`INSERT INTO tg_books (source_url, owner, username, chat_id, message_id, title, caption, page_count, dir, status, created_at, updated_at, source_date)
+      VALUES (?, ?, 'telegraph', '', ?, ?, '', 0, '', 'downloading', ?, ?, ?)`).run(String(rawUrl).trim(), owner, sourceMessageId, title, now, now, sourceDate);
     rowId = Number(info.lastInsertRowid);
     const bookDir = path.join(root, String(rowId));
     fs.mkdirSync(bookDir, { recursive: true });
@@ -335,11 +353,11 @@ function extractTelegramLinks(message) {
   return found;
 }
 
-async function scanSavedLinks(onProgress) {
+async function scanSavedLinks(onProgress, owner) {
   const tgClient = await getClient();
   const entries = [];
   const seen = new Set();
-  const done = new Set(db.prepare("SELECT source_url FROM tg_books WHERE status = 'done'").all().map(function(r) { return String(r.source_url || ''); }));
+  const done = new Set(db.prepare("SELECT source_url FROM tg_books WHERE status = 'done' AND owner = ?").all(owner).map(function(r) { return String(r.source_url || ''); }));
   let offsetId = 0;
   let read = 0;
   while (read < 5000) {
@@ -354,7 +372,7 @@ async function scanSavedLinks(onProgress) {
       for (const link of extractTelegraphLinks(message)) {
         if (done.has(link) || seen.has(link)) continue;
         seen.add(link);
-        entries.push({ url: link, sourceDate: sourceDate, sourceMessageId: sourceMessageId });
+        entries.push({ url: link, sourceDate: sourceDate, sourceMessageId: sourceMessageId, owner: owner });
       }
     }
     read += messages.length;
@@ -369,9 +387,10 @@ async function scanSavedLinks(onProgress) {
 async function downloadOneLink(rawUrl, progress, meta) {
   if (isTelegraphLink(rawUrl)) return downloadTelegraphBook(rawUrl, progress, meta);
   let rowId = null;
+  const owner = String((meta && meta.owner) || 'admin');
   try {
     const parsed = parseTelegramLink(rawUrl);
-    const existing = db.prepare('SELECT id, status, dir, cover_file FROM tg_books WHERE source_url = ?').get(String(rawUrl).trim());
+    const existing = db.prepare('SELECT id, status, dir, cover_file FROM tg_books WHERE source_url = ? AND owner = ?').get(String(rawUrl).trim(), owner);
     if (existing) {
       if (existing.status === 'done') throw jsonError('这个 Telegram 链接已经下载过', 409, 'TG_DUPLICATE');
       if (existing.dir) { try { fs.rmSync(existing.dir, { recursive: true, force: true }); } catch (e) {} }
@@ -384,9 +403,9 @@ async function downloadOneLink(rawUrl, progress, meta) {
     const title = (captionOf(post.anchor) || captionOf(post.media[0]) || ('Telegram ' + (parsed.username || parsed.chatId) + ' #' + parsed.messageId)).replace(/\s+/g, ' ').slice(0, 500);
     if (progress) progress({ title: title, total: post.media.length, pagesTotal: post.media.length });
     const now = Date.now();
-    const insert = db.prepare(`INSERT INTO tg_books (source_url, username, chat_id, message_id, title, caption, page_count, dir, status, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 0, '', 'downloading', ?, ?)`);
-    const info = insert.run(String(rawUrl).trim(), parsed.username || '', parsed.chatId || '', parsed.messageId, title, captionOf(post.anchor), now, now);
+    const insert = db.prepare(`INSERT INTO tg_books (source_url, owner, username, chat_id, message_id, title, caption, page_count, dir, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 0, '', 'downloading', ?, ?)`);
+    const info = insert.run(String(rawUrl).trim(), owner, parsed.username || '', parsed.chatId || '', parsed.messageId, title, captionOf(post.anchor), now, now);
     rowId = Number(info.lastInsertRowid);
     const bookDir = path.join(root, String(rowId));
     fs.rmSync(bookDir, { recursive: true, force: true });
@@ -424,7 +443,7 @@ function isExpectedScanSkip(err) {
   return /No user has|username is not valid|USERNAME_NOT_OCCUPIED|USERNAME_INVALID|CHANNEL_PRIVATE|CHAT_ADMIN_REQUIRED|PEER_ID_INVALID|message not found/i.test(message);
 }
 
-function startBatch(urls, scanMode) {
+function startBatch(urls, scanMode, owner) {
   importing = true;
   job = {
     state: 'running', mode: scanMode ? 'scan' : 'import', url: '', title: '',
@@ -436,12 +455,12 @@ function startBatch(urls, scanMode) {
   (async function() {
     try {
       let links = (urls || []).map(function(item) {
-        return typeof item === 'string' ? { url: item, sourceDate: 0, sourceMessageId: 0 } : item;
+        return typeof item === 'string' ? { url: item, sourceDate: 0, sourceMessageId: 0, owner: owner } : item;
       });
       if (scanMode) {
         links = await scanSavedLinks(function(read, found) {
           job.message = '扫描收藏：已读 ' + read + ' 条，发现 ' + found + ' 个 Telegraph 预览链接…';
-        });
+        }, owner);
         job.total = links.length;
       }
       if (!links.length) {
@@ -487,8 +506,8 @@ function startBatch(urls, scanMode) {
   return job;
 }
 
-function runImport(rawUrl) {
-  return startBatch([rawUrl], false);
+function runImport(rawUrl, owner) {
+  return startBatch([rawUrl], false, owner);
 }
 
 function readBody(req) {
@@ -526,29 +545,39 @@ function sendFile(res, file, cache) {
 async function handle(req, res, url) {
   try {
     const p = url.pathname;
-    if (req.method === 'GET' && p === '/api/telegram/books') return sendJson(res, 200, { books: listBooks() });
+    const ctx = requestContext(req);
+    if (req.method === 'GET' && p === '/api/telegram/books') return sendJson(res, 200, { books: listBooks(ctx.owner) });
     if (req.method === 'GET' && p === '/api/telegram/status') {
+      if (!ctx.admin) {
+        return sendJson(res, 200, {
+          loggedIn: false, importing: false,
+          job: { state: 'idle', mode: '', url: '', title: '', page: 0, total: 0, message: '', error: '' },
+          root: '', coverRoot: '', hint: '',
+        });
+      }
       return sendJson(res, 200, {
         loggedIn: loginReady(), importing: importing, job: job, root: root, coverRoot: coverRoot,
         hint: loginReady() ? '' : '在 translate-helper 目录运行 node telegram-login.js',
       });
     }
     if (req.method === 'POST' && p === '/api/telegram/import') {
+      if (!ctx.admin) throw jsonError('仅管理员可以下载 Telegram 本子', 403, 'ADMIN_ONLY');
       if (importing) throw jsonError('已有 Telegram 下载任务进行中', 409, 'TG_BUSY');
       const body = await readBody(req);
       const link = String(body.url || '').trim();
       if (!link) throw jsonError('请填写 Telegram 帖子链接', 400, 'TG_BAD_LINK');
-      runImport(link);
+      runImport(link, ctx.owner);
       return sendJson(res, 202, { ok: true, job: job });
     }
     if (req.method === 'POST' && p === '/api/telegram/scan-saved') {
+      if (!ctx.admin) throw jsonError('仅管理员可以扫描 Telegram 收藏', 403, 'ADMIN_ONLY');
       if (importing) throw jsonError('已有 Telegram 下载任务进行中', 409, 'TG_BUSY');
-      startBatch([], true);
+      startBatch([], true, ctx.owner);
       return sendJson(res, 202, { ok: true, job: job });
     }
     let m = p.match(/^\/api\/telegram\/books\/(\d+)$/);
     if (req.method === 'GET' && m) {
-      const row = findBook(Number(m[1]));
+      const row = findBook(Number(m[1]), ctx.owner);
       if (!row) throw jsonError('Telegram 本子不存在', 404, 'TG_BOOK_NOT_FOUND');
       return sendJson(res, 200, {
         id: row.id, source_url: row.source_url, username: row.username, chat_id: row.chat_id,
@@ -560,13 +589,13 @@ async function handle(req, res, url) {
     }
     m = p.match(/^\/api\/telegram\/books\/(\d+)\/cover$/);
     if (req.method === 'GET' && m) {
-      const row = findBook(Number(m[1]));
+      const row = findBook(Number(m[1]), ctx.owner);
       if (!row || !row.cover_file) throw jsonError('封面不存在', 404, 'TG_COVER_NOT_FOUND');
       return sendFile(res, row.cover_file);
     }
     m = p.match(/^\/api\/telegram\/books\/(\d+)\/page\/(\d+)$/);
     if (req.method === 'GET' && m) {
-      const row = findBook(Number(m[1]));
+      const row = findBook(Number(m[1]), ctx.owner);
       if (!row) throw jsonError('Telegram 本子不存在', 404, 'TG_BOOK_NOT_FOUND');
       const files = pageFiles(row);
       const idx = Number(m[2]) - 1;

@@ -21,6 +21,7 @@ db.exec('PRAGMA journal_mode = WAL;');
 db.exec(`
   CREATE TABLE IF NOT EXISTS books (
     id INTEGER PRIMARY KEY,
+    owner TEXT NOT NULL DEFAULT 'admin',
     media_id TEXT,
     title_en TEXT NOT NULL DEFAULT '',
     title_ja TEXT,
@@ -46,6 +47,25 @@ db.exec(`
     value TEXT NOT NULL
   );
 `);
+{
+  const columns = db.prepare('PRAGMA table_info(books)').all();
+  if (!columns.some(function(c) { return c.name === 'owner'; })) {
+    db.exec("ALTER TABLE books ADD COLUMN owner TEXT NOT NULL DEFAULT 'admin'");
+  }
+}
+
+const proxySecret = String(appConfig.helperProxySecret || '');
+function requestContext(req) {
+  if (!proxySecret || String(req.headers['x-kikoeru-proxy-secret'] || '') !== proxySecret) {
+    throw jsonError('未授权的本子接口请求', 401, 'BOOK_UNAUTHORIZED');
+  }
+  let owner = String(req.headers['x-kikoeru-user'] || '');
+  try { owner = decodeURIComponent(owner); } catch (e) {}
+  owner = owner.trim();
+  if (!owner) throw jsonError('缺少用户身份', 401, 'BOOK_NO_USER');
+  const group = String(req.headers['x-kikoeru-group'] || '');
+  return { owner: owner, admin: group === 'administrator' };
+}
 
 const defaults = {
   apiKey: appConfig.nhentaiApiKey || '',
@@ -435,13 +455,13 @@ async function syncFavorites(download) {
   }
 }
 
-function listBooks(url) {
+function listBooks(url, owner) {
   const q = String(url.searchParams.get('q') || '').trim();
   const tag = String(url.searchParams.get('tag') || '').trim();
   const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
   const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || 40)));
-  const where = ['in_favorites = 1'];
-  const params = [];
+  const where = ['in_favorites = 1', 'owner = ?'];
+  const params = [owner];
   if (q) { where.push('(title_pretty LIKE ? OR title_en LIKE ? OR title_ja LIKE ?)'); params.push('%' + q + '%', '%' + q + '%', '%' + q + '%'); }
   if (tag) { where.push('tags_json LIKE ?'); params.push('%"slug":"' + tag.replace(/"/g, '') + '"%'); }
   const total = db.prepare('SELECT COUNT(*) AS n FROM books WHERE ' + where.join(' AND ')).get(...params).n;
@@ -449,9 +469,9 @@ function listBooks(url) {
   return { books: rows.map(publicBook), total, offset, limit };
 }
 
-function allTags() {
+function allTags(owner) {
   const counts = new Map();
-  for (const row of db.prepare('SELECT tags_json FROM books WHERE in_favorites = 1').all()) {
+  for (const row of db.prepare('SELECT tags_json FROM books WHERE in_favorites = 1 AND owner = ?').all(owner)) {
     for (const tag of tagsFromJson(row.tags_json)) {
       if (!tag || !tag.slug) continue;
       const key = tag.type + ':' + tag.slug;
@@ -510,10 +530,15 @@ function sendFile(res, file) {
 async function handle(req, res, url) {
   try {
     const p = url.pathname;
-    if (req.method === 'GET' && p === '/api/books') return sendJson(res, 200, listBooks(url));
-    if (req.method === 'GET' && p === '/api/books/tags') return sendJson(res, 200, { tags: allTags() });
-    if (req.method === 'GET' && p === '/api/books/sync/status') return sendJson(res, 200, syncJob);
+    const ctx = requestContext(req);
+    if (req.method === 'GET' && p === '/api/books') return sendJson(res, 200, listBooks(url, ctx.owner));
+    if (req.method === 'GET' && p === '/api/books/tags') return sendJson(res, 200, { tags: allTags(ctx.owner) });
+    if (req.method === 'GET' && p === '/api/books/sync/status') {
+      if (!ctx.admin) throw jsonError('仅管理员可以查看收藏同步', 403, 'ADMIN_ONLY');
+      return sendJson(res, 200, syncJob);
+    }
     if (req.method === 'POST' && p === '/api/books/sync') {
+      if (!ctx.admin) throw jsonError('仅管理员可以同步收藏', 403, 'ADMIN_ONLY');
       if (syncRunning) throw jsonError('收藏同步正在进行中', 409, 'SYNC_RUNNING');
       const body = await readBody(req);
       const download = body.download == null ? setting('autoDownload') !== 'false' : !!body.download;
@@ -527,10 +552,12 @@ async function handle(req, res, url) {
       return sendJson(res, 202, { ok: true, job: syncJob });
     }
     if (req.method === 'POST' && p === '/api/books/sync/cancel') {
+      if (!ctx.admin) throw jsonError('仅管理员可以取消收藏同步', 403, 'ADMIN_ONLY');
       syncCancelled = true;
       return sendJson(res, 200, { ok: true, job: syncJob });
     }
     if (req.method === 'GET' && p === '/api/books/settings') {
+      if (!ctx.admin) throw jsonError('仅管理员可以查看本子设置', 403, 'ADMIN_ONLY');
       return sendJson(res, 200, {
         bookRoot: bookRoot(),
         coverRoot: setting('coverRoot') || defaults.coverRoot,
@@ -542,6 +569,7 @@ async function handle(req, res, url) {
       });
     }
     if (req.method === 'POST' && p === '/api/books/settings') {
+      if (!ctx.admin) throw jsonError('仅管理员可以修改本子设置', 403, 'ADMIN_ONLY');
       const body = await readBody(req);
       for (const key of ['proxy', 'bookRoot', 'coverRoot', 'nhentaiBase']) {
         if (Object.prototype.hasOwnProperty.call(body, key)) setSetting(key, body[key] == null ? '' : String(body[key]).trim());
@@ -555,18 +583,20 @@ async function handle(req, res, url) {
     }
     let m = p.match(/^\/api\/books\/(\d+)$/);
     if (req.method === 'GET' && m) {
-      const row = db.prepare('SELECT ' + bookCols + ' FROM books WHERE id = ?').get(Number(m[1]));
+      const row = db.prepare('SELECT ' + bookCols + ' FROM books WHERE id = ? AND owner = ?').get(Number(m[1]), ctx.owner);
       if (!row) throw jsonError('本子不存在', 404, 'BOOK_NOT_FOUND');
       return sendJson(res, 200, publicBook(row));
     }
     m = p.match(/^\/api\/books\/(\d+)\/cover$/);
     if (req.method === 'GET' && m) {
+      const owned = db.prepare('SELECT id FROM books WHERE id = ? AND owner = ?').get(Number(m[1]), ctx.owner);
+      if (!owned) throw jsonError('本子不存在', 404, 'BOOK_NOT_FOUND');
       const file = await ensureCover(Number(m[1]));
       return sendFile(res, file);
     }
     m = p.match(/^\/api\/books\/(\d+)\/page\/(\d+)$/);
     if (req.method === 'GET' && m) {
-      const row = db.prepare('SELECT extract_dir, page_files_json FROM books WHERE id = ?').get(Number(m[1]));
+      const row = db.prepare('SELECT extract_dir, page_files_json FROM books WHERE id = ? AND owner = ?').get(Number(m[1]), ctx.owner);
       if (!row) throw jsonError('本子不存在', 404, 'BOOK_NOT_FOUND');
       const pages = tagsFromJson(row.page_files_json);
       const index = Number(m[2]) - 1;
@@ -577,6 +607,9 @@ async function handle(req, res, url) {
     }
     m = p.match(/^\/api\/books\/(\d+)\/download$/);
     if (req.method === 'POST' && m) {
+      if (!ctx.admin) throw jsonError('仅管理员可以下载缺失本子', 403, 'ADMIN_ONLY');
+      const owned = db.prepare('SELECT id FROM books WHERE id = ? AND owner = ?').get(Number(m[1]), ctx.owner);
+      if (!owned) throw jsonError('本子不存在', 404, 'BOOK_NOT_FOUND');
       const result = await downloadBook(Number(m[1]));
       return sendJson(res, 200, result);
     }

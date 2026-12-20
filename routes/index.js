@@ -23,6 +23,8 @@ router.use('/lyric', require('./translate'))
 router.use('/edit', require('./edit'));
 router.use('/syncer', require('./syncer'));
 router.use('/filemanager', require('./filemanager'));
+// Proxy the local bookshelf/TG helper APIs through Kikoeru's own auth.
+router.use('/', require('./helper'));
 // Other routes
 router.use('/', require('./metadata'));
 
