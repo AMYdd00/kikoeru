@@ -4432,16 +4432,6 @@ var seekOpts = [5,10,15,30,60];
       ogg: 'audio/ogg', opus: 'audio/ogg', wma: 'audio/x-ms-wma',
     })[String(ext || '').toLowerCase()] || 'application/octet-stream';
   }
-  function recordingCanPlayCodec(codec) {
-    var probe = document.createElement('video');
-    var name = String(codec || '').toLowerCase();
-    if (name === 'hevc' || name === 'h265') {
-      return !!(probe.canPlayType('video/mp4; codecs="hvc1"') || probe.canPlayType('video/mp4; codecs="hev1"'));
-    }
-    if (name === 'av1' || name === 'av01') return !!probe.canPlayType('video/mp4; codecs="av01.0.04M.08"');
-    if (name === 'h264' || name === 'avc1') return !!probe.canPlayType('video/mp4; codecs="avc1.42E01E"');
-    return true;
-  }
   function recordingFormatSize(bytes) {
     var n = Number(bytes) || 0;
     if (n >= 1024 * 1024 * 1024) return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
@@ -4590,8 +4580,7 @@ var seekOpts = [5,10,15,30,60];
       playing: media ? (!media.paused && !media.ended) : false,
     };
     var audioFlag = recordingPlayerState.audioOnly ? '&audio=1' : '';
-    var compatFlag = recordingPlayerState.compat ? '&compat=1' : '';
-    navigate('/recordings/' + encodeURIComponent(recordingPlayerState.id) + '?variant=' + encodeURIComponent(String(ext || '')) + audioFlag + compatFlag);
+    navigate('/recordings/' + encodeURIComponent(recordingPlayerState.id) + '?variant=' + encodeURIComponent(String(ext || '')) + audioFlag);
   };
   self.recordingToggleAudioOnly = function() {
     if (!recordingPlayerState) return;
@@ -4610,26 +4599,6 @@ var seekOpts = [5,10,15,30,60];
       navigate('/recordings/' + encodeURIComponent(state.id) + '?variant=' + encodeURIComponent(state.selectedVariant.ext) + '&audio=1');
     }
   };
-  self.recordingPlayCompat = function() {
-    if (!recordingPlayerState || recordingPlayerState.audioOnly) return;
-    var media = document.getElementById('recordingMedia');
-    recordingPlayResume = {
-      id: recordingPlayerState.id,
-      time: media ? media.currentTime : 0,
-      playing: media ? (!media.paused && !media.ended) : false,
-    };
-    navigate('/recordings/' + encodeURIComponent(recordingPlayerState.id) + '?variant=' + encodeURIComponent(recordingPlayerState.selectedVariant.ext) + '&compat=1');
-  };
-  self.recordingPlayOriginal = function() {
-    if (!recordingPlayerState) return;
-    var media = document.getElementById('recordingMedia');
-    recordingPlayResume = {
-      id: recordingPlayerState.id,
-      time: media ? media.currentTime : 0,
-      playing: media ? (!media.paused && !media.ended) : false,
-    };
-    navigate('/recordings/' + encodeURIComponent(recordingPlayerState.id) + '?variant=' + encodeURIComponent(recordingPlayerState.selectedVariant.ext));
-  };
   async function showRecordingPlayerPage(id) {
     $('#pageTitle').textContent = '录播';
     var content = document.getElementById('content');
@@ -4645,25 +4614,17 @@ var seekOpts = [5,10,15,30,60];
       var hasVideo = variants.some(function(v) { return v.kind === 'video'; });
       var audioOnly = params.get('audio') === '1' && hasVideo;
       var videoCodec = String(item.videoCodec || '').toLowerCase();
-      var declaredCompat = params.get('compat') === '1' && !audioOnly && variant.kind === 'video';
-      var invalidSourceVideo = variant.kind === 'video' && !audioOnly && !declaredCompat && videoCodec === 'invalid';
-      var autoCompat = false;
-      if (variant.kind === 'video' && !audioOnly && !declaredCompat && !invalidSourceVideo) {
-        if (videoCodec && videoCodec !== 'unknown' && videoCodec !== 'h264' && !recordingCanPlayCodec(videoCodec)) autoCompat = true;
-      }
-      var compatRequested = declaredCompat || autoCompat;
+      var invalidSourceVideo = variant.kind === 'video' && !audioOnly && videoCodec === 'invalid';
       var audioVariant = variants.find(function(v) { return v.kind === 'audio'; });
-      var playVariant = compatRequested ? variant : (audioOnly ? (variant.kind === 'audio' ? variant : (audioVariant || variant)) : variant);
+      var playVariant = audioOnly ? (variant.kind === 'audio' ? variant : (audioVariant || variant)) : variant;
       var audioElementMode = audioOnly || playVariant.kind === 'audio';
-      var mediaUrl = compatRequested
-        ? withHelperToken(recordingsEndpoint('/compat?id=' + encodeURIComponent(item.id) + '&ext=' + encodeURIComponent(variant.ext)))
-        : withHelperToken(recordingsEndpoint('/media?id=' + encodeURIComponent(item.id) + '&ext=' + encodeURIComponent(playVariant.ext)));
+      var mediaUrl = withHelperToken(recordingsEndpoint('/media?id=' + encodeURIComponent(item.id) + '&ext=' + encodeURIComponent(playVariant.ext)));
       var thumbUrl = withHelperToken(recordingsEndpoint('/thumb?id=' + encodeURIComponent(item.id)));
       var mediaHtml;
       if (audioElementMode) {
         mediaHtml = '<audio id="recordingMedia" class="recording-media recording-audio" controls playsinline preload="metadata"><source src="' + esc(mediaUrl) + '"></audio>';
       } else {
-        mediaHtml = '<video id="recordingMedia" class="recording-media" controls playsinline preload="metadata" poster="' + esc(thumbUrl) + '"><source src="' + esc(mediaUrl) + '" type="' + (compatRequested ? 'video/mp4' : esc(recordingMime(variant.ext))) + '"></video>';
+        mediaHtml = '<video id="recordingMedia" class="recording-media" controls playsinline preload="metadata" poster="' + esc(thumbUrl) + '"><source src="' + esc(mediaUrl) + '" type="' + esc(recordingMime(variant.ext)) + '"></video>';
       }
       var variantsHtml = variants.map(function(v) {
         return '<button type="button" class="recording-variant-btn' + (v.ext === variant.ext ? ' on' : '') + '" onclick="window.app.recordingSelectVariant(\'' + esc(v.ext) + '\')">' +
@@ -4673,19 +4634,16 @@ var seekOpts = [5,10,15,30,60];
       if (audioOnly) {
         audioToggleHtml = '<button type="button" class="recording-audio-only-btn" onclick="window.app.recordingToggleAudioOnly()"><span class="material-symbols-rounded">videocam</span>显示视频</button>';
       } else if (variant.kind === 'video') {
-        audioToggleHtml = '<button type="button" class="recording-audio-only-btn" onclick="window.app.recordingToggleAudioOnly()"><span class="material-symbols-rounded">headphones</span>仅播放音频</button>' +
-          (compatRequested || invalidSourceVideo
-            ? ''
-            : '<button type="button" class="recording-audio-only-btn" onclick="window.app.recordingPlayCompat()"><span class="material-symbols-rounded">movie</span>兼容播放</button>');
+        audioToggleHtml = '<button type="button" class="recording-audio-only-btn" onclick="window.app.recordingToggleAudioOnly()"><span class="material-symbols-rounded">headphones</span>仅播放音频</button>';
       }
-      recordingPlayerState = { id: item.id, item: item, selectedVariant: variant, playVariant: playVariant, audioOnly: audioOnly, compat: compatRequested };
+      recordingPlayerState = { id: item.id, item: item, selectedVariant: variant, playVariant: playVariant, audioOnly: audioOnly };
       var backHtml = '<button class="book-back" onclick="window.app.navigate(\'/recordings\')">← 返回录播</button>';
       var titleHtml = '<h1 class="recording-player-title">' + esc(item.title || '') + '</h1>';
-      var metaHtml = '<p class="recording-player-meta">' + esc([item.source || '', item.date || ''].filter(Boolean).join(' · ')) + (audioOnly ? ' · 仅音频' : (compatRequested ? ' · 兼容播放' : '')) + '</p>';
+      var metaHtml = '<p class="recording-player-meta">' + esc([item.source || '', item.date || ''].filter(Boolean).join(' · ')) + (audioOnly ? ' · 仅音频' : '') + '</p>';
       var actionsHtml = audioToggleHtml ? '<div class="recording-player-actions">' + audioToggleHtml + '</div>' : '';
       var variantsRowHtml = variants.length > 1 ? '<div class="recording-variant-row">' + variantsHtml + '</div>' : '';
       var mediaBlockHtml = '<div class="recording-player-media">' + mediaHtml + '<div id="recordingMediaStatus" class="recording-media-status show">' +
-        (invalidSourceVideo ? '文件尚未生成完或已损坏，正在检查…' : (compatRequested ? '正在切换兼容播放…' : (audioElementMode ? '正在加载音频…' : '正在加载视频…'))) + '</div></div>';
+        (invalidSourceVideo ? '文件尚未生成完或已损坏，正在检查…' : (audioElementMode ? '正在加载音频…' : '正在加载视频…')) + '</div></div>';
       if (audioElementMode) {
         content.innerHTML = '<div class="recording-player-page recording-player-audio fade-in">' +
           '<div class="recording-audio-hero">' +
@@ -4717,42 +4675,25 @@ var seekOpts = [5,10,15,30,60];
           statusEl.textContent = text || '';
           statusEl.classList.toggle('show', !!text);
         };
-        var compatGuard = 0;
-        var clearCompatGuard = function() {
-          if (compatGuard) { clearTimeout(compatGuard); compatGuard = 0; }
-        };
         var loadGuard = 0;
         var clearLoadGuard = function() {
           if (loadGuard) { clearTimeout(loadGuard); loadGuard = 0; }
         };
-        media.addEventListener('loadstart', function() { if (!errorShown) setMediaStatus(audioElementMode ? '正在加载音频…' : (compatRequested ? '正在切换兼容播放…' : '正在加载视频…')); });
+        media.addEventListener('loadstart', function() { if (!errorShown) setMediaStatus(audioElementMode ? '正在加载音频…' : '正在加载视频…'); });
         media.addEventListener('waiting', function() { if (!errorShown) setMediaStatus('缓冲中…'); });
         media.addEventListener('stalled', function() { if (!errorShown) setMediaStatus('网络较慢，正在等待数据…'); });
-        media.addEventListener('loadedmetadata', function() { clearCompatGuard(); clearLoadGuard(); });
-        media.addEventListener('loadeddata', function() { clearCompatGuard(); clearLoadGuard(); if (!errorShown) setMediaStatus(''); });
-        media.addEventListener('canplay', function() { clearCompatGuard(); clearLoadGuard(); if (!errorShown) setMediaStatus(''); });
-        media.addEventListener('playing', function() { clearCompatGuard(); clearLoadGuard(); if (!errorShown) setMediaStatus(''); });
+        media.addEventListener('loadedmetadata', clearLoadGuard);
+        media.addEventListener('loadeddata', function() { clearLoadGuard(); if (!errorShown) setMediaStatus(''); });
+        media.addEventListener('canplay', function() { clearLoadGuard(); if (!errorShown) setMediaStatus(''); });
+        media.addEventListener('playing', function() { clearLoadGuard(); if (!errorShown) setMediaStatus(''); });
         media.addEventListener('error', function() {
           if (errorShown) return;
-          clearCompatGuard();
           clearLoadGuard();
           var code = media.error ? media.error.code : 0;
-          if (!invalidSourceVideo && !audioElementMode && !compatRequested && (code === 3 || code === 4) && recordingPlayerState && recordingPlayerState.id === item.id) {
-            errorShown = true;
-            setMediaStatus('视频编码不兼容，正在切换兼容播放…');
-            recordingPlayResume = { id: item.id, time: startTime, playing: shouldPlay };
-            setTimeout(function() {
-              if (recordingPlayerState && recordingPlayerState.id === item.id) {
-                navigate('/recordings/' + encodeURIComponent(item.id) + '?variant=' + encodeURIComponent(recordingPlayerState.selectedVariant.ext) + '&compat=1');
-              }
-            }, 350);
-            return;
-          }
           errorShown = true;
-          setMediaStatus('播放失败：' + (invalidSourceVideo ? '文件尚未生成完或已损坏' : (code === 2 ? '网络读取失败' : (compatRequested ? '兼容转码也无法播放此文件' : '文件损坏或格式不受支持'))));
+          setMediaStatus('播放失败：' + (invalidSourceVideo ? '文件尚未生成完或已损坏' : (code === 2 ? '网络读取失败' : ((code === 3 || code === 4) ? '当前浏览器无法解码这个视频，可以点「仅播放音频」' : '文件损坏或格式不受支持'))));
         });
         var applyResumeAndPlay = function() {
-          clearCompatGuard();
           clearLoadGuard();
           if (startTime > 0) {
             try {
@@ -4765,24 +4706,12 @@ var seekOpts = [5,10,15,30,60];
           }
           if (media.readyState >= 2 && !errorShown) setMediaStatus('');
         };
-        if (!invalidSourceVideo && !audioElementMode && !compatRequested) {
-          compatGuard = setTimeout(function() {
-            compatGuard = 0;
-            if (!media.isConnected || !recordingPlayerState || recordingPlayerState.id !== item.id || recordingPlayerState.compat) return;
-            if (media.readyState >= 1 || media.error) return;
-            errorShown = true;
-            setMediaStatus('加载超时，正在切换兼容播放…');
-            recordingPlayResume = { id: item.id, time: startTime, playing: true };
-            navigate('/recordings/' + encodeURIComponent(item.id) + '?variant=' + encodeURIComponent(variant.ext) + '&compat=1');
-          }, 4500);
-        }
         loadGuard = setTimeout(function() {
           loadGuard = 0;
           if (!media.isConnected || media.readyState >= 1 || media.error || errorShown) return;
           errorShown = true;
-          clearCompatGuard();
-          setMediaStatus(invalidSourceVideo ? '文件尚未生成完或已损坏，无法播放；请等文件处理完成后刷新' : (audioElementMode ? '音频加载超时，请检查网络或切换其他格式' : (compatRequested ? '兼容播放加载超时，可以尝试仅播放音频' : '加载超时，请检查网络或切换其他格式')));
-        }, invalidSourceVideo ? 2500 : (audioElementMode || compatRequested ? 10000 : 6000));
+          setMediaStatus(invalidSourceVideo ? '文件尚未生成完或已损坏，无法播放；请等文件处理完成后刷新' : (audioElementMode ? '音频加载超时，请检查网络或切换其他格式' : '视频加载超时，请检查网络或文件是否已生成完'));
+        }, invalidSourceVideo ? 2500 : (audioElementMode ? 10000 : 8000));
         if (media.readyState >= 1) applyResumeAndPlay();
         else media.addEventListener('loadedmetadata', applyResumeAndPlay, { once: true });
         if ('mediaSession' in navigator && window.MediaMetadata) {
