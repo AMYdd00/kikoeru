@@ -1751,6 +1751,10 @@ body {
 .recording-player-page { max-width: 1020px; margin: 0 auto; padding: 18px 18px 60px; }
 .recording-player-title { font-size: 1.25rem; line-height: 1.45; margin: 0 0 6px; overflow-wrap: anywhere; }
 .recording-player-meta { color: var(--text-dim); font-size: 0.8rem; margin: 0 0 14px; }
+.recording-player-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
+.recording-audio-only-btn { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); border-radius: 9px; padding: 8px 12px; font-size: 0.82rem; cursor: pointer; }
+.recording-audio-only-btn:hover { color: var(--primary); border-color: var(--primary); }
+.recording-audio-only-btn .material-symbols-rounded { font-size: 19px; }
 .recording-player-media { background: #000; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
 .recording-media { display: block; width: 100%; max-height: 72vh; background: #000; }
 .recording-audio-wrap { background: #0c1118; padding: 20px 16px; display: flex; flex-direction: column; align-items: center; gap: 16px; }
