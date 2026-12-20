@@ -1674,8 +1674,8 @@ body {
 .book-preview-head h2 { margin: 0; font-size: 1.05rem; }
 .book-preview-head span { color: var(--text-dim); font-size: 0.75rem; }
 .book-preview-grid { display: block; }
-.book-preview-item { display: block; width: 100%; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #151517; cursor: pointer; }
-.book-preview-item img { display: block; width: 100%; height: auto; }
+.book-preview-item { display: block; width: 100%; aspect-ratio: 3 / 4; height: auto; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #151517; cursor: pointer; }
+.book-preview-item img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .book-reader { position: fixed; inset: 0; z-index: 20000; background: #000; color: #fff; display: flex; flex-direction: column; }
 .book-reader-bar { position: relative; z-index: 5; display: flex; align-items: center; gap: 14px; padding: 8px 12px; background: rgba(12,12,14,0.94); border-bottom: 1px solid rgba(255,255,255,0.1); flex: 0 0 auto; }
 .book-reader-bar .book-back { color: #fff; margin: 0; }
