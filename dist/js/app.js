@@ -3837,7 +3837,7 @@ var seekOpts = [5,10,15,30,60];
       '<div class="books-head"><div class="books-title-row"><h1>TG 本子</h1></div></div>' +
       (isAdmin ? '<div class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="粘贴 t.me 帖子链接或 telegra.ph 本子预览链接"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button>' +
       '<button id="tgScanBtn" class="tg-scan-btn" onclick="window.app.telegramScanSaved()">扫描收藏</button></div>' +
-      '<div class="books-hint tg-scan-note">「扫描收藏」会读取 Telegram 的已保存消息，提取其中的 Telegraph 本子预览链接；不会下载视频预览封面，也不会删除或修改消息。</div>' : '') +
+      '<div class="books-hint tg-scan-note">「扫描收藏」会在服务器启动一个扫描任务，不会重复新建；离开或刷新页面不会取消，重新进入会自动恢复进度。TG 扫描仅管理员账号可见。</div>' : '') +
       '<div id="tgHint" class="books-hint"></div>' +
       '<div id="tgStatus" class="books-sync-bar"></div>' +
       '<div id="tgProgress" class="tg-progress"><div id="tgProgressFill" class="tg-progress-fill"></div></div>' +
@@ -3846,14 +3846,21 @@ var seekOpts = [5,10,15,30,60];
     content.scrollTop = 0;
     var input = document.getElementById('tgLinkInput');
     if (input) input.addEventListener('keydown', function(e) { if (e.key === 'Enter') self.telegramImport(); });
-    await loadTelegramBooks();
+    if (tgPollTimer) { clearTimeout(tgPollTimer); tgPollTimer = 0; }
+    var telegramListPromise = loadTelegramBooks();
     if (isAdmin) {
       telegramApi('/status').then(function(status) {
         renderTelegramStatus(status);
-        if (status.job && status.job.state === 'running') { tgLastState = 'running'; tgPollTimer = setTimeout(telegramPoll, 1000); }
+        var running = !!(status.job && status.job.state === 'running');
+        var importBtn = document.getElementById('tgImportBtn');
+        var scanBtn = document.getElementById('tgScanBtn');
+        if (importBtn) importBtn.disabled = !!status.importing;
+        if (scanBtn) scanBtn.disabled = !!status.importing;
+        if (running) { tgLastState = 'running'; tgPollTimer = setTimeout(telegramPoll, 1000); }
         else { tgLastState = status.job ? status.job.state : 'idle'; }
       }).catch(function() {});
     }
+    await telegramListPromise;
   }
 
   async function showTelegramDetailPage(id) {
