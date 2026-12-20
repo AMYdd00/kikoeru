@@ -633,6 +633,7 @@ var allWorks = [];
     if (path === '/settings') return ['/settings', showSettingsPage, []];
     if (path === '/collection') return ['/collection', showCollectionPage, []];
     if (path === '/books') return ['/books', showBooksPage, []];
+    if (path === '/search') return ['/search', showGlobalSearchPage, []];
     var bm = path.match(/^\/books\/(\d+)(?:\/(read))?$/);
     if (bm) {
       if (bm[2] === 'read') return ['/books/:id/read', showBookReaderPage, [bm[1]]];
@@ -688,6 +689,11 @@ var allWorks = [];
       content.style.removeProperty('--work-rgb');
     }
     var savedScrollTop = preserveScroll ? content.scrollTop : 0;
+    // The books grid is rebuilt from the API, so remember its scroll position
+    // and loaded-page count before leaving for a book detail.
+    if (currentViewPath === '/books' && pathOnly !== '/books') {
+      booksLastView = { scrollTop: content.scrollTop, offset: booksState.offset || 0 };
+    }
     // Leaving the home feed: keep its real DOM + scroll state so going back is instant and exact.
     if (currentViewPath === '/' && pathOnly !== '/' && !location.search && homeViewMode !== 'search') saveHomeSnapshot();
     if (pathOnly === '/' && opts.restore && !location.search && restoreHomeSnapshot()) {
@@ -1106,20 +1112,44 @@ self.setCols = function(n) {
   };
   self.search = async function() {
     var kw = (document.getElementById('globalSearchInput') || document.getElementById('searchInput') || {}).value || '';
-    if (!kw) { showWorksPage(); return; }
-    // Search results are not the cached home feed; discard the snapshot to avoid restoring stale cards.
-    homeViewMode = 'search';
-    homeSnapshot = null;
-    navigate('/');
-    setTimeout(async function() {
-      try {
-        var d = await API.getWorks({ keyword: kw, page: 1 });
-        homeViewMode = 'search';
-        renderToolbar();
-        colHeights = []; renderMasonry(d.works || []);
-      } catch (e) { toast(e.message, 'error'); }
-    }, 100);
+    kw = kw.trim();
+    if (!kw) { navigate('/'); return; }
+    navigate('/search?q=' + encodeURIComponent(kw));
   };
+
+  async function showGlobalSearchPage() {
+    var q = new URLSearchParams(location.search).get('q') || '';
+    $('#pageTitle').textContent = '搜索结果';
+    var content = document.getElementById('content');
+    content.innerHTML = '<div class="global-search-page fade-in">' +
+      '<div class="global-search-head"><h1>搜索结果</h1><p id="globalSearchSummary">正在搜索“' + esc(q) + '”…</p></div>' +
+      '<div id="globalBookResults"></div>' +
+      '<h2 class="global-section-title">音声作品</h2>' +
+      '</div>';
+    content.scrollTop = 0;
+    try {
+      var results = await Promise.all([
+        booksApi('?q=' + encodeURIComponent(q) + '&limit=100').catch(function() { return { books: [], total: 0 }; }),
+        API.getWorks({ keyword: q, page: 1 }).catch(function() { return { works: [], pagination: { totalCount: 0 } }; }),
+      ]);
+      var bookData = results[0] || { books: [], total: 0 };
+      var audioData = results[1] || { works: [], pagination: {} };
+      var books = bookData.books || [];
+      var audio = audioData.works || [];
+      var summary = document.getElementById('globalSearchSummary');
+      if (summary) summary.textContent = '本子 ' + (bookData.total || books.length) + ' 本 · 音声 ' + (audioData.pagination && audioData.pagination.totalCount != null ? audioData.pagination.totalCount : audio.length) + ' 个';
+      var bookSection = document.getElementById('globalBookResults');
+      if (bookSection) {
+        bookSection.innerHTML = books.length ?
+          '<div class="global-section-head"><h2>本子</h2><span>' + (bookData.total || books.length) + ' 本</span></div>' +
+          '<div class="books-grid">' + books.map(booksCardHtml).join('') + '</div>' :
+          '<div class="global-empty">没有找到匹配的本子</div>';
+      }
+      renderMasonry(audio);
+    } catch (err) {
+      content.innerHTML = '<div class="error">搜索失败: ' + esc(err.message || '未知错误') + '</div>';
+    }
+  }
 
   self.searchTag = function(field, value) {
     // Keep the masonry feed and its scroll offset alive when leaving for a tag
@@ -2746,6 +2776,7 @@ var seekOpts = [5,10,15,30,60];
 
   // ==================== 本子图库 / nhentai 收藏同步 ====================
   var booksState = { tag: '', q: '', settings: null, syncTimer: 0, offset: 0, total: 0, loading: false };
+  var booksLastView = null;
   var bookReaderState = null;
   var bookReaderDragged = false;
 
@@ -2769,8 +2800,7 @@ var seekOpts = [5,10,15,30,60];
   }
 
   function booksTagHtml(tag) {
-    return '<button class="book-tag" onclick="event.stopPropagation();window.app.booksSetTag(\'' +
-      esc(tag.slug || '') + '\')"><span class="book-tag-name">' + esc(tag.name || '') + '</span></button>';
+    return '<span class="book-tag"><span class="book-tag-name">' + esc(tag.name || '') + '</span></span>';
   }
 
   var BOOK_TAG_GROUPS = [
@@ -2878,12 +2908,6 @@ var seekOpts = [5,10,15,30,60];
     });
   }
 
-  self.booksSetTag = function(slug) {
-    var params = new URLSearchParams();
-    if (slug) params.set('tag', slug);
-    navigate('/books' + (params.toString() ? '?' + params.toString() : ''));
-  };
-
   self.booksSync = function() {
     var btn = document.getElementById('booksSyncBtn');
     if (btn) btn.disabled = true;
@@ -2960,14 +2984,13 @@ var seekOpts = [5,10,15,30,60];
   async function showBooksPage() {
     if (booksState.syncTimer) { clearTimeout(booksState.syncTimer); booksState.syncTimer = 0; }
     $('#pageTitle').textContent = '本子';
-    var params = new URLSearchParams(location.search);
-    booksState.tag = params.get('tag') || '';
-    booksState.q = params.get('q') || '';
     var content = document.getElementById('content');
+    var restore = booksLastView;
+    booksLastView = null;
     content.innerHTML = '<div class="books-page fade-in">' +
-      '<div class="books-head"><div><h1>本子仓库</h1><p class="books-sub"><span id="booksCount">0 本</span> · nhentai 收藏顺序</p></div>' +
-      '<div class="books-head-actions"><button class="btn-primary" id="booksSyncBtn" onclick="window.app.booksSync()">同步 nhentai 收藏</button>' +
-      '<button class="btn-secondary" onclick="window.app.booksToggleSettings()">设置</button></div></div>' +
+      '<div class="books-head"><div><h1>我的本子</h1><p class="books-sub"><span id="booksCount">0 本</span> · 收藏顺序</p></div>' +
+      '<div class="books-head-actions"><button class="btn-primary" id="booksSyncBtn" onclick="window.app.booksSync()">同步收藏</button>' +
+      '<button class="books-settings-icon" onclick="window.app.booksToggleSettings()" title="设置" aria-label="设置"><span class="material-symbols-rounded">settings</span></button></div></div>' +
       '<div id="booksSyncBar" class="books-sync-bar"></div>' +
       '<div id="booksSettingsPanel" class="books-settings hidden">' +
       '<h3>nhentai 与仓库设置</h3>' +
@@ -2980,34 +3003,20 @@ var seekOpts = [5,10,15,30,60];
       '<div class="books-settings-actions"><button class="btn-primary" onclick="window.app.booksSaveSettings()">保存</button></div>' +
       '<p class="books-hint">API Key / Token 只保存在本机 sqlite 配置中，不会上传到 GitHub。API v2 的 API Key 可在 nhentai 账号设置中创建。</p>' +
       '</div>' +
-      '<div class="books-toolbar"><input id="booksSearchInput" type="search" placeholder="搜索标题…" value="' + esc(booksState.q) + '">' +
-      '<div class="books-tag-filter" id="booksTagFilter"></div></div>' +
       '<div class="books-grid" id="booksGrid"><div class="books-empty">加载中…</div></div>' +
       '<button class="btn-secondary books-more" id="booksMoreBtn" style="display:none" onclick="window.app.booksLoadMore()">加载更多</button>' +
       '</div>';
-    var input = document.getElementById('booksSearchInput');
-    if (input) input.addEventListener('keydown', function(e) {
-      if (e.key !== 'Enter') return;
-      var p = new URLSearchParams();
-      if (booksState.tag) p.set('tag', booksState.tag);
-      if (input.value.trim()) p.set('q', input.value.trim());
-      navigate('/books' + (p.toString() ? '?' + p.toString() : ''));
-    });
-    try {
-      var tags = await booksApi('/tags');
-      var filter = document.getElementById('booksTagFilter');
-      if (filter) {
-        var html = '<button class="book-tag' + (!booksState.tag ? ' active' : '') + '" onclick="window.app.booksSetTag(\'\')">全部</button>';
-        (tags.tags || []).slice(0, 40).forEach(function(t) {
-          html += '<button class="book-tag' + (booksState.tag === t.slug ? ' active' : '') + '" onclick="window.app.booksSetTag(\'' +
-            esc(t.slug) + '\')"><span class="book-tag-name">' + esc(t.name) + '</span> <small>' + t.count + '</small></button>';
-        });
-        filter.innerHTML = html;
-      }
-    } catch (e) {}
+    content.scrollTop = 0;
     booksState.offset = 0;
     booksState.total = 0;
-    loadBooksList(false);
+    await loadBooksList(false);
+    if (restore) {
+      var wanted = Math.max(0, Number(restore.offset) || 0);
+      while (booksState.offset < wanted && booksState.offset < booksState.total) {
+        await loadBooksList(true);
+      }
+      requestAnimationFrame(function() { content.scrollTop = Number(restore.scrollTop) || 0; });
+    }
     booksApi('/sync/status').then(function(s) {
       renderBooksSync(s);
       if (s.state === 'running') booksState.syncTimer = setTimeout(booksPollSync, 1000);
