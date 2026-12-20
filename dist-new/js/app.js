@@ -12,6 +12,300 @@ if (isNaN(currentCols)) currentCols = (window.innerWidth <= 768 ? 2 : 6);
 var currentTagLimit = parseInt(localStorage.getItem('kikoeru-tags'));
 if (isNaN(currentTagLimit)) currentTagLimit = 4;
 var allWorks = [];
+
+  // Loading-speed meter: tracks API fetches, image loads and audio buffering.
+  // The pill is intentionally independent from any one page so route changes,
+  // book previews and the mini/full player can all reuse it.
+  var netSpeedState = {
+    fetchTasks: new Set(),
+    pageLoading: 0,
+    activeImages: new Set(),
+    imageSamples: [],
+  };
+  var netAudioState = { active: false, text: '', speed: 0, timer: 0, hash: '', size: 0, lastSec: 0, lastAt: 0, showUntil: 0 };
+
+  function netFormatSpeed(bytesPerSec) {
+    if (!isFinite(bytesPerSec) || bytesPerSec <= 0) return '…';
+    if (bytesPerSec >= 1024 * 1024) return (bytesPerSec / 1024 / 1024).toFixed(1) + ' MB/s';
+    if (bytesPerSec >= 1024) return (bytesPerSec / 1024).toFixed(0) + ' KB/s';
+    return Math.round(bytesPerSec) + ' B/s';
+  }
+  function netFetchLabel(url) {
+    return /\/api\/(?:helper-books|helper-telegram)(?:\/|\?|$)/.test(String(url || '')) ? '本子加载' : '页面加载';
+  }
+  function netImageLabel(url) {
+    return /\/api\/(?:helper-books|helper-telegram)(?:\/|\?|$)/.test(String(url || '')) ? '本子加载' : '页面加载';
+  }
+  function netTaskSpeed(task, now) {
+    var bytes = 0;
+    for (var i = task.samples.length - 1; i >= 0; i--) {
+      var sample = task.samples[i];
+      if (now - sample.t > 1200) break;
+      bytes += sample.n;
+    }
+    if (!bytes) return 0;
+    var windowSec = Math.max(0.25, Math.min(1.2, (now - task.startedAt) / 1000));
+    return bytes / windowSec;
+  }
+  function netImageSpeed(label, now) {
+    var bytes = 0, ms = 0;
+    for (var i = netSpeedState.imageSamples.length - 1; i >= 0; i--) {
+      var sample = netSpeedState.imageSamples[i];
+      if (now - sample.t > 1800) break;
+      if (label && sample.label !== label) continue;
+      bytes += sample.bytes;
+      ms += sample.ms;
+    }
+    return ms > 0 ? bytes / (ms / 1000) : 0;
+  }
+  function netFinishFetch(task) {
+    if (!task || task.done) return;
+    task.done = true;
+    setTimeout(function() { netSpeedState.fetchTasks.delete(task); }, 400);
+  }
+  function netStartFetch(label, response) {
+    if (!response || !response.body) return null;
+    var task = { label: label, startedAt: performance.now(), samples: [], bytes: 0, done: false, total: Number(response.headers.get('content-length')) || 0 };
+    netSpeedState.fetchTasks.add(task);
+    try {
+      var reader = response.clone().body.getReader();
+      (function pump() {
+        reader.read().then(function(chunk) {
+          if (chunk.done) { netFinishFetch(task); return; }
+          var n = chunk.value ? chunk.value.byteLength : 0;
+          if (n) {
+            task.bytes += n;
+            task.samples.push({ t: performance.now(), n: n });
+            if (task.samples.length > 160) task.samples.splice(0, task.samples.length - 160);
+          }
+          return pump();
+        }).catch(function() { netFinishFetch(task); });
+      })();
+    } catch (e) { netFinishFetch(task); }
+    return task;
+  }
+  function netPageStart() { netSpeedState.pageLoading++; netUpdateSpeedUI(); }
+  function netPageEnd() { if (netSpeedState.pageLoading > 0) netSpeedState.pageLoading--; netUpdateSpeedUI(); }
+
+  function netTrackImage(img) {
+    if (!img || img.loading === 'lazy') return;
+    if (!img.getAttribute('src') || img.complete) {
+      netSpeedState.activeImages.delete(img);
+      return;
+    }
+    if (netSpeedState.activeImages.has(img)) return;
+    netSpeedState.activeImages.add(img);
+    var done = function() {
+      netSpeedState.activeImages.delete(img);
+      img.removeEventListener('load', done);
+      img.removeEventListener('error', done);
+      netUpdateSpeedUI();
+    };
+    img.addEventListener('load', done);
+    img.addEventListener('error', done);
+  }
+  function netScanImages(root) {
+    if (!root || root.nodeType !== 1) return;
+    if (root.tagName === 'IMG') netTrackImage(root);
+    if (root.querySelectorAll) root.querySelectorAll('img').forEach(netTrackImage);
+  }
+  function netInstallFetchMeter() {
+    if (!window.fetch || window.fetch.__netSpeedWrapped) return;
+    var nativeFetch = window.fetch.bind(window);
+    var wrapped = function(input, init) {
+      var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+      var url = typeof input === 'string' ? input : (input && input.url) || '';
+      var pending = nativeFetch(input, init);
+      if (method === 'HEAD' || method === 'OPTIONS') return pending;
+      return pending.then(function(response) {
+        try {
+          if (response && response.body && !response.bodyUsed) netStartFetch(netFetchLabel(url), response);
+        } catch (e) {}
+        return response;
+      });
+    };
+    wrapped.__netSpeedWrapped = true;
+    window.fetch = wrapped;
+  }
+  function netInstallSpeedObservers() {
+    if (window.__netSpeedObserversReady) return;
+    window.__netSpeedObserversReady = true;
+    netInstallFetchMeter();
+    try {
+      if ('PerformanceObserver' in window) {
+        var perfObserver = new PerformanceObserver(function(list) {
+          list.getEntries().forEach(function(entry) {
+            if (entry.entryType !== 'resource' || entry.initiatorType !== 'img') return;
+            var bytes = Number(entry.transferSize || entry.encodedBodySize || 0);
+            if (bytes > 0 && entry.duration > 0) {
+              netSpeedState.imageSamples.push({ t: performance.now(), bytes: bytes, ms: entry.duration, label: netImageLabel(entry.name) });
+            }
+          });
+          if (netSpeedState.imageSamples.length > 400) netSpeedState.imageSamples.splice(0, netSpeedState.imageSamples.length - 400);
+        });
+        perfObserver.observe({ type: 'resource', buffered: true });
+      }
+    } catch (e) {}
+    try {
+      var imageObserver = new MutationObserver(function(mutations) {
+        mutations.forEach(function(mutation) {
+          if (mutation.type === 'attributes' && mutation.target && mutation.target.tagName === 'IMG') netTrackImage(mutation.target);
+          if (mutation.type === 'childList') {
+            mutation.addedNodes.forEach(function(node) { if (node.nodeType === 1) netScanImages(node); });
+          }
+        });
+      });
+      imageObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+    } catch (e) {}
+    document.querySelectorAll('img').forEach(netTrackImage);
+    setInterval(netUpdateSpeedUI, 250);
+    netUpdateSpeedUI();
+  }
+  function netUpdateSpeedUI() {
+    var el = document.getElementById('netSpeed');
+    if (!el) return;
+    var labelEl = document.getElementById('netSpeedLabel');
+    var valueEl = document.getElementById('netSpeedValue');
+    var now = performance.now();
+    var active = false, label = '', speed = 0;
+
+    if (netAudioState.active || now < netAudioState.showUntil) {
+      active = true; label = '音频缓冲'; speed = netAudioState.speed;
+    } else {
+      var fetchLabel = '', fetchSpeed = 0;
+      netSpeedState.fetchTasks.forEach(function(task) {
+        if (task.label === '本子加载') fetchLabel = '本子加载';
+        else if (!fetchLabel) fetchLabel = task.label;
+        fetchSpeed += netTaskSpeed(task, now);
+      });
+      var imageCount = 0, hasBookImage = false, hasOtherImage = false;
+      netSpeedState.activeImages.forEach(function(img) {
+        if (!img.isConnected) { netSpeedState.activeImages.delete(img); return; }
+        imageCount++;
+        var src = img.currentSrc || img.src || '';
+        if (netImageLabel(src) === '本子加载') hasBookImage = true; else hasOtherImage = true;
+      });
+      var imageLabel = hasBookImage ? '本子加载' : (hasOtherImage ? '页面加载' : '');
+      var imageSpeed = netImageSpeed(imageLabel, now) || netImageSpeed('', now);
+      if (netSpeedState.pageLoading > 0) {
+        active = true; label = imageLabel || fetchLabel || '页面加载';
+        speed = Math.max(fetchSpeed, imageSpeed);
+      } else if (fetchLabel) {
+        active = true; label = fetchLabel; speed = Math.max(fetchSpeed, imageSpeed);
+      } else if (imageLabel) {
+        active = true; label = imageLabel; speed = imageSpeed;
+      } else if (netSpeedState.imageSamples.length) {
+        var lastSample = netSpeedState.imageSamples[netSpeedState.imageSamples.length - 1];
+        if (now - lastSample.t < 800) {
+          active = true; label = lastSample.label; speed = netImageSpeed(label, now);
+        }
+      }
+    }
+    if (!active) {
+      el.classList.add('hidden');
+      return;
+    }
+    el.classList.remove('hidden');
+    if (labelEl) labelEl.textContent = label || '加载中';
+    if (valueEl) valueEl.textContent = netFormatSpeed(speed);
+  }
+
+  function netAudioStreamUrl(track) {
+    var token = API.getToken();
+    return '/api/media/stream/' + track.hash + (token ? '?token=' + encodeURIComponent(token.replace('Bearer ', '')) : '');
+  }
+  function netEnsureAudioSpeed() {
+    if (!(netAudioState.active || performance.now() < netAudioState.showUntil) || !Player.currentTrack) {
+      if (netAudioState.timer) { clearInterval(netAudioState.timer); netAudioState.timer = 0; }
+      return;
+    }
+    var track = Player.currentTrack;
+    if (netAudioState.hash !== track.hash) {
+      if (netAudioState.timer) { clearInterval(netAudioState.timer); netAudioState.timer = 0; }
+      netAudioState.hash = track.hash;
+      netAudioState.size = 0;
+      netAudioState.lastSec = 0;
+      netAudioState.lastAt = 0;
+      netAudioState.speed = 0;
+      netLoadAudioSize(track);
+    }
+    if (!netAudioState.timer) netAudioState.timer = setInterval(netSampleAudioSpeed, 100);
+    netSampleAudioSpeed();
+  }
+  function netLoadAudioSize(track) {
+    var url = netAudioStreamUrl(track);
+    var hash = track.hash;
+    fetch(url, { method: 'HEAD' }).then(function(response) {
+      if (!response.ok) throw new Error('HEAD failed');
+      var size = Number(response.headers.get('content-length')) || 0;
+      if (!size) throw new Error('no content length');
+      return size;
+    }).catch(function() {
+      return fetch(url, { headers: { Range: 'bytes=0-0' } }).then(function(response) {
+        var range = response.headers.get('content-range') || '';
+        var match = range.match(/\/(\d+)\s*$/);
+        return match ? Number(match[1]) : 0;
+      }).catch(function() { return 0; });
+    }).then(function(size) {
+      if (netAudioState.hash === hash) netAudioState.size = size || 0;
+    }).catch(function() {});
+  }
+  function netSampleAudioSpeed() {
+    if (!(netAudioState.active || performance.now() < netAudioState.showUntil) || !Player.currentTrack) {
+      if (netAudioState.timer) { clearInterval(netAudioState.timer); netAudioState.timer = 0; }
+      return;
+    }
+    var track = Player.currentTrack;
+    if (netAudioState.hash !== track.hash) { netEnsureAudioSpeed(); return; }
+    var now = performance.now();
+    var ranges = Player.bufferedRanges || [];
+    var seconds = 0;
+    for (var i = 0; i < ranges.length; i++) seconds += Math.max(0, ranges[i].end - ranges[i].start);
+    if (!netAudioState.lastAt) {
+      netAudioState.lastSec = seconds;
+      netAudioState.lastAt = now;
+      return;
+    }
+    var dt = (now - netAudioState.lastAt) / 1000;
+    var delta = seconds - netAudioState.lastSec;
+    netAudioState.lastSec = seconds;
+    netAudioState.lastAt = now;
+    if (dt <= 0) return;
+    if (delta < -0.25) { netAudioState.speed = 0; return; }
+    var duration = Number(Player.duration) || Number(track.duration) || 0;
+    if (duration > 0 && netAudioState.size > 0) {
+      var instant = delta * (netAudioState.size / duration) / dt;
+      if (instant >= 0 && instant < 5e9) netAudioState.speed = netAudioState.speed ? netAudioState.speed * 0.55 + instant * 0.45 : instant;
+      else netAudioState.speed = 0;
+    }
+  }
+  function netSetAudioLoading(active, text) {
+    netAudioState.active = !!active;
+    netAudioState.text = text || '';
+    if (active) {
+      netAudioState.showUntil = performance.now() + 1500;
+      if (/定位|加载/.test(netAudioState.text)) netAudioState.lastAt = 0;
+      netEnsureAudioSpeed();
+    } else {
+      if (performance.now() >= netAudioState.showUntil && netAudioState.timer) {
+        clearInterval(netAudioState.timer);
+        netAudioState.timer = 0;
+        netAudioState.speed = 0;
+      }
+    }
+    netUpdateSpeedUI();
+  }
+  function netAudioTrackChanged() {
+    if (netAudioState.timer) { clearInterval(netAudioState.timer); netAudioState.timer = 0; }
+    netAudioState.hash = '';
+    netAudioState.size = 0;
+    netAudioState.lastSec = 0;
+    netAudioState.lastAt = 0;
+    netAudioState.speed = 0;
+    if (netAudioState.active) netEnsureAudioSpeed();
+    netUpdateSpeedUI();
+  }
+
   var colHeights = []; // track heights for masonry
   // Home feed view cache: preserves masonry DOM + scroll position across SPA route changes
   var homeSnapshot = null;
@@ -724,7 +1018,12 @@ var allWorks = [];
     var route = matchRoute(pathOnly);
     if (route) {
       if (!preserveScroll) content.innerHTML = '<div class="loading">加载中...</div>';
-      await route[1].apply(null, route[2]);
+      if (!preserveScroll) netPageStart();
+      try {
+        await route[1].apply(null, route[2]);
+      } finally {
+        if (!preserveScroll) netPageEnd();
+      }
     } else {
       content.innerHTML = '<div class="error">404</div>';
     }
@@ -4715,6 +5014,7 @@ var seekOpts = [5,10,15,30,60];
   }
 
   self.onTrackChange = function(t) {
+    netAudioTrackChanged();
     endCoverFlight();
     setTitleText(document.getElementById('playerTrackTitle'), t.title || '');
     setTitleText(document.getElementById('miniTitle'), t.title || '');
@@ -4791,6 +5091,7 @@ var seekOpts = [5,10,15,30,60];
   self.setPlayerLoading = function(active, text) {
     // The "loading" state is represented by the buffered (lighter) part of the
     // progress bar; no separate overlay or spinner.
+    netSetAudioLoading(active, text);
     self.updateBuffer();
   };
 
@@ -5813,6 +6114,7 @@ var seekOpts = [5,10,15,30,60];
     var trackDur = Player.currentTrack.duration || 0;
     self.updateProgress(trackDur ? (Player.currentTime / trackDur) * 100 : 0, Player.currentTime, trackDur);
   });
+  netInstallSpeedObservers();
   self.navigate = navigate; self.render = render;
   return self;
 })();

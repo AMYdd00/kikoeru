@@ -5,7 +5,7 @@
 > 所有翻译都在你自己的电脑上完成，不上传音声、字幕或文本到在线翻译服务。
 
 - 仓库：<https://github.com/<your-account>/kikoeru>
-- 前端静态资源版本：`v119`
+- 前端静态资源版本：`v121`
 - 许可证：GPL-3.0
 
 ---
@@ -753,6 +753,7 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - 本子 / TG 本子按当前登录的 Kikoeru 用户名隔离，其他账号看不到，也无法通过本子 ID 访问封面或页面；
 - 启用 `auth` 后，浏览器通过 Kikoeru 后端的 `/api/helper-books`、`/api/helper-telegram` 代理访问 helper，不再直接访问宿主机的 `28900`，因此通过 Tailscale Funnel 或反向代理访问也能正常加载；
 - 翻译 / 中文缓存等 helper 接口也统一走 `/api/helper` 同源代理，不再要求访问者直连 `28900`；
+- 页面加载、音声缓冲和本子图片加载时，右上角会显示实时加载速度；页面切换、音频缓冲和本子预览/阅读共用同一套测速显示。
 - 代理会校验登录 JWT，并把用户名和用户组传给 helper；helper 使用 `helperProxySecret` 校验请求确实来自 Kikoeru 后端；
 - 现有的本子库归属 `admin`；新账号初始是本子库为空的状态，不会加载卡住，也不会看到 admin 的本子；
 - 目前 nhentai 同步和 Telegram 登录是管理员单例：只有 `administrator` 用户组可以同步收藏、修改本子设置、导入/扫描 Telegram 本子。新账号要拥有自己的独立同步书库，后续需要再增加各自独立的 nhentai / Telegram 凭据绑定。

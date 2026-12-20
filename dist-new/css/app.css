@@ -1636,6 +1636,40 @@ body {
 .tg-progress { display: none; height: 6px; margin: -4px 0 12px; border-radius: 999px; background: var(--hover); overflow: hidden; }
 .tg-progress.show { display: block; }
 .tg-progress-fill { width: 0; height: 100%; background: var(--primary); border-radius: inherit; transition: width 0.25s ease; }
+
+.net-speed {
+  position: fixed;
+  top: calc(66px + var(--safe-top));
+  right: calc(14px + var(--safe-right));
+  z-index: 30000;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border: 1px solid rgba(255,255,255,.12);
+  border-radius: 999px;
+  background: rgba(18,18,22,.86);
+  color: #fff;
+  font-size: 0.74rem;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 4px 16px rgba(0,0,0,.28);
+  backdrop-filter: blur(12px);
+  pointer-events: none;
+  white-space: nowrap;
+}
+.net-speed.hidden { display: none; }
+.net-speed-spinner {
+  width: 10px;
+  height: 10px;
+  border: 2px solid rgba(255,255,255,.25);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: netSpeedSpin .7s linear infinite;
+}
+#netSpeedLabel { opacity: .9; }
+#netSpeedValue { color: #ffd166; font-weight: 600; }
+@keyframes netSpeedSpin { to { transform: rotate(360deg); } }
 .tg-detail-caption { white-space: pre-wrap; color: var(--text-dim); font-size: 0.86rem; line-height: 1.55; margin: 12px auto 0; max-width: 760px; text-align: left; }
 .tg-source-link { color: var(--primary); font-size: 0.8rem; text-decoration: none; }
 .tg-source-link:hover { text-decoration: underline; }
