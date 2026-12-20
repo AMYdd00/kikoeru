@@ -10,6 +10,8 @@ const telegramBooks = require('./telegram');
 
 const BASE = __dirname;
 const config = JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8'));
+if (process.env.KIKOERU_LLM_BASE_URL) config.llmBaseUrl = process.env.KIKOERU_LLM_BASE_URL;
+if (process.env.KIKOERU_LLM_CONCURRENCY) config.llmConcurrency = Number(process.env.KIKOERU_LLM_CONCURRENCY);
 const db = new DatabaseSync(config.dbPath);
 
 const AUDIO_EXT = new Set(config.audioExtensions.map(x => x.toLowerCase()));
@@ -124,20 +126,21 @@ const ZH_SYSTEM_PROMPT = '你是日语→简体中文翻译器。只把日语词
   '所有日语假名和日语词都必须译出，不得保留日语原文；如果原文已经是中文，只把繁体转成简体，不要翻译成英文或日文。' +
   '音频音轨名里的「トラック」/track 指音轨，不是卡车，必须译成音轨。' +
   '必须输出普通话简体中文，禁止繁体字和粤语用字。只输出译文，不解释，不输出 Markdown。';
-let llmRunning = false;
+const LLM_MAX_CONCURRENCY = Math.max(1, Math.min(8, Number(config.llmConcurrency) || 4));
+let llmActive = 0;
 const llmTasks = [];
 function pumpLlm() {
-  if (llmRunning) return;
-  const item = llmTasks.shift();
-  if (!item) return;
-  llmRunning = true;
-  Promise.resolve()
-    .then(item.task)
-    .then(item.resolve, item.reject)
-    .finally(function() {
-      llmRunning = false;
-      pumpLlm();
-    });
+  while (llmActive < LLM_MAX_CONCURRENCY && llmTasks.length) {
+    const item = llmTasks.shift();
+    llmActive++;
+    Promise.resolve()
+      .then(item.task)
+      .then(item.resolve, item.reject)
+      .finally(function() {
+        llmActive = Math.max(0, llmActive - 1);
+        pumpLlm();
+      });
+  }
 }
 function queueLlm(task, priority) {
   return new Promise(function(resolve, reject) {
@@ -418,17 +421,29 @@ async function translateChunkWithLlm(chunk) {
   return out;
 }
 
+const zhTextInflight = new Map();
 async function translateZhTexts(texts, priority) {
   const missing = [];
   const seen = new Set();
+  const waiters = [];
   for (const text of texts) {
     if (!text || seen.has(text) || zhCache.has(text)) continue;
     seen.add(text);
     // Already-Simplified subtitle lines should not consume the model or enter
     // the translation/retry pipeline at all.
     if (looksAlreadyChinese(text)) continue;
+    const pending = zhTextInflight.get(text);
+    if (pending) {
+      waiters.push(pending.promise);
+      continue;
+    }
     missing.push(text);
+    let resolve, reject;
+    const promise = new Promise(function(res, rej) { resolve = res; reject = rej; });
+    promise.catch(function() {});
+    zhTextInflight.set(text, { promise: promise, resolve: resolve, reject: reject });
   }
+  const chunks = [];
   for (let i = 0; i < missing.length;) {
     const chunk = [];
     let chars = 0;
@@ -439,15 +454,38 @@ async function translateZhTexts(texts, priority) {
       chars += next.length;
       i++;
     }
-    const translated = await queueLlm(() => translateChunkWithLlm(chunk), priority || 0);
-    chunk.forEach((text, idx) => {
+    chunks.push(chunk);
+  }
+  let firstError = null;
+  await Promise.all(chunks.map(async function(chunk) {
+    let translated;
+    try {
+      translated = await queueLlm(() => translateChunkWithLlm(chunk), priority || 0);
+    } catch (e) {
+      firstError = firstError || e;
+      chunk.forEach(function(text) {
+        const entry = zhTextInflight.get(text);
+        if (!entry) return;
+        entry.reject(e);
+        zhTextInflight.delete(text);
+      });
+      return;
+    }
+    chunk.forEach(function(text, idx) {
       const value = translated[idx];
       if (typeof value === 'string' && value && !translationNeedsRetry(text, value)) {
         rememberZh(text, value);
       }
+      const entry = zhTextInflight.get(text);
+      if (entry) {
+        entry.resolve();
+        zhTextInflight.delete(text);
+      }
     });
     checkpointZh();
-  }
+  }));
+  if (waiters.length) await Promise.allSettled(waiters);
+  if (firstError) throw firstError;
   return texts.map(t => zhCache.get(t) || t);
 }
 
@@ -473,6 +511,9 @@ async function zhStatus() {
     cacheCount: zhCache.size,
     cachePath: config.zhCachePath || '',
     backgroundJobs: zhBackgroundJobs,
+    concurrency: LLM_MAX_CONCURRENCY,
+    activeRequests: llmActive,
+    queuedRequests: llmTasks.length,
   };
 }
 
@@ -1085,4 +1126,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { updateJob, finishJob, publicJob, parseCnDuration, parseTimestamp, subtitleCoverage, translateZhTexts, zhStatus, translationIssue, translationNeedsRetry, looksAlreadyChinese };
+module.exports = { updateJob, finishJob, publicJob, parseCnDuration, parseTimestamp, subtitleCoverage, translateZhTexts, zhStatus, translationIssue, translationNeedsRetry, looksAlreadyChinese, server };

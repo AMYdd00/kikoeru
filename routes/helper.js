@@ -55,6 +55,7 @@ function proxyToHelper(helperBasePath, helperPort) {
 router.use('/helper-books', proxyToHelper('/api/books', process.env.HELPER_BOOKS_PORT));
 router.use('/helper-telegram-tags', proxyToHelper('/api/telegram-tags', process.env.HELPER_BOOKS_PORT));
 router.use('/helper-telegram', proxyToHelper('/api/telegram'));
+router.use('/helper/api/zh', proxyToHelper('/api/zh', process.env.HELPER_ZH_PORT || 28904));
 // Translation / zh-cache helper APIs also need the same-origin authenticated path
 // when Kikoeru is accessed through a reverse proxy or Tailscale Funnel.
 router.use('/helper', proxyToHelper(''));

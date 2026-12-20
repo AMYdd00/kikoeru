@@ -20,6 +20,7 @@
   "llmBaseUrl": "http://127.0.0.1:31234/v1",
   "llmModel": "hy-mt3-1.8b",
   "llmTimeoutMs": 120000,
+  "llmConcurrency": 4,
   "zhCachePath": "C:\\path\\to\\kikoeru\\sqlite\\zh-cache.sqlite3",
   "audioExtensions": [
     "mp3",
@@ -45,4 +46,6 @@
     "ssa"
   ]
 }
+
+
 

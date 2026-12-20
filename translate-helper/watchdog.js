@@ -9,6 +9,7 @@ const helperDir = __dirname;
 const services = [
   { name: 'translate/Telegram helper', script: 'server.js', health: 28900, child: null },
   { name: 'books helper', script: 'books-service.js', health: 28902, child: null },
+  { name: 'zh translation helper', script: 'zh-service.js', health: 28904, child: null },
 ];
 let checking = false;
 

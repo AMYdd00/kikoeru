@@ -328,6 +328,7 @@ Copy-Item config.example.json config.json
   "llmBaseUrl": "http://127.0.0.1:31234/v1",
   "llmModel": "hy-mt3-1.8b",
   "llmTimeoutMs": 120000,
+  "llmConcurrency": 4,
   "zhCachePath": "D:\\Kikoeru\\sqlite\\zh-cache.sqlite3"
 }
 ```
@@ -344,6 +345,7 @@ Copy-Item config.example.json config.json
 | `ffprobe` | ffprobe.exe 路径 |
 | `llmBaseUrl` | LM Studio 的 OpenAI 兼容地址 |
 | `llmModel` | 本地翻译模型名 |
+| `llmConcurrency` | 全面汉化请求并行数，默认 4，可设 1–8；需要 LM Studio 自身也开启对应并行数 |
 | `zhCachePath` | 全面汉化缓存数据库 |
 
 > `dbPath` 和 `zhCachePath` 必须是 Windows 宿主机路径，不是 Docker 容器内路径。
@@ -475,6 +477,8 @@ Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
 - 失败译文会带有质检退回提示重译，不会切换模型；
 - 检测拒绝回答、粤语、繁体、日语残留和提示词泄漏；
 - 仍不合格时保留原文，不显示拒绝句。
+- 全面汉化会默认以最多 4 个 LLM 请求并行翻译（`llmConcurrency`），单个批次内也会拆成多个小块并行；实际提速取决于 LM Studio 的并行请求设置和显存；
+- 同一文本正在翻译时，其他请求会等待同一个结果，不会重复调用模型；字幕翻译任务仍由 Faster-Whisper 独立执行。
 
 ---
 
@@ -769,6 +773,7 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - 新账号默认书库为空，填写自己的 nhentai 凭据并点击「同步收藏」后才会出现自己的本子。
 - 需要在 `docker-compose.yml` 的 kikoeru 服务设置与 helper `config.json` 相同的 `HELPER_PROXY_SECRET` / `helperProxySecret`。
 - 本子 API 已拆分为独立的 `books-service.js`（默认 28902），watchdog 同时守护 `server.js`（28900）和 books-service；Kikoeru 的 `/api/helper-books` 通过 `HELPER_BOOKS_PORT` 指向 28902，因此书库更新或重启不会中断正在进行的 TG 扫描；
+- 全面汉化 API 由独立的 `zh-service.js`（默认 28904）提供，Kikoeru 的 `/api/helper/api/zh` 通过 `HELPER_ZH_PORT` 指向它；watchdog 会同时守护该进程；
 
 ---
 
