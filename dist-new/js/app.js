@@ -692,7 +692,19 @@ var allWorks = [];
     // The books grid is rebuilt from the API, so remember its scroll position
     // and loaded-page count before leaving for a book detail.
     if (currentViewPath === '/books' && pathOnly !== '/books') {
-      booksLastView = { scrollTop: content.scrollTop, offset: booksState.offset || 0 };
+      var booksAnchorId = null;
+      var booksAnchorOffset = 0;
+      var booksContentTop = content.getBoundingClientRect().top;
+      var bookCards = content.querySelectorAll('.book-card[data-book-id]');
+      for (var bci = 0; bci < bookCards.length; bci++) {
+        var bookRect = bookCards[bci].getBoundingClientRect();
+        if (bookRect.bottom > booksContentTop + 1) {
+          booksAnchorId = bookCards[bci].getAttribute('data-book-id');
+          booksAnchorOffset = bookRect.top - booksContentTop;
+          break;
+        }
+      }
+      booksLastView = { scrollTop: content.scrollTop, offset: booksState.offset || 0, anchorId: booksAnchorId, anchorOffset: booksAnchorOffset };
     }
     // Leaving the home feed: keep its real DOM + scroll state so going back is instant and exact.
     if (currentViewPath === '/' && pathOnly !== '/' && !location.search && homeViewMode !== 'search') saveHomeSnapshot();
@@ -1144,6 +1156,8 @@ self.setCols = function(n) {
           '<div class="global-section-head"><h2>本子</h2><span>' + (bookData.total || books.length) + ' 本</span></div>' +
           '<div class="books-grid">' + books.map(booksCardHtml).join('') + '</div>' :
           '<div class="global-empty">没有找到匹配的本子</div>';
+        var searchGrid = bookSection.querySelector('.books-grid');
+        if (searchGrid) searchGrid.style.columnCount = String(currentCols || 4);
       }
       renderMasonry(audio);
     } catch (err) {
@@ -2830,7 +2844,7 @@ var seekOpts = [5,10,15,30,60];
   }
 
   function booksCardHtml(book) {
-    return '<article class="book-card" onclick="window.app.navigate(\'/books/' + Number(book.id) + '\')">' +
+    return '<article class="book-card" data-book-id="' + Number(book.id) + '" onclick="window.app.navigate(\'/books/' + Number(book.id) + '\')">' +
       '<div class="book-cover"><img loading="lazy" src="' + esc(booksEndpoint('/' + book.id + '/cover')) + '" alt=""></div>' +
       '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('#' + book.id)) + '</h3>' +
       '<div class="book-card-meta">' + (book.pages || 0) + ' 页' +
@@ -2870,8 +2884,9 @@ var seekOpts = [5,10,15,30,60];
       if (!document.getElementById('booksGrid')) return;
       var books = data.books || [];
       if (!append) grid.innerHTML = '';
+      grid.style.columnCount = (!books.length && !append) ? '1' : String(currentCols || 4);
       if (!books.length && !append) {
-        grid.innerHTML = '<div class="books-empty">还没有本子。点击「同步 nhentai 收藏」开始。</div>';
+        grid.innerHTML = '<div class="books-empty">还没有本子。点击「同步收藏」开始。</div>';
       } else {
         grid.insertAdjacentHTML('beforeend', books.map(booksCardHtml).join(''));
       }
@@ -3015,7 +3030,17 @@ var seekOpts = [5,10,15,30,60];
       while (booksState.offset < wanted && booksState.offset < booksState.total) {
         await loadBooksList(true);
       }
-      requestAnimationFrame(function() { content.scrollTop = Number(restore.scrollTop) || 0; });
+      var applyBooksRestore = function() {
+        var anchor = restore.anchorId && content.querySelector('.book-card[data-book-id="' + restore.anchorId + '"]');
+        if (anchor) {
+          var delta = (anchor.getBoundingClientRect().top - content.getBoundingClientRect().top) - (Number(restore.anchorOffset) || 0);
+          content.scrollTop += delta;
+        } else {
+          content.scrollTop = Number(restore.scrollTop) || 0;
+        }
+      };
+      requestAnimationFrame(applyBooksRestore);
+      setTimeout(applyBooksRestore, 300);
     }
     booksApi('/sync/status').then(function(s) {
       renderBooksSync(s);
