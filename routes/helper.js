@@ -6,7 +6,8 @@ const http = require('http');
 
 const router = express.Router();
 
-function proxyToHelper(helperBasePath) {
+function proxyToHelper(helperBasePath, helperPort) {
+  helperPort = Number(helperPort) || 28900;
   return function(req, res) {
     if (!req.user || !req.user.name) {
       return res.status(401).json({ error: '需要登录' });
@@ -18,14 +19,14 @@ function proxyToHelper(helperBasePath) {
     if (suffix === '/') suffix = '';
     else if (suffix.startsWith('/?')) suffix = '?' + suffix.slice(2);
     if (suffix.length > 1 && suffix.endsWith('/')) suffix = suffix.slice(0, -1);
-    const target = new URL('http://host.docker.internal:28900' + helperBasePath + suffix);
+    const target = new URL('http://host.docker.internal:' + helperPort + helperBasePath + suffix);
     target.searchParams.delete('token');
 
     const headers = Object.assign({}, req.headers);
     delete headers.authorization;
     delete headers.host;
     delete headers['content-length'];
-    headers.host = 'host.docker.internal:28900';
+    headers.host = 'host.docker.internal:' + helperPort;
     headers['x-kikoeru-user'] = encodeURIComponent(String(req.user.name));
     headers['x-kikoeru-group'] = encodeURIComponent(String(req.user.group || ''));
     headers['x-kikoeru-proxy-secret'] = secret;
@@ -51,7 +52,7 @@ function proxyToHelper(helperBasePath) {
   };
 }
 
-router.use('/helper-books', proxyToHelper('/api/books'));
+router.use('/helper-books', proxyToHelper('/api/books', process.env.HELPER_BOOKS_PORT));
 router.use('/helper-telegram', proxyToHelper('/api/telegram'));
 // Translation / zh-cache helper APIs also need the same-origin authenticated path
 // when Kikoeru is accessed through a reverse proxy or Tailscale Funnel.

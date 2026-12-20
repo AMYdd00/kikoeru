@@ -1,4 +1,4 @@
-{
+﻿{
   "port": 28900,
   "dbPath": "C:\\path\\to\\kikoeru\\sqlite\\db.sqlite3",
   "libraryRoots": {
@@ -14,6 +14,7 @@
   "telegramRoot": "C:\\path\\to\\telegram-books",
   "telegramCoverRoot": "C:\\path\\to\\kikoeru\\books\\covers\\telegram",
   "helperProxySecret": "replace-with-the-same-random-secret-used-by-kikoeru",
+  "booksServicePort": 28902,
   "logFile": "latest.log",
   "ffprobe": "C:\\path\\to\\ffmpeg\\bin\\ffprobe.exe",
   "llmBaseUrl": "http://127.0.0.1:31234/v1",
@@ -44,3 +45,4 @@
     "ssa"
   ]
 }
+

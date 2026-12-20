@@ -39,6 +39,7 @@ db.exec(`
     page_files_json TEXT NOT NULL DEFAULT '[]',
     download_state TEXT NOT NULL DEFAULT 'none',
     download_error TEXT,
+    manual_added INTEGER NOT NULL DEFAULT 0,
     upload_date INTEGER,
     synced_at INTEGER,
     meta_json TEXT,
@@ -85,6 +86,7 @@ db.exec(`
         page_files_json TEXT NOT NULL DEFAULT '[]',
         download_state TEXT NOT NULL DEFAULT 'none',
         download_error TEXT,
+        manual_added INTEGER NOT NULL DEFAULT 0,
         upload_date INTEGER,
         synced_at INTEGER,
         meta_json TEXT,
@@ -102,6 +104,10 @@ db.exec(`
     `);
     db.exec('DROP TABLE books_old_owner_migration');
     db.exec('COMMIT');
+  }
+  columns = db.prepare('PRAGMA table_info(books)').all();
+  if (!columns.some(function(c) { return c.name === 'manual_added'; })) {
+    db.exec('ALTER TABLE books ADD COLUMN manual_added INTEGER NOT NULL DEFAULT 0');
   }
 }
 
@@ -538,7 +544,7 @@ function listBooks(url, owner) {
   const tag = String(url.searchParams.get('tag') || '').trim();
   const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
   const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || 40)));
-  const where = ['in_favorites = 1', 'owner = ?'];
+  const where = ['(in_favorites = 1 OR manual_added = 1)', 'owner = ?'];
   const params = [owner];
   if (q) { where.push('(title_pretty LIKE ? OR title_en LIKE ? OR title_ja LIKE ?)'); params.push('%' + q + '%', '%' + q + '%', '%' + q + '%'); }
   if (tag) { where.push('tags_json LIKE ?'); params.push('%"slug":"' + tag.replace(/"/g, '') + '"%'); }
@@ -549,7 +555,7 @@ function listBooks(url, owner) {
 
 function allTags(owner) {
   const counts = new Map();
-  for (const row of db.prepare('SELECT tags_json FROM books WHERE in_favorites = 1 AND owner = ?').all(owner)) {
+  for (const row of db.prepare('SELECT tags_json FROM books WHERE (in_favorites = 1 OR manual_added = 1) AND owner = ?').all(owner)) {
     for (const tag of tagsFromJson(row.tags_json)) {
       if (!tag || !tag.slug) continue;
       const key = tag.type + ':' + tag.slug;
@@ -559,6 +565,70 @@ function allTags(owner) {
     }
   }
   return Array.from(counts.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+}
+
+function parseNhentaiQuery(raw) {
+  let value = String(raw || '').trim();
+  if (!value) return 0;
+  let match = value.match(/^#?\s*(\d+)$/);
+  if (match) return Number(match[1]);
+  match = value.match(/^(?:g|gallery)\/(\d+)(?:[/?#]|$)/i);
+  if (match) return Number(match[1]);
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) value = 'https://' + value;
+  try {
+    const u = new URL(value);
+    if (!/^(?:www\.)?nhentai\.net$/i.test(u.hostname)) return 0;
+    match = u.pathname.match(/\/g\/(\d+)(?:\/|$)/i);
+    return match ? Number(match[1]) : 0;
+  } catch (e) { return 0; }
+}
+
+async function fetchGalleryForImport(raw, owner) {
+  const id = parseNhentaiQuery(raw);
+  if (!id || !Number.isSafeInteger(id)) throw jsonError('请输入 nhentai 本子号或链接', 400, 'NH_BAD_QUERY');
+  let detail;
+  try {
+    detail = await curlJson('/galleries/' + id, { timeout: 60 }, owner);
+  } catch (err) {
+    if (err && err.code === 'NH_API' && /HTTP 404/.test(String(err.message || ''))) {
+      throw jsonError('没有找到这个 nhentai 本子', 404, 'NH_NOT_FOUND');
+    }
+    throw err;
+  }
+  return detail;
+}
+
+async function lookupNhentaiBook(raw, owner) {
+  const detail = await fetchGalleryForImport(raw, owner);
+  const id = Number(detail.id) || parseNhentaiQuery(raw);
+  const title = titleOf(detail);
+  const row = db.prepare('SELECT in_favorites, manual_added, download_state, page_files_json, favorite_rank FROM books WHERE id = ? AND owner = ?').get(id, owner);
+  const inLibrary = !!(row && (row.in_favorites === 1 || row.manual_added === 1));
+  return {
+    id: id,
+    media_id: String(detail.media_id || ''),
+    title: title.pretty || title.en || title.ja || String(id),
+    title_en: title.en,
+    title_ja: title.ja,
+    num_pages: detail.num_pages || 0,
+    num_favorites: detail.num_favorites || 0,
+    tags: normalizeTags(detail),
+    cover_url: coverRemoteUrl(detail.cover || {}),
+    inLibrary: inLibrary,
+    readable: !!(row && row.download_state === 'done' && tagsFromJson(row.page_files_json).length > 0),
+    download_state: row ? row.download_state : 'none',
+    favorite_rank: row ? row.favorite_rank : null,
+  };
+}
+
+async function importNhentaiBook(raw, owner) {
+  const detail = await fetchGalleryForImport(raw, owner);
+  const id = Number(detail.id) || parseNhentaiQuery(raw);
+  upsertDetail(detail, { owner: owner, favorite_rank: null });
+  db.prepare('UPDATE books SET manual_added = 1 WHERE id = ? AND owner = ?').run(id, owner);
+  const result = await downloadBook(id, owner);
+  const row = db.prepare('SELECT ' + bookCols + ' FROM books WHERE id = ? AND owner = ?').get(id, owner);
+  return { ok: true, pages: result.pages, book: publicBook(row) };
 }
 
 async function downloadBook(id, owner) {
@@ -659,6 +729,14 @@ async function handle(req, res, url) {
       if (body.clearUserToken) setSetting('userToken', '', ctx.owner);
       if (Object.prototype.hasOwnProperty.call(body, 'autoDownload')) setSetting('autoDownload', body.autoDownload ? 'true' : 'false', ctx.owner);
       return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && p === '/api/books/lookup') {
+      const body = await readBody(req);
+      return sendJson(res, 200, await lookupNhentaiBook(body.query, ctx.owner));
+    }
+    if (req.method === 'POST' && p === '/api/books/import') {
+      const body = await readBody(req);
+      return sendJson(res, 200, await importNhentaiBook(body.id, ctx.owner));
     }
     let m = p.match(/^\/api\/books\/(\d+)$/);
     if (req.method === 'GET' && m) {

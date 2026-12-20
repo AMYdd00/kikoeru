@@ -1,11 +1,11 @@
-﻿# Kikoeru 自托管音声媒体库（定制版）
+# Kikoeru 自托管音声媒体库（定制版）
 
 > 一个面向 DLsite 同人音声收藏的 self-hosted 媒体库。基于 Kikoeru 后端，前端用原生 HTML/CSS/JS 重写，并加入本地模型全面汉化、Faster-Whisper 字幕翻译、任务队列、Windows 守护，以及 nhentai 收藏同步的本子图库。
 >
 > 所有翻译都在你自己的电脑上完成，不上传音声、字幕或文本到在线翻译服务。
 
 - 仓库：<https://github.com/<your-account>/kikoeru>
-- 前端静态资源版本：`v123`
+- 前端静态资源版本：`v124`
 - 许可证：GPL-3.0
 
 ---
@@ -675,7 +675,8 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - 公开频道和账号已加入的私密频道都可以读取；
 - 暂不支持 `t.me/+邀请码`；请先加入频道，再粘贴帖子链接；
 - 暂时只下载图片/相册，不下载 zip/PDF 文档；
-- Telegram 下载任务一次只跑一个，避免触发限流；点击「扫描收藏」不会新建多个任务，已有任务运行时再次调用会被拒绝，页面刷新/重新进入不会取消，服务器会继续执行并恢复进度；\n- 目前 TG 扫描任务在 helper 进程中运行，helper 重启或崩溃会中断当前任务；TG 扫描仅管理员账号可见；
+- Telegram 下载任务一次只跑一个，避免触发限流；点击「扫描收藏」不会新建多个任务，已有任务运行时再次调用会被拒绝，页面刷新/重新进入不会取消，服务器会继续执行并恢复进度；
+- 目前 TG 扫描任务在 helper 进程中运行，helper 重启或崩溃会中断当前任务；TG 扫描仅管理员账号可见；
 - 「扫描收藏」会扫描 Telegram 的已保存消息，最多检查最近 5000 条，提取其中的 `telegra.ph` 本子预览链接并依次下载；
 - 预览链接会按 Telegraph 页面顺序下载全部页面图片，而不是只取 Telegram 帖子里的封面或视频预览图；
 - 只有 `t.me` 链接、没有 `telegra.ph` 预览的已保存消息不会被扫描自动下载，避免误把视频预览封面当成漫画；
@@ -756,8 +757,13 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - 页面加载、音声缓冲和本子图片加载时，右上角会显示实时加载速度；页面切换、音频缓冲和本子预览/阅读共用同一套测速显示。
 - 代理会校验登录 JWT，并把用户名和用户组传给 helper；helper 使用 `helperProxySecret` 校验请求确实来自 Kikoeru 后端；
 - 现有的本子库归属 `admin`；新账号初始是本子库为空的状态，不会加载卡住，也不会看到 admin 的本子；
-- 每个账号都可以打开「我的本子 → 设置」，填写自己的 nhentai API Key 或 User Token，并同步自己的收藏、下载缺失本子；同步任务、收藏、封面和阅读文件都按 owner 隔离；\n- 每个账号有独立的 nhentai API Key / User Token / autoDownload 设置；仓库目录、代理和 API 地址仍由管理员统一配置；\n- Telegram 登录仍是管理员单例：只有 `administrator` 可以导入/扫描 Telegram 本子；\n- 新账号默认书库为空，填写自己的 nhentai 凭据并点击「同步收藏」后才会出现自己的本子。
+- 每个账号都可以打开「我的本子 → 设置」，填写自己的 nhentai API Key 或 User Token，并同步自己的收藏、下载缺失本子；同步任务、收藏、封面和阅读文件都按 owner 隔离；
+- 本子页支持输入 nhentai 链接或本子号，先弹出搜索结果，用户确认后才下载并加入当前账号书库；手动导入通过 `manual_added` 标记保留；
+- 每个账号有独立的 nhentai API Key / User Token / autoDownload 设置；仓库目录、代理和 API 地址仍由管理员统一配置；
+- Telegram 登录仍是管理员单例：只有 `administrator` 可以导入/扫描 Telegram 本子；
+- 新账号默认书库为空，填写自己的 nhentai 凭据并点击「同步收藏」后才会出现自己的本子。
 - 需要在 `docker-compose.yml` 的 kikoeru 服务设置与 helper `config.json` 相同的 `HELPER_PROXY_SECRET` / `helperProxySecret`。
+- 本子 API 已拆分为独立的 `books-service.js`（默认 28902），watchdog 同时守护 `server.js`（28900）和 books-service；Kikoeru 的 `/api/helper-books` 通过 `HELPER_BOOKS_PORT` 指向 28902，因此书库更新或重启不会中断正在进行的 TG 扫描；
 
 ---
 
@@ -1015,5 +1021,6 @@ Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
 - License: GPL-3.0-only，详见 [LICENSE](LICENSE)
 
 本项目保留上游版权与许可证。前端定制、翻译 helper、本地化逻辑作为同仓库扩展发布。
+
 
 

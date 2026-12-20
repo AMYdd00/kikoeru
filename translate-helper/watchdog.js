@@ -4,16 +4,17 @@ const http = require('http');
 const path = require('path');
 const { spawn } = require('child_process');
 
-const helperDir = __dirname;
-const serverJs = path.join(helperDir, 'server.js');
 const nodeExe = process.execPath;
-const healthUrl = 'http://127.0.0.1:28900/health';
-let child = null;
+const helperDir = __dirname;
+const services = [
+  { name: 'translate/Telegram helper', script: 'server.js', health: 28900, child: null },
+  { name: 'books helper', script: 'books-service.js', health: 28902, child: null },
+];
 let checking = false;
 
-function checkHealth() {
+function checkHealth(port) {
   return new Promise(resolve => {
-    const req = http.get(healthUrl, { timeout: 2500 }, res => {
+    const req = http.get('http://127.0.0.1:' + port + '/health', { timeout: 2500 }, res => {
       res.resume();
       resolve(res.statusCode === 200);
     });
@@ -26,16 +27,18 @@ async function ensureServer() {
   if (checking) return;
   checking = true;
   try {
-    const healthy = await checkHealth();
-    if (healthy) return;
-    if (child && !child.killed) return;
-    child = spawn(nodeExe, [serverJs], {
-      cwd: helperDir,
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    child.on('exit', () => { child = null; });
-    child.on('error', () => { child = null; });
+    for (const service of services) {
+      const healthy = await checkHealth(service.health);
+      if (healthy) continue;
+      if (service.child && !service.child.killed) continue;
+      service.child = spawn(nodeExe, [path.join(helperDir, service.script)], {
+        cwd: helperDir,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      service.child.on('exit', function() { service.child = null; });
+      service.child.on('error', function() { service.child = null; });
+    }
   } finally {
     checking = false;
   }

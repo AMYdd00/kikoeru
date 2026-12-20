@@ -3451,6 +3451,62 @@ var seekOpts = [5,10,15,30,60];
     }).catch(function(err) { toast(err.message || '保存失败', 'error'); });
   };
 
+  function showNhentaiSearchResult(result) {
+    var tags = (result.tags || []).slice(0, 14).map(function(tag) {
+      return '<span class="nhentai-result-tag">' + esc(tag.name || '') + '</span>';
+    }).join('');
+    var cover = result.cover_url ? '<div class="nhentai-result-cover"><img src="' + esc(result.cover_url) + '" alt="" referrerpolicy="no-referrer" onerror="this.parentElement.style.display=\'none\'"></div>' : '';
+    var status = result.readable ? '已在本子库并已下载' : (result.inLibrary ? '已在本子库，尚未下载' : '还不在本子库');
+    var action = result.readable
+      ? '<button id="nhentaiConfirmBtn" class="btn-primary" onclick="window.app.nhentaiOpen(' + Number(result.id) + ')">打开本子</button>'
+      : '<button id="nhentaiConfirmBtn" class="btn-primary" onclick="window.app.nhentaiDownload(' + Number(result.id) + ')">确认下载</button>';
+    showDialog('<div class="dialog-overlay" onclick="window.app.closeDialog()"><div class="dialog nhentai-result-dialog" onclick="event.stopPropagation()">' +
+      '<h3>nhentai 搜索结果</h3>' +
+      '<div class="nhentai-result">' + cover + '<div class="nhentai-result-info">' +
+      '<div class="nhentai-result-id">#' + Number(result.id) + '</div>' +
+      '<div class="nhentai-result-title">' + esc(result.title || '') + '</div>' +
+      (result.title_ja && result.title_ja !== result.title ? '<div class="nhentai-result-sub">' + esc(result.title_ja) + '</div>' : '') +
+      '<p class="nhentai-result-meta">' + (result.num_pages || 0) + ' 页 · ' + esc(status) + '</p>' +
+      '<div class="nhentai-result-tags">' + tags + '</div>' +
+      '</div></div>' +
+      '<div class="dialog-btns">' + action + '<button type="button" class="btn-secondary" onclick="window.app.closeDialog()">取消</button></div>' +
+      '<p class="books-hint">确认后会下载这个本子，并保存到当前账号的本子库。</p>' +
+      '</div></div>');
+  }
+
+  self.nhentaiSearch = function() {
+    var input = document.getElementById('nhentaiSearchInput');
+    var btn = document.getElementById('nhentaiSearchBtn');
+    var query = input ? input.value.trim() : '';
+    if (!query) { toast('请输入 nhentai 本子号或链接', 'error'); return; }
+    if (btn) { btn.disabled = true; btn.textContent = '搜索中…'; }
+    booksApi('/lookup', { method: 'POST', body: { query: query } }).then(function(result) {
+      if (btn) { btn.disabled = false; btn.textContent = '搜索本子'; }
+      showNhentaiSearchResult(result);
+    }).catch(function(err) {
+      if (btn) { btn.disabled = false; btn.textContent = '搜索本子'; }
+      toast(err.message || '搜索失败', 'error');
+    });
+  };
+
+  self.nhentaiOpen = function(id) {
+    self.closeDialog();
+    navigate('/books/' + Number(id));
+  };
+
+  self.nhentaiDownload = function(id) {
+    var btn = document.getElementById('nhentaiConfirmBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '下载中…'; }
+    booksApi('/import', { method: 'POST', body: { id: Number(id) } }).then(function() {
+      self.closeDialog();
+      toast('下载完成，已加入本子库');
+      navigate('/books/' + Number(id));
+    }).catch(function(err) {
+      if (btn) { btn.disabled = false; btn.textContent = '确认下载'; }
+      toast(err.message || '下载失败', 'error');
+    });
+  };
+
   self.booksRead = function(id) {
     var card = document.getElementById('bookDetailRead');
     if (card && card.disabled) { toast('该本子还没有下载完成', 'error'); return; }
@@ -3481,6 +3537,8 @@ var seekOpts = [5,10,15,30,60];
       '<div class="books-head-actions"><button class="btn-primary" id="booksSyncBtn" onclick="window.app.booksSync()">同步收藏</button>' +
       '<button class="books-settings-icon" onclick="window.app.booksToggleSettings()" title="设置" aria-label="设置"><span class="material-symbols-rounded">settings</span></button></div></div>' +
       '<span class="books-count-inline"><span id="booksCount">0 本</span> · 收藏顺序</span></div>' +
+      '<div class="tg-import-row books-search-row"><input id="nhentaiSearchInput" type="text" placeholder="输入 nhentai 本子号或链接，例如 123456 或 https://nhentai.net/g/123456/" autocomplete="off"><button id="nhentaiSearchBtn" class="nhentai-search-btn" onclick="window.app.nhentaiSearch()">搜索本子</button></div>' +
+      '<div class="books-hint books-search-note">输入本子号或链接后先显示搜索结果，确认后才会加入当前账号的本子库并下载。</div>' +
       '<div id="booksSyncBar" class="books-sync-bar"></div>' +
       '<div id="booksSettingsPanel" class="books-settings hidden">' +
       '<h3>nhentai 收藏设置</h3>' +
@@ -3500,6 +3558,10 @@ var seekOpts = [5,10,15,30,60];
     content.scrollTop = 0;
     booksState.offset = 0;
     booksState.total = 0;
+    var nhentaiInput = document.getElementById('nhentaiSearchInput');
+    if (nhentaiInput) nhentaiInput.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter') { e.preventDefault(); self.nhentaiSearch(); }
+    });
     await loadBooksList(false);
     if (restore) {
       var wanted = Math.max(0, Number(restore.offset) || 0);
