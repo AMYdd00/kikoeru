@@ -2831,6 +2831,15 @@ var seekOpts = [5,10,15,30,60];
     return card;
   }
 
+  function bindBookPreviewGrid(id) {
+    var grid = document.getElementById(id);
+    if (!grid) return;
+    var cards = Array.prototype.slice.call(grid.children);
+    if (!cards.length) return;
+    bookMasonryStates.set(grid, { cards: cards });
+    renderBookMasonry(grid);
+  }
+
   function waitBookImages(cards, timeoutMs) {
     var imgs = [];
     cards.forEach(function(card) {
@@ -3220,10 +3229,10 @@ var seekOpts = [5,10,15,30,60];
         var thumbs = '';
         for (var pi = 1; pi <= book.pages; pi++) {
           thumbs += '<button class="book-preview-item" onclick="window.app.booksOpenReader(' + Number(book.id) + ',' + pi + ')">' +
-            '<img loading="lazy" src="' + esc(booksEndpoint('/' + book.id + '/page/' + pi)) + '" alt="第 ' + pi + ' 页"></button>';
+            '<img loading="eager" src="' + esc(booksEndpoint('/' + book.id + '/page/' + pi)) + '" alt="第 ' + pi + ' 页"></button>';
         }
         previewHtml = '<div class="book-preview"><div class="book-preview-head"><h2>预览</h2><span>' + (book.pages || 0) + ' 页</span></div>' +
-          '<div class="book-preview-grid">' + thumbs + '</div></div>';
+          '<div class="books-grid book-preview-grid" id="bookPreviewGrid">' + thumbs + '</div></div>';
       }
       content.innerHTML = '<div class="book-detail fade-in">' +
         '<button class="book-back" onclick="window.app.navigate(\'/books\')">← 返回本子</button>' +
@@ -3239,6 +3248,7 @@ var seekOpts = [5,10,15,30,60];
         (book.readable ? '<p class="books-hint">共 ' + (book.pages || 0) + ' 页，点击右侧预览任意页开始阅读。</p>' : '<p class="books-hint">点击下载会保存为 zip 并解压到本地仓库。</p>') +
         '</div></div>' + previewHtml + '</div>';
       applyWorkCoverColor(coverUrl, '.book-detail');
+      bindBookPreviewGrid('bookPreviewGrid');
     } catch (err) {
       content.innerHTML = '<div class="books-empty">加载失败：' + esc(err.message || '未知错误') + '</div>';
     }
@@ -3539,9 +3549,9 @@ var seekOpts = [5,10,15,30,60];
       if (book.readable) {
         for (var i = 1; i <= book.pages; i++) {
           previews += '<button class="book-preview-item" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '/read?page=' + i + '\')">' +
-            '<img loading="lazy" src="' + esc(telegramEndpoint('/books/' + book.id + '/page/' + i)) + '" alt="第 ' + i + ' 页"></button>';
+            '<img loading="eager" src="' + esc(telegramEndpoint('/books/' + book.id + '/page/' + i)) + '" alt="第 ' + i + ' 页"></button>';
         }
-        previews = '<div class="book-preview"><div class="book-preview-head"><h2>预览</h2><span>' + book.pages + ' 页</span></div><div class="book-preview-grid">' + previews + '</div></div>';
+        previews = '<div class="book-preview"><div class="book-preview-head"><h2>预览</h2><span>' + book.pages + ' 页</span></div><div class="books-grid book-preview-grid" id="tgPreviewGrid">' + previews + '</div></div>';
       }
       content.innerHTML = '<div class="book-detail fade-in">' +
         '<button class="book-back" onclick="window.app.navigate(\'/telegram\')">← 返回 TG 本子</button>' +
@@ -3553,6 +3563,7 @@ var seekOpts = [5,10,15,30,60];
         '<div class="book-detail-actions"><button class="btn-primary" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '/read\')" ' + (book.readable ? '' : 'disabled') + '>' + (book.readable ? '开始阅读' : '未下载') + '</button></div>' +
         '</div></div>' + previews + '</div>';
       applyWorkCoverColor(coverUrl, '.book-detail');
+      bindBookPreviewGrid('tgPreviewGrid');
     } catch (err) {
       content.innerHTML = '<div class="books-empty">加载失败：' + esc(err.message || '未知错误') + '</div>';
     }

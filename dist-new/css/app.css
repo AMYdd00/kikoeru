@@ -1673,8 +1673,8 @@ body {
 .book-preview-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
 .book-preview-head h2 { margin: 0; font-size: 1.05rem; }
 .book-preview-head span { color: var(--text-dim); font-size: 0.75rem; }
-.book-preview-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; }
-.book-preview-item { padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #151517; cursor: pointer; }
+.book-preview-grid { display: block; }
+.book-preview-item { display: block; width: 100%; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #151517; cursor: pointer; }
 .book-preview-item img { display: block; width: 100%; height: auto; }
 .book-reader { position: fixed; inset: 0; z-index: 20000; background: #000; color: #fff; display: flex; flex-direction: column; }
 .book-reader-bar { position: relative; z-index: 5; display: flex; align-items: center; gap: 14px; padding: 8px 12px; background: rgba(12,12,14,0.94); border-bottom: 1px solid rgba(255,255,255,0.1); flex: 0 0 auto; }
@@ -1693,7 +1693,7 @@ body {
   .books-count-inline { margin-left: 0; }
   .book-detail-main { flex-direction: column; }
   .book-detail-cover { width: min(220px, 62vw); }
-  .book-preview-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .book-preview-grid { display: block; }
   .book-reader-bar { padding: 6px 9px; }
 }
 
