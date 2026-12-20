@@ -27,6 +27,7 @@ let indexCache = null;
 let indexAt = 0;
 const thumbPromises = new Map();
 let compatEncoder = null;
+let compatFallbackToSoftware = false;
 const codecCache = new Map();
 
 function normalizeTitle(text) {
@@ -306,6 +307,7 @@ function metaPendingCount(entries) {
   return pending;
 }
 function pickCompatEncoder() {
+  if (compatFallbackToSoftware) return 'libx264';
   if (compatEncoder) return compatEncoder;
   const configured = String(appConfig.recordingCompatEncoder || 'auto').trim();
   if (configured && configured !== 'auto') {
@@ -426,51 +428,87 @@ async function handle(req, res, url) {
       const fresh = buildIndex(false).byId.get(item.id) || item;
       const variant = fresh.variants.find(function(v) { return v.ext === ext && v.kind === 'video'; });
       if (!variant || !variant.path) return sendJson(res, 400, { error: '没有可转码的视频文件' });
-      const encoder = pickCompatEncoder();
-      const args = ['-hide_banner', '-loglevel', 'error', '-i', variant.path,
-        '-map', '0:v:0?', '-map', '0:a:0?', '-c:v', encoder];
-      if (encoder === 'h264_nvenc') {
-        args.push('-preset', 'p4', '-tune', 'll', '-g', '30', '-keyint_min', '30', '-sc_threshold', '0', '-bf', '0', '-b:v', '4M', '-maxrate', '6M', '-bufsize', '12M');
-      } else {
-        args.push('-preset', 'veryfast', '-crf', '26', '-g', '30', '-keyint_min', '30', '-bf', '0', '-maxrate', '6M', '-bufsize', '12M');
-      }
-      args.push('-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-ac', '2',
-        '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1');
-      let child;
-      try {
-        child = spawn(ffmpegPath(), args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-      } catch (e) {
-        return sendJson(res, 500, { error: '转码进程启动失败' });
-      }
-      let started = false;
-      let stderr = '';
-      let sentError = false;
-      const fail = function(status, message) {
-        if (sentError || res.headersSent || res.destroyed) return;
-        sentError = true;
-        sendJson(res, status, { error: message, detail: stderr.slice(-400) });
+      const preferred = pickCompatEncoder();
+      const encoders = preferred === 'h264_nvenc' ? ['h264_nvenc', 'libx264'] : [preferred];
+      const buildArgs = function(encoder) {
+        const args = ['-hide_banner', '-loglevel', 'error', '-i', variant.path,
+          '-map', '0:v:0?', '-map', '0:a:0?', '-c:v', encoder];
+        if (encoder === 'h264_nvenc') {
+          args.push('-preset', 'p4', '-tune', 'll', '-g', '30', '-keyint_min', '30', '-sc_threshold', '0', '-bf', '0', '-b:v', '4M', '-maxrate', '6M', '-bufsize', '12M');
+        } else {
+          args.push('-preset', 'veryfast', '-crf', '26', '-g', '30', '-keyint_min', '30', '-bf', '0', '-maxrate', '6M', '-bufsize', '12M');
+        }
+        args.push('-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-ac', '2',
+          '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1');
+        return args;
       };
-      child.stdout.once('data', function(chunk) {
-        if (res.destroyed) { try { child.kill(); } catch (e) {} return; }
-        started = true;
-        res.writeHead(200, {
-          'Content-Type': 'video/mp4',
-          'Cache-Control': 'no-store',
-          'Accept-Ranges': 'none',
-          'X-Compat-Encoder': encoder,
-        });
-        res.write(chunk);
-        child.stdout.pipe(res);
-      });
-      child.stderr.on('data', function(chunk) { stderr = (stderr + chunk.toString()).slice(-1200); });
-      child.on('error', function() { fail(500, '转码进程启动失败'); });
-      child.on('close', function(code) {
-        if (!started) fail(503, '兼容转码失败：' + (stderr || ('ffmpeg exit ' + code)));
-        else if (!res.writableEnded) res.end();
-      });
+      let closed = false;
+      let activeChild = null;
       res.on('close', function() {
-        try { child.kill(); } catch (e) {}
+        closed = true;
+        try { if (activeChild) activeChild.kill(); } catch (e) {}
       });
+      const tryEncoder = function(index) {
+        if (closed || res.destroyed || res.headersSent) return;
+        const encoder = encoders[index];
+        let child;
+        try {
+          child = spawn(ffmpegPath(), buildArgs(encoder), { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        } catch (e) {
+          if (index + 1 < encoders.length) return tryEncoder(index + 1);
+          return sendJson(res, 500, { error: '转码进程启动失败' });
+        }
+        activeChild = child;
+        let started = false;
+        let settled = false;
+        let stderr = '';
+        let initTimer = 0;
+        const failedBeforeStart = function(message) {
+          if (settled) return;
+          settled = true;
+          if (initTimer) { clearTimeout(initTimer); initTimer = 0; }
+          if (activeChild === child) activeChild = null;
+          if (!closed && !res.destroyed && index + 1 < encoders.length) {
+            console.warn('[recordings] compat encoder ' + encoder + ' failed, falling back to ' + encoders[index + 1] + ':', message.slice(0, 180));
+            if (encoder === 'h264_nvenc') compatFallbackToSoftware = true;
+            tryEncoder(index + 1);
+          } else if (!closed && !res.destroyed && !res.headersSent) {
+            sendJson(res, 503, { error: '兼容转码失败：' + message, detail: stderr.slice(-400), encoder: encoder });
+          }
+        };
+        child.stdout.once('data', function(chunk) {
+          if (closed || res.destroyed) { try { child.kill(); } catch (e) {} return; }
+          started = true;
+          if (initTimer) { clearTimeout(initTimer); initTimer = 0; }
+          res.writeHead(200, {
+            'Content-Type': 'video/mp4',
+            'Cache-Control': 'no-store',
+            'Accept-Ranges': 'none',
+            'X-Compat-Encoder': encoder,
+          });
+          res.write(chunk);
+          child.stdout.pipe(res);
+        });
+        child.stderr.on('data', function(chunk) { stderr = (stderr + chunk.toString()).slice(-1200); });
+        if (index + 1 < encoders.length) {
+          initTimer = setTimeout(function() {
+            initTimer = 0;
+            if (settled || started) return;
+            try { child.kill(); } catch (e) {}
+          }, 6000);
+        }
+        child.on('error', function() { if (!started) failedBeforeStart('转码进程启动失败'); });
+        child.on('close', function(code) {
+          if (settled) return;
+          if (!started) {
+            failedBeforeStart(stderr || ('ffmpeg exit ' + code));
+            return;
+          }
+          settled = true;
+          if (!res.writableEnded) res.end();
+        });
+      };
+      tryEncoder(0);
       return;
     }
     if ((req.method === 'GET' || req.method === 'HEAD') && p === '/api/recordings/media') {
