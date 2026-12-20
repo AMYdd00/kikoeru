@@ -930,6 +930,8 @@ var allWorks = [];
     var btag = path.match(/^\/books\/tag\/([^/]+)$/);
     if (btag) return ['/books/tag/:slug', showBookTagSearchPage, [decodeURIComponent(btag[1])]];
     if (path === '/telegram') return ['/telegram', showTelegramPage, []];
+    var tgTag = path.match(/^\/telegram\/tag\/([^/]+)$/);
+    if (tgTag) return ['/telegram/tag/:canonical', showTelegramTagSearchPage, [decodeURIComponent(tgTag[1])]];
     if (path === '/search') return ['/search', showGlobalSearchPage, []];
     var tm = path.match(/^\/telegram\/(\d+)(?:\/(read))?$/);
     if (tm) {
@@ -1445,6 +1447,7 @@ self.setCols = function(n) {
     content.innerHTML = '<div class="global-search-page fade-in">' +
       '<div class="global-search-head"><h1>搜索结果</h1><p id="globalSearchSummary">正在搜索“' + esc(q) + '”…</p></div>' +
       '<div id="globalBookResults"></div>' +
+      '<div id="globalTelegramResults"></div>' +
       '<h2 class="global-section-title">音声作品</h2>' +
       '</div>';
     content.scrollTop = 0;
@@ -1452,13 +1455,16 @@ self.setCols = function(n) {
       var results = await Promise.all([
         booksApi('?q=' + encodeURIComponent(q) + '&limit=100').catch(function() { return { books: [], total: 0 }; }),
         API.getWorks({ keyword: q, page: 1 }).catch(function() { return { works: [], pagination: { totalCount: 0 } }; }),
+        telegramTagsApi('/search?q=' + encodeURIComponent(q) + '&limit=100').catch(function() { return { books: [], total: 0 }; }),
       ]);
       var bookData = results[0] || { books: [], total: 0 };
       var audioData = results[1] || { works: [], pagination: {} };
+      var tgData = results[2] || { books: [], total: 0 };
       var books = bookData.books || [];
       var audio = audioData.works || [];
+      var tgBooks = tgData.books || [];
       var summary = document.getElementById('globalSearchSummary');
-      if (summary) summary.textContent = '本子 ' + (bookData.total || books.length) + ' 本 · 音声 ' + (audioData.pagination && audioData.pagination.totalCount != null ? audioData.pagination.totalCount : audio.length) + ' 个';
+      if (summary) summary.textContent = '本子 ' + (bookData.total || books.length) + ' 本 · TG 本子 ' + (tgData.total || tgBooks.length) + ' 本 · 音声 ' + (audioData.pagination && audioData.pagination.totalCount != null ? audioData.pagination.totalCount : audio.length) + ' 个';
       var bookSection = document.getElementById('globalBookResults');
       if (bookSection) {
         if (books.length) {
@@ -1471,6 +1477,15 @@ self.setCols = function(n) {
         } else {
           bookSection.innerHTML = '<div class="global-empty">没有找到匹配的本子</div>';
         }
+      }
+      var tgSection = document.getElementById('globalTelegramResults');
+      if (tgSection && tgBooks.length) {
+        tgSection.innerHTML = '<div class="global-section-head"><h2>TG 本子</h2><span>' + (tgData.total || tgBooks.length) + ' 本</span></div>' +
+          '<div class="books-grid" id="globalTelegramGrid"></div>';
+        var tgGrid = document.getElementById('globalTelegramGrid');
+        var tgState = { cards: tgBooks.map(telegramCardElement) };
+        bookMasonryStates.set(tgGrid, tgState);
+        await renderBookMasonry(tgGrid);
       }
       renderMasonry(audio);
     } catch (err) {
@@ -3871,6 +3886,98 @@ var seekOpts = [5,10,15,30,60];
     });
   }
 
+  function telegramTagsEndpoint(path) {
+    return '/api/helper-telegram-tags' + (path || '');
+  }
+
+  function telegramTagsApi(path, options) {
+    options = options || {};
+    return fetch(telegramTagsEndpoint(path), {
+      method: options.method || 'GET',
+      headers: (function() {
+        var h = { 'Content-Type': 'application/json' };
+        var token = API.getToken();
+        if (token) h.Authorization = 'Bearer ' + token;
+        return h;
+      })(),
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      cache: 'no-store',
+    }).then(function(res) {
+      return res.json().catch(function() { return {}; }).then(function(data) {
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        return data;
+      });
+    });
+  }
+
+  var TELEGRAM_TAG_LABELS = {
+    language: '语言', parody: '原作', character: '角色', artist: '艺术家',
+    group: '团队', female: '女性', male: '男性', other: '其他',
+    tag: '标签', series: '系列'
+  };
+  var TELEGRAM_TAG_ORDER = ['language', 'parody', 'character', 'artist', 'group', 'female', 'male', 'other', 'tag', 'series'];
+
+  function telegramTagButton(tag) {
+    return '<button type="button" class="book-tag book-tag-clickable" data-tg-tag-canonical="' + esc(tag.canonical || '') +
+      '" data-tg-tag-name="' + esc(tag.name || '') + '" data-tg-tag-type="' + esc(tag.type || 'tag') +
+      '" onclick="event.stopPropagation();window.app.telegramTagClick(this)"><span class="book-tag-name">' +
+      esc(tag.name || '') + '</span></button>';
+  }
+
+  function telegramTagSectionsHtml(allTags) {
+    var tags = Array.isArray(allTags) ? allTags : [];
+    if (!tags.length) return '';
+    return '<div class="book-tag-sections">' + TELEGRAM_TAG_ORDER.map(function(type) {
+      var group = tags.filter(function(t) { return t && (t.type || 'tag') === type; });
+      if (!group.length) return '';
+      return '<section class="book-tag-section"><span class="book-tag-label">' + esc(TELEGRAM_TAG_LABELS[type] || '标签') +
+        '：</span><div class="book-detail-tags">' + group.map(telegramTagButton).join('') + '</div></section>';
+    }).join('') + '</div>';
+  }
+
+  self.telegramTagClick = function(el) {
+    if (!el) return;
+    var canonical = el.getAttribute('data-tg-tag-canonical') || '';
+    if (!canonical) return;
+    var query = new URLSearchParams();
+    query.set('name', el.getAttribute('data-tg-tag-name') || canonical);
+    query.set('type', el.getAttribute('data-tg-tag-type') || 'tag');
+    navigate('/telegram/tag/' + encodeURIComponent(canonical) + '?' + query.toString());
+  };
+
+  async function showTelegramTagSearchPage(canonical) {
+    $('#pageTitle').textContent = '搜索结果';
+    var content = document.getElementById('content');
+    var params = new URLSearchParams(location.search);
+    var tagName = params.get('name') || canonical;
+    var tagType = params.get('type') || 'tag';
+    var kindLabel = TELEGRAM_TAG_LABELS[tagType] || '标签';
+    content.innerHTML = '<div class="loading">搜索 TG 本子标签…</div>';
+    try {
+      var data = await telegramTagsApi('/search?tag=' + encodeURIComponent(canonical) + '&limit=100');
+      var books = data.books || [];
+      var total = data.total || books.length;
+      content.innerHTML = '<div class="tag-search-page fade-in">' +
+        '<div class="tag-search-hero"><div class="tag-search-main">' +
+        '<div class="tag-search-kicker"><span class="material-symbols-rounded">search</span><span>TG 本子搜索结果</span></div>' +
+        '<h1 class="tag-search-title"><span class="tag-search-kind">' + esc(kindLabel) + '</span><span class="tag-search-value">' + esc(tagName) + '</span></h1>' +
+        '<p class="tag-search-count">找到 ' + total.toLocaleString() + ' 本 TG 本子</p>' +
+        '</div><button type="button" class="tag-search-back" onclick="history.back()"><span class="material-symbols-rounded">arrow_back</span>返回</button></div>' +
+        (books.length ? '<div class="books-grid" id="tgTagBooksGrid"></div>' : '<div class="global-empty">没有找到使用这个标签的 TG 本子</div>') +
+        (total > books.length ? '<p class="books-hint">当前显示前 ' + books.length + ' 本</p>' : '') +
+        '</div>';
+      content.scrollTop = 0;
+      if (books.length) {
+        var grid = document.getElementById('tgTagBooksGrid');
+        var state = { cards: books.map(telegramCardElement) };
+        bookMasonryStates.set(grid, state);
+        await renderBookMasonry(grid);
+      }
+    } catch (err) {
+      content.innerHTML = '<div class="error">搜索失败: ' + esc(err.message || '未知错误') + '</div>';
+    }
+  }
+
   function telegramCardHtml(book) {
     return '<article class="book-card" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '\')">' +
       '<div class="book-cover"><img loading="eager" src="' + esc(withHelperToken(telegramEndpoint('/books/' + book.id + '/cover'))) + '" alt=""></div>' +
@@ -4036,6 +4143,9 @@ var seekOpts = [5,10,15,30,60];
     content.innerHTML = '<div class="loading">加载 Telegram 本子…</div>';
     try {
       var book = await telegramApi('/books/' + id);
+      var tagData = { tags: [] };
+      try { tagData = await telegramTagsApi('/book?id=' + encodeURIComponent(id)); } catch (tagErr) {}
+      var tagSections = telegramTagSectionsHtml(tagData && tagData.tags);
       var coverUrl = withHelperToken(telegramEndpoint('/books/' + book.id + '/cover'));
       var previews = '';
       if (book.readable) {
@@ -4051,6 +4161,7 @@ var seekOpts = [5,10,15,30,60];
         '<div class="book-detail-info"><h1 class="book-detail-title">' + esc(book.title || '') + '</h1>' +
         '<p class="books-sub">Telegram · ' + (book.pages || 0) + ' 页' + (book.username ? ' · @' + esc(book.username) : '') + '</p>' +
         (book.caption ? '<p class="tg-detail-caption">' + esc(book.caption) + '</p>' : '') +
+        tagSections +
         (book.source_url ? '<p><a class="tg-source-link" href="' + esc(book.source_url) + '" target="_blank" rel="noopener">打开 Telegram 原帖</a></p>' : '') +
         '<div class="book-detail-actions"><button class="btn-primary" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '/read\')" ' + (book.readable ? '' : 'disabled') + '>' + (book.readable ? '开始阅读' : '未下载') + '</button></div>' +
         '</div></div>' + previews + '</div>';

@@ -539,6 +539,67 @@ async function syncFavorites(download, owner, job) {
   }
 }
 
+let bookSearchAliases = null;
+function normalizeBookSearchText(value) {
+  return String(value || '').normalize('NFKC').trim().toLowerCase();
+}
+function loadBookSearchAliases() {
+  if (bookSearchAliases) return bookSearchAliases;
+  const result = {
+    variantToCanonical: new Map(), canonicalVariants: new Map(),
+    zhByTranslated: new Map(), zhBySource: new Map(),
+  };
+  try {
+    const doc = JSON.parse(fs.readFileSync(path.join(BASE, 'tag-aliases.json'), 'utf8').replace(/^\uFEFF/, ''));
+    for (const [canonical, variants] of Object.entries(doc)) {
+      const all = new Set([canonical]);
+      for (const variant of (variants || [])) {
+        const key = normalizeBookSearchText(variant);
+        if (!key) continue;
+        result.variantToCanonical.set(key, canonical);
+        all.add(variant);
+      }
+      result.canonicalVariants.set(canonical, Array.from(all));
+    }
+  } catch (e) {}
+  try {
+    const zhPath = appConfig.zhCachePath || path.join(dataDir, 'zh-cache.sqlite3');
+    const zdb = new DatabaseSync(zhPath);
+    for (const row of zdb.prepare('SELECT source, translated FROM zh_text').all()) {
+      const source = normalizeBookSearchText(row.source);
+      const translated = normalizeBookSearchText(row.translated);
+      if (!source || !translated) continue;
+      if (!result.zhBySource.has(source)) result.zhBySource.set(source, []);
+      result.zhBySource.get(source).push(String(row.translated));
+      if (!result.zhByTranslated.has(translated)) result.zhByTranslated.set(translated, []);
+      result.zhByTranslated.get(translated).push(String(row.source));
+    }
+    zdb.close();
+  } catch (e) {}
+  bookSearchAliases = result;
+  return result;
+}
+function expandBookSearchTerms(q) {
+  const terms = new Set();
+  const add = function(value) {
+    const text = String(value || '').trim();
+    if (text) terms.add(text);
+    const normalized = normalizeBookSearchText(text);
+    if (normalized) terms.add(normalized);
+  };
+  add(q);
+  const needle = normalizeBookSearchText(q).replace(/^#+/, '');
+  add(needle);
+  const aliases = loadBookSearchAliases();
+  const canonical = aliases.variantToCanonical.get(needle);
+  if (canonical) {
+    for (const variant of (aliases.canonicalVariants.get(canonical) || [])) add(variant);
+  }
+  for (const translated of (aliases.zhByTranslated.get(needle) || [])) add(translated);
+  for (const source of (aliases.zhBySource.get(needle) || [])) add(source);
+  return Array.from(terms).slice(0, 32);
+}
+
 function listBooks(url, owner) {
   const q = String(url.searchParams.get('q') || '').trim();
   const tag = String(url.searchParams.get('tag') || '').trim();
@@ -546,7 +607,16 @@ function listBooks(url, owner) {
   const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || 40)));
   const where = ['(in_favorites = 1 OR manual_added = 1)', 'owner = ?'];
   const params = [owner];
-  if (q) { where.push('(title_pretty LIKE ? OR title_en LIKE ? OR title_ja LIKE ?)'); params.push('%' + q + '%', '%' + q + '%', '%' + q + '%'); }
+  if (q) {
+    const searchTerms = expandBookSearchTerms(q);
+    const clauses = [];
+    for (const term of searchTerms) {
+      clauses.push('(title_pretty LIKE ? OR title_en LIKE ? OR title_ja LIKE ? OR tags_json LIKE ?)');
+      const like = '%' + term + '%';
+      params.push(like, like, like, like);
+    }
+    where.push('(' + clauses.join(' OR ') + ')');
+  }
   if (tag) { where.push('tags_json LIKE ?'); params.push('%"slug":"' + tag.replace(/"/g, '') + '"%'); }
   const total = db.prepare('SELECT COUNT(*) AS n FROM books WHERE ' + where.join(' AND ')).get(...params).n;
   const rows = db.prepare('SELECT ' + bookCols + ' FROM books WHERE ' + where.join(' AND ') + ' ORDER BY favorite_rank IS NULL, favorite_rank ASC, id DESC LIMIT ? OFFSET ?').all(...params, limit, offset);

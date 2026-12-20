@@ -10,6 +10,8 @@ const path = require('path');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
 const { DatabaseSync } = require('node:sqlite');
+let tagIndex = null;
+try { tagIndex = require('./telegram-tags'); } catch (e) { tagIndex = null; }
 
 const execFileAsync = promisify(execFile);
 
@@ -369,7 +371,10 @@ async function scanSavedLinks(onProgress, owner) {
       const messageDateRaw = Number(message.date);
       const sourceDate = messageDateRaw > 0 ? (messageDateRaw < 1e12 ? messageDateRaw * 1000 : messageDateRaw) : 0;
       const sourceMessageId = Number(message.id) || 0;
+      const messageTags = tagIndex && String(message.message || '').includes('#')
+        ? tagIndex.parseTagsFromText(String(message.message || '')) : [];
       for (const link of extractTelegraphLinks(message)) {
+        if (tagIndex) tagIndex.ensureIndexed(link, messageTags);
         if (done.has(link) || seen.has(link)) continue;
         seen.add(link);
         entries.push({ url: link, sourceDate: sourceDate, sourceMessageId: sourceMessageId, owner: owner });
