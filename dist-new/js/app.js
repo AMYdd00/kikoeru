@@ -680,9 +680,10 @@ var allWorks = [];
     }
     var content = $('#content');
     var isWorkDetail = /^\/work\//.test(pathOnly);
-    content.classList.toggle('work-detail-active', isWorkDetail);
+    var isBookDetail = /^\/books\/\d+$/.test(pathOnly);
+    content.classList.toggle('work-detail-active', isWorkDetail || isBookDetail);
     content.classList.remove('reading-active');
-    if (!isWorkDetail) {
+    if (!isWorkDetail && !isBookDetail) {
       content.style.removeProperty('--work-color');
       content.style.removeProperty('--work-rgb');
     }
@@ -802,10 +803,10 @@ var allWorks = [];
 
   // Sample the cover's dominant colour for the page's ambient wash. The cover is
   // same-origin in normal deployments; failures keep the neutral fallback tint.
-  function applyWorkCoverColor(coverUrl) {
+  function applyWorkCoverColor(coverUrl, rootSelector) {
     var content = document.getElementById('content');
     if (!content || !coverUrl) return;
-    var heroEl = document.querySelector('.work-detail-hero');
+    var heroEl = document.querySelector(rootSelector || '.work-detail-hero');
     content.style.setProperty('--work-rgb', '127,169,176');
     content.style.setProperty('--work-color', '#7fa9b0');
     var img = new Image();
@@ -2794,21 +2795,16 @@ var seekOpts = [5,10,15,30,60];
       if (!group.always && !group.tags.length) return '';
       var body = group.tags.length ? group.tags.map(booksTagHtml).join('') :
         '<span class="book-tag-empty">' + esc(group.empty || '无') + '</span>';
-      return '<section class="book-tag-section"><h2>' + esc(group.title) + '</h2><div class="book-detail-tags">' + body + '</div></section>';
+      return '<section class="book-tag-section"><span class="book-tag-label">' + esc(group.title) + '：</span><div class="book-detail-tags">' + body + '</div></section>';
     }).join('') + '</div>';
   }
 
   function booksCardHtml(book) {
-    var cardTags = (book.tags || []).filter(function(t) { return t && t.type === 'tag'; });
-    if (!cardTags.length) cardTags = book.tags || [];
-    var tags = cardTags.slice(0, 6).map(booksTagHtml).join('');
     return '<article class="book-card" onclick="window.app.navigate(\'/books/' + Number(book.id) + '\')">' +
       '<div class="book-cover"><img loading="lazy" src="' + esc(booksEndpoint('/' + book.id + '/cover')) + '" alt=""></div>' +
       '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('#' + book.id)) + '</h3>' +
-      '<div class="book-card-tags">' + tags + '</div>' +
       '<div class="book-card-meta">' + (book.pages || 0) + ' 页' +
-      (book.favorite_rank ? ' · 收藏顺序 #' + book.favorite_rank : '') +
-      (book.readable ? ' · 已下载' : ' · 未下载') + '</div></div></article>';
+      (book.favorite_rank ? ' · #' + book.favorite_rank : '') + '</div></div></article>';
   }
 
   function renderBooksSync(status) {
@@ -3025,6 +3021,7 @@ var seekOpts = [5,10,15,30,60];
     try {
       var book = await booksApi('/' + id);
       var tagSections = bookTagSectionsHtml(book.tags);
+      var coverUrl = booksEndpoint('/' + book.id + '/cover');
       var previewHtml = '';
       if (book.readable) {
         var thumbs = '';
@@ -3037,7 +3034,7 @@ var seekOpts = [5,10,15,30,60];
       }
       content.innerHTML = '<div class="book-detail fade-in">' +
         '<button class="book-back" onclick="window.app.navigate(\'/books\')">← 返回本子</button>' +
-        '<div class="book-detail-main"><div class="book-detail-cover"><img src="' + esc(booksEndpoint('/' + book.id + '/cover')) + '" alt=""></div>' +
+        '<div class="book-detail-main"><div class="book-detail-cover"><img src="' + esc(coverUrl) + '" alt=""></div>' +
         '<div class="book-detail-info"><h1 class="book-detail-title">' + esc(book.title || '') + '</h1>' +
         '<p class="books-sub">#' + Number(book.id) + ' · ' + (book.pages || 0) + ' 页' +
         (book.favorite_rank ? ' · 收藏顺序 #' + book.favorite_rank : '') + '</p>' +
@@ -3048,6 +3045,7 @@ var seekOpts = [5,10,15,30,60];
         '</div>' +
         (book.readable ? '<p class="books-hint">共 ' + (book.pages || 0) + ' 页，点击右侧预览任意页开始阅读。</p>' : '<p class="books-hint">点击下载会保存为 zip 并解压到本地仓库。</p>') +
         '</div></div>' + previewHtml + '</div>';
+      applyWorkCoverColor(coverUrl, '.book-detail');
     } catch (err) {
       content.innerHTML = '<div class="books-empty">加载失败：' + esc(err.message || '未知错误') + '</div>';
     }
