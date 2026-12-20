@@ -3139,12 +3139,13 @@ var seekOpts = [5,10,15,30,60];
   }
 
   function bookCardElement(book) {
+    var lazy = arguments[1] === true;
     var holder = document.createElement('div');
-    holder.innerHTML = booksCardHtml(book);
+    holder.innerHTML = booksCardHtml(book, lazy);
     var card = holder.firstElementChild;
     var img = card && card.querySelector('.book-cover img');
     if (img) {
-      img.loading = 'eager';
+      img.loading = lazy ? 'lazy' : 'eager';
       img.decoding = 'async';
     }
     return card;
@@ -3273,11 +3274,23 @@ var seekOpts = [5,10,15,30,60];
     if (columns.length !== cols) return false;
     var gap = 14;
     var width = columns[0].getBoundingClientRect().width || 200;
+    cards.forEach(function(card) {
+      var cover = card.querySelector('.book-cover');
+      var img = cover && cover.querySelector('img');
+      if (!cover || !img || img.complete) return;
+      cover.classList.add('book-cover-pending');
+      var clearPending = function() {
+        cover.classList.remove('book-cover-pending');
+        img.removeEventListener('load', clearPending);
+        img.removeEventListener('error', clearPending);
+      };
+      img.addEventListener('load', clearPending);
+      img.addEventListener('error', clearPending);
+    });
     var measure = document.createElement('div');
     measure.style.cssText = 'position:absolute;left:-99999px;top:0;visibility:hidden;pointer-events:none;width:' + width + 'px;';
     document.body.appendChild(measure);
     cards.forEach(function(card) { measure.appendChild(card); });
-    await waitBookImages(cards, 6000);
     if (bookMasonryStates.get(grid) !== state || !grid.isConnected || state.running) {
       measure.remove();
       return false;
@@ -3346,9 +3359,9 @@ var seekOpts = [5,10,15,30,60];
     }).join('') + '</div>';
   }
 
-  function booksCardHtml(book) {
+  function booksCardHtml(book, lazy) {
     return '<article class="book-card" data-book-id="' + Number(book.id) + '" onclick="window.app.navigate(\'/books/' + Number(book.id) + '\')">' +
-      '<div class="book-cover"><img loading="eager" decoding="async" src="' + esc(withHelperToken(booksEndpoint('/' + book.id + '/cover'))) + '" alt=""></div>' +
+      '<div class="book-cover"><img loading="' + (lazy ? 'lazy' : 'eager') + '" decoding="async" src="' + esc(withHelperToken(booksEndpoint('/' + book.id + '/cover'))) + '" alt=""></div>' +
       '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('#' + book.id)) + '</h3>' +
       '<div class="book-card-meta">' + (book.pages || 0) + ' 页' +
       (book.favorite_rank ? ' · #' + book.favorite_rank : '') + '</div></div></article>';
@@ -3391,6 +3404,10 @@ var seekOpts = [5,10,15,30,60];
     var grid = document.getElementById('booksGrid');
     if (!grid || booksState.loading) return;
     booksState.loading = true;
+    if (append) {
+      var loadingHint = document.getElementById('booksLoadHint');
+      if (loadingHint) loadingHint.textContent = '正在加载更多…';
+    }
     try {
       var query = new URLSearchParams();
       if (booksState.q) query.set('q', booksState.q);
@@ -3400,7 +3417,7 @@ var seekOpts = [5,10,15,30,60];
       var data = await booksApi('?' + query.toString());
       if (!document.getElementById('booksGrid')) return;
       var books = data.books || [];
-      var newCards = books.map(bookCardElement);
+      var newCards = books.map(function(book) { return bookCardElement(book, !!append); });
       var state = bookMasonryStates.get(grid);
       if (!append) {
         state = { cards: newCards };
