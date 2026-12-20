@@ -964,6 +964,7 @@ self.setCols = function(n) {
     colHeights = [];
     if (location.pathname === '/' && homeViewMode === 'feed') renderMasonry(allWorks);
     else homeSnapshot = null;
+    applyBooksColumns();
   };
 
   self.setTagLimit = function(n) {
@@ -2798,6 +2799,14 @@ var seekOpts = [5,10,15,30,60];
     return translateEndpoint() + '/api/books' + (path || '');
   }
 
+  function applyBooksColumns() {
+    document.querySelectorAll('.books-grid').forEach(function(grid) {
+      if (grid.querySelector('.books-empty')) return;
+      grid.style.columnWidth = 'auto';
+      grid.style.columnCount = String(currentCols || 4);
+    });
+  }
+
   function booksApi(path, options) {
     options = options || {};
     return fetch(booksEndpoint(path), {
@@ -2898,6 +2907,7 @@ var seekOpts = [5,10,15,30,60];
       if (!document.getElementById('booksGrid')) return;
       var books = data.books || [];
       if (!append) grid.innerHTML = '';
+      grid.style.columnWidth = 'auto';
       grid.style.columnCount = (!books.length && !append) ? '1' : String(currentCols || 4);
       if (!books.length && !append) {
         grid.innerHTML = '<div class="books-empty">还没有本子。点击「同步收藏」开始。</div>';
@@ -5271,6 +5281,13 @@ var seekOpts = [5,10,15,30,60];
   window.addEventListener('pagehide', flushZhBeforeExit);
   document.addEventListener('visibilitychange', function() {
     if (document.visibilityState === 'hidden') flushZhBeforeExit();
+  });
+  window.addEventListener('storage', function(e) {
+    if (e.key !== 'kikoeru-cols' || e.newValue == null) return;
+    var n = parseInt(e.newValue);
+    if (isNaN(n)) return;
+    currentCols = n;
+    applyBooksColumns();
   });
   window.addEventListener('popstate', function(e) {
     if (fullChinese) flushZhPrefetch();
