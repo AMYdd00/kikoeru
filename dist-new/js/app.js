@@ -3397,6 +3397,7 @@ var seekOpts = [5,10,15,30,60];
   var bookReaderOrientationTimer = 0;
   var bookReaderOrientationFitTimer = 0;
   var bookReaderOrientationAnchor = -1;
+  var bookReaderOrientationFrozen = false;
   var bookReaderDockRaf = 0;
   var bookReaderDockShift = 0;
   var bookReaderInitialAlignIndex = -1;
@@ -4109,6 +4110,7 @@ var seekOpts = [5,10,15,30,60];
     if (!stage || !pages) return;
     if (bookReaderOrientationTimer) { clearTimeout(bookReaderOrientationTimer); bookReaderOrientationTimer = 0; }
     bookReaderOrientationAnchor = -1;
+    bookReaderOrientationFrozen = false;
     bookReaderDockShift = 0;
     if (bookReaderDockRaf) { cancelAnimationFrame(bookReaderDockRaf); bookReaderDockRaf = 0; }
     updateBookReaderDockInsets();
@@ -4139,7 +4141,7 @@ var seekOpts = [5,10,15,30,60];
     var update = function() {
       raf = 0;
       if (!bookReaderState || !stage.isConnected) return;
-      if (!bookReaderOrientationTimer) {
+      if (!bookReaderOrientationTimer && !bookReaderOrientationFrozen) {
         var stageTop = stage.getBoundingClientRect().top - (bookReaderDockShift || 0);
         var probe = stageTop + Math.min(80, stage.clientHeight * 0.25);
         var items = pages.querySelectorAll('.book-reader-page');
@@ -4318,14 +4320,35 @@ var seekOpts = [5,10,15,30,60];
     stage.addEventListener('dblclick', function(e) { e.preventDefault(); }, { passive: false });
   }
 
+  function bookReaderFreezeOrientationAnchor() {
+    if (!bookReaderState || !document.querySelector('.book-reader')) return;
+    if (bookReaderOrientationAnchor < 0) bookReaderOrientationAnchor = bookReaderState.index;
+    bookReaderOrientationFrozen = true;
+    bookReaderProgrammaticScrollUntil = Date.now() + 1500;
+    bookReaderUserInteracted = true;
+    bookReaderInitialAlignIndex = -1;
+    if (bookReaderInitialAlignRaf) {
+      cancelAnimationFrame(bookReaderInitialAlignRaf);
+      bookReaderInitialAlignRaf = 0;
+    }
+  }
+
+  function bookReaderOnOrientationSignal() {
+    bookReaderFreezeOrientationAnchor();
+    setTimeout(function() { bookReaderHandleViewportResize(); }, 150);
+  }
+
   function bookReaderHandleViewportResize(force) {
     if (!bookReaderState) return;
     if (!document.querySelector('.book-reader')) return;
     var orientation = window.innerWidth > window.innerHeight ? 'landscape' : 'portrait';
     var timerPending = !!bookReaderOrientationTimer;
     var orientationChanged = bookReaderState.orientation !== orientation;
-    if (force !== true && !orientationChanged && !timerPending) return;
-    if (orientationChanged || force === true || bookReaderOrientationAnchor < 0) {
+    var earlyFrozen = bookReaderOrientationFrozen && force !== true;
+    if (force !== true && !orientationChanged && !timerPending && !earlyFrozen) return;
+    if (force !== true) {
+      bookReaderFreezeOrientationAnchor();
+    } else if (bookReaderOrientationAnchor < 0) {
       bookReaderOrientationAnchor = bookReaderState.index;
     }
     var anchorIndex = bookReaderOrientationAnchor;
@@ -4338,12 +4361,19 @@ var seekOpts = [5,10,15,30,60];
     }
     bookReaderOrientationTimer = setTimeout(function() {
       bookReaderOrientationTimer = 0;
-      bookReaderOrientationAnchor = -1;
-      if (!bookReaderState) return;
+      if (!bookReaderState) {
+        bookReaderOrientationAnchor = -1;
+        bookReaderOrientationFrozen = false;
+        return;
+      }
       var reader = document.querySelector('.book-reader');
       var stage = document.querySelector('.book-reader-stage');
       var pages = document.getElementById('bookReaderPages');
-      if (!reader || !stage || !pages) return;
+      if (!reader || !stage || !pages) {
+        bookReaderOrientationAnchor = -1;
+        bookReaderOrientationFrozen = false;
+        return;
+      }
       var finalOrientation = window.innerWidth > window.innerHeight ? 'landscape' : 'portrait';
       if (bookReaderState.orientation !== finalOrientation) return;
       var img = pages.children[anchorIndex] || pages.children[bookReaderState.index] || pages.children[0];
@@ -4359,11 +4389,16 @@ var seekOpts = [5,10,15,30,60];
       }
       bookReaderApplyZoom(targetZoom, undefined, undefined, true);
       bookReaderScrollToPage(anchorIndex, false);
+      bookReaderOrientationAnchor = -1;
+      bookReaderOrientationFrozen = false;
       bookReaderProgrammaticScrollUntil = Date.now() + 600;
     }, 60);
   }
   window.addEventListener('resize', bookReaderHandleViewportResize);
-  window.addEventListener('orientationchange', function() { setTimeout(bookReaderHandleViewportResize, 150); });
+  window.addEventListener('orientationchange', bookReaderOnOrientationSignal);
+  if (screen.orientation && screen.orientation.addEventListener) {
+    screen.orientation.addEventListener('change', bookReaderOnOrientationSignal);
+  }
 
   self.booksReaderPrev = function() {
     if (!bookReaderState || bookReaderState.index <= 0) return;
