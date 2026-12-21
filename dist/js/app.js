@@ -335,6 +335,7 @@ var allWorks = [];
   var colHeights = []; // track heights for masonry
   // Home feed view cache: preserves masonry DOM + scroll position across SPA route changes
   var homeSnapshot = null;
+  var viewSnapshots = new Map();
   var homeViewMode = 'feed'; // 'feed' | 'search'
   var currentViewPath = null;
   var currentViewRoute = null;
@@ -1002,6 +1003,10 @@ var allWorks = [];
     history.pushState({ workRoot: forceWorkRoot }, '', path);
     await render(path, { restore: path === '/', preserveScroll: !!opts.preserveScroll });
   }
+  self.goBack = function(fallback) {
+    if (window.history.length > 1) { history.back(); return; }
+    if (fallback) navigate(fallback);
+  };
   async function replaceAndRender(path) {
     history.replaceState(null, '', path);
     await render(path, { restore: path === '/' });
@@ -1040,6 +1045,10 @@ var allWorks = [];
       navigate('/'); toast('仅管理员可访问', 'error'); return;
     }
     var content = $('#content');
+    var outgoingSnapshot = null;
+    if (currentViewRoute && currentViewRoute !== targetRoute && isCachedViewRoute(currentViewRoute)) {
+      outgoingSnapshot = captureViewSnapshot(currentViewRoute, content);
+    }
     var isWorkDetail = /^\/work\//.test(pathOnly);
     var isBookDetail = /^\/books\/\d+$/.test(pathOnly);
     var isTelegramDetail = /^\/telegram\/\d+$/.test(pathOnly);
@@ -1089,11 +1098,18 @@ var allWorks = [];
     }
     // Leaving the home feed: keep its real DOM + scroll state so going back is instant and exact.
     if (currentViewPath === '/' && pathOnly !== '/' && !location.search && homeViewMode !== 'search') saveHomeSnapshot();
+    if (outgoingSnapshot) storeViewSnapshot(outgoingSnapshot, content);
+    if (opts.restore && isCachedViewRoute(targetRoute) && restoreViewSnapshot(targetRoute, content)) {
+      currentViewPath = location.pathname;
+      currentViewRoute = location.pathname + location.search;
+      return;
+    }
     if (pathOnly === '/' && opts.restore && !location.search && restoreHomeSnapshot()) {
       currentViewPath = '/';
       currentViewRoute = location.pathname + location.search;
       return;
     }
+    if (!opts.restore) viewSnapshots.delete(targetRoute);
     // A new view owns the scroll container; stale home handlers must not run on other pages.
     content.onscroll = null;
     var route = matchRoute(pathOnly);
@@ -1185,6 +1201,75 @@ var allWorks = [];
     content.appendChild(snap.fragment);
     content.onscroll = snap.onscroll;
     content.scrollTop = snap.scrollTop;
+    return true;
+  }
+
+  // DOM snapshots for content pages that can be restored instantly when the
+  // user comes back (browser back, top-bar back, reader back button).
+  function isCachedViewRoute(route) {
+    var p = String(route || '').split('?')[0];
+    if (p === '/books' || /^\/books\/\d+$/.test(p) || /^\/books\/tag\//.test(p)) return true;
+    if (p === '/telegram' || /^\/telegram\/\d+$/.test(p) || /^\/telegram\/tag\//.test(p)) return true;
+    if (p === '/recordings' || p === '/settings' || p === '/search' || p === '/collection') return true;
+    return false;
+  }
+  function captureViewSnapshot(route, content) {
+    if (!isCachedViewRoute(route) || !content || !content.firstChild) return null;
+    var path = String(route || '').split('?')[0];
+    var routeState = null;
+    if (path === '/books' || /^\/books\/tag\//.test(path)) {
+      routeState = { booksState: Object.assign({}, booksState) };
+    } else if (path === '/collection') {
+      routeState = { collectionFilter: collectionFilter };
+    }
+    return {
+      route: route,
+      title: $('#pageTitle').textContent || '',
+      contentClass: content.className,
+      contentStyle: content.getAttribute('style') || '',
+      scrollTop: content.scrollTop,
+      onscroll: content.onscroll,
+      routeState: routeState,
+      savedAt: Date.now(),
+    };
+  }
+  function storeViewSnapshot(meta, content) {
+    if (!meta || !content || !content.firstChild) return;
+    var savedScrollTop = content.scrollTop;
+    var fragment = document.createDocumentFragment();
+    while (content.firstChild) fragment.appendChild(content.firstChild);
+    meta.fragment = fragment;
+    meta.scrollTop = savedScrollTop;
+    viewSnapshots.delete(meta.route);
+    viewSnapshots.set(meta.route, meta);
+    while (viewSnapshots.size > 6) {
+      viewSnapshots.delete(viewSnapshots.keys().next().value);
+    }
+  }
+  function restoreViewSnapshot(route, content) {
+    var snap = viewSnapshots.get(route);
+    if (!snap || !snap.fragment || Date.now() - (snap.savedAt || 0) > 5 * 60 * 1000) {
+      if (snap) viewSnapshots.delete(route);
+      return false;
+    }
+    viewSnapshots.delete(route);
+    while (content.firstChild) content.removeChild(content.firstChild);
+    content.appendChild(snap.fragment);
+    content.className = snap.contentClass;
+    if (snap.contentStyle) content.setAttribute('style', snap.contentStyle);
+    else content.removeAttribute('style');
+    $('#pageTitle').textContent = snap.title;
+    content.onscroll = snap.onscroll;
+    if (snap.routeState && snap.routeState.booksState) {
+      Object.assign(booksState, snap.routeState.booksState, { loading: false });
+    }
+    if (snap.routeState && snap.routeState.collectionFilter !== undefined) {
+      collectionFilter = snap.routeState.collectionFilter;
+    }
+    content.scrollTop = snap.scrollTop;
+    requestAnimationFrame(function() {
+      if (content.firstChild && currentViewRoute === route) content.scrollTop = snap.scrollTop;
+    });
     return true;
   }
 
@@ -3938,7 +4023,7 @@ var seekOpts = [5,10,15,30,60];
       }
       scrollDir = delta > 0 ? 1 : -1;
       scrollDistance += Math.abs(delta);
-      if (scrollDistance < 12) return;
+      if (scrollDistance < 4) return;
       scrollDistance = 0;
       setBookReaderDocksHidden(scrollDir > 0);
     };
@@ -3955,8 +4040,20 @@ var seekOpts = [5,10,15,30,60];
 
   function setBookReaderDocksHidden(hidden) {
     var reader = document.querySelector('.book-reader');
-    if (!reader) return;
-    reader.classList.toggle('reader-docks-hidden', !!hidden);
+    var stage = document.querySelector('.book-reader-stage');
+    if (!reader || !stage) return;
+    var next = !!hidden;
+    if (reader.classList.contains('reader-docks-hidden') === next) return;
+    var oldTop = stage.getBoundingClientRect().top;
+    var oldScrollTop = stage.scrollTop;
+    reader.classList.toggle('reader-docks-hidden', next);
+    var newTop = stage.getBoundingClientRect().top;
+    if (Math.abs(newTop - oldTop) > 0.5) {
+      bookReaderProgrammaticScrollUntil = Date.now() + 250;
+      var targetScrollTop = oldScrollTop + newTop - oldTop;
+      if (!next && oldScrollTop <= 0) targetScrollTop = 0;
+      stage.scrollTop = Math.max(0, targetScrollTop);
+    }
   }
 
   function bookReaderApplyZoom(nextZoom, anchorX, anchorY) {
@@ -4123,7 +4220,7 @@ var seekOpts = [5,10,15,30,60];
         return booksEndpoint('/' + Number(id) + '/page/' + page);
       });
       content.innerHTML = '<div class="book-reader">' +
-        '<div class="book-reader-bar"><button class="book-back" onclick="window.app.navigate(\'/books/' + Number(id) + '\')">← 返回</button>' +
+        '<div class="book-reader-bar"><button class="book-back" onclick="window.app.goBack(\'/books/' + Number(id) + '\')">← 返回</button>' +
         '<span id="bookReaderCounter">' + startPage + ' / ' + bookReaderState.pages + '</span>' +
         '<span class="book-reader-title">' + esc(book.title || '') + '</span>' +
         '<div class="book-reader-zoom"><button type="button" onclick="window.app.booksReaderZoomOut()" aria-label="缩小">−</button><span id="bookReaderZoomLabel">100%</span><button type="button" onclick="window.app.booksReaderZoomIn()" aria-label="放大">＋</button><button type="button" class="book-reader-zoom-reset" onclick="window.app.booksReaderZoomReset()" aria-label="还原大小" title="还原大小（100%）">还原</button></div>' +
@@ -4131,7 +4228,7 @@ var seekOpts = [5,10,15,30,60];
         '<div class="book-reader-stage" onclick="window.app.booksReaderClick(event)"><div class="book-reader-pages" id="bookReaderPages">' + pageImages + '</div></div>' +
         '<div class="book-reader-footer">' +
         '<button id="bookReaderPrev" onclick="window.app.booksReaderPrev()">← 上一页</button>' +
-        '<button id="bookReaderBack" onclick="window.app.navigate(\'/books/' + Number(id) + '\')">返回详情</button>' +
+        '<button id="bookReaderBack" onclick="window.app.goBack(\'/books/' + Number(id) + '\')">返回详情</button>' +
         '<button id="bookReaderNext" onclick="window.app.booksReaderNext()">下一页 →</button>' +
         '</div></div>';
       setBookReaderZoomViewport(true);
@@ -4502,7 +4599,7 @@ var seekOpts = [5,10,15,30,60];
         return telegramEndpoint('/books/' + Number(id) + '/page/' + page);
       });
       content.innerHTML = '<div class="book-reader">' +
-        '<div class="book-reader-bar"><button class="book-back" onclick="window.app.navigate(\'/telegram/' + Number(id) + '\')">← 返回</button>' +
+        '<div class="book-reader-bar"><button class="book-back" onclick="window.app.goBack(\'/telegram/' + Number(id) + '\')">← 返回</button>' +
         '<span id="bookReaderCounter">' + start + ' / ' + bookReaderState.pages + '</span>' +
         '<span class="book-reader-title">' + esc(book.title || '') + '</span>' +
         '<div class="book-reader-zoom"><button type="button" onclick="window.app.booksReaderZoomOut()" aria-label="缩小">−</button><span id="bookReaderZoomLabel">100%</span><button type="button" onclick="window.app.booksReaderZoomIn()" aria-label="放大">＋</button><button type="button" class="book-reader-zoom-reset" onclick="window.app.booksReaderZoomReset()" aria-label="还原大小" title="还原大小（100%）">还原</button></div>' +
@@ -4510,7 +4607,7 @@ var seekOpts = [5,10,15,30,60];
         '<div class="book-reader-stage" onclick="window.app.booksReaderClick(event)"><div class="book-reader-pages" id="bookReaderPages">' + pageImages + '</div></div>' +
         '<div class="book-reader-footer">' +
         '<button id="bookReaderPrev" onclick="window.app.booksReaderPrev()">← 上一页</button>' +
-        '<button onclick="window.app.navigate(\'/telegram/' + Number(id) + '\')">返回详情</button>' +
+        '<button onclick="window.app.goBack(\'/telegram/' + Number(id) + '\')">返回详情</button>' +
         '<button id="bookReaderNext" onclick="window.app.booksReaderNext()">下一页 →</button>' +
         '</div></div>';
       setBookReaderZoomViewport(true);
@@ -4762,7 +4859,7 @@ var seekOpts = [5,10,15,30,60];
         audioToggleHtml = '<button type="button" class="recording-audio-only-btn" onclick="window.app.recordingToggleAudioOnly()"><span class="material-symbols-rounded">headphones</span>仅播放音频</button>';
       }
       recordingPlayerState = { id: item.id, item: item, selectedVariant: variant, playVariant: playVariant, audioOnly: audioOnly };
-      var backHtml = '<button class="book-back" onclick="window.app.navigate(\'/recordings\')">← 返回录播</button>';
+      var backHtml = '<button class="book-back" onclick="window.app.goBack(\'/recordings\')">← 返回录播</button>';
       var titleHtml = '<h1 class="recording-player-title">' + esc(item.title || '') + '</h1>';
       var metaHtml = '<p class="recording-player-meta">' + esc([item.source || '', item.date || ''].filter(Boolean).join(' · ')) + (audioOnly ? ' · 仅音频' : '') + '</p>';
       var actionsHtml = audioToggleHtml ? '<div class="recording-player-actions">' + audioToggleHtml + '</div>' : '';
@@ -6830,6 +6927,7 @@ var seekOpts = [5,10,15,30,60];
   self.logout = function() {
     API.clearToken();
     homeSnapshot = null;
+    viewSnapshots.clear();
     homeViewMode = 'feed';
     if (Player.stop) Player.stop();
     var miniEl = document.getElementById('miniPlayer');
