@@ -1148,13 +1148,14 @@ body {
 }
 .sort-popup.show { display: block; }
 .sort-popup button {
-  display: block; width: 100%; padding: 10px 20px;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; width: 100%; padding: 10px 20px;
   border: none; background: transparent; color: var(--text);
   font-size: 0.88rem; text-align: left; cursor: pointer;
   transition: background 0.15s;
 }
 .sort-popup button:hover { background: var(--hover); color: var(--primary); }
 .sort-popup button.active { color: var(--primary); font-weight: 600; }
+.sort-popup .sort-dir { font-size: 0.82rem; opacity: 0.8; font-variant-numeric: tabular-nums; }
 .col-slider { display:flex; align-items:center; gap:4px; font-size:0.8rem; color:var(--text-dim); white-space:nowrap; }
 .col-slider input[type=range] { width:50px; accent-color:var(--primary); }
 .admin-actions { display:flex; flex-direction:column; gap:12px; margin:16px 0 24px; }

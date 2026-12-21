@@ -600,14 +600,24 @@ function expandBookSearchTerms(q) {
   return Array.from(terms).slice(0, 32);
 }
 
-const BOOK_SORT_SQL = {
-  favorite: 'favorite_rank IS NULL, favorite_rank ASC, id DESC',
-  num_pages: 'num_pages DESC, id DESC',
-  title: "COALESCE(NULLIF(title_pretty, ''), NULLIF(title_en, ''), title_ja) COLLATE NOCASE ASC, id DESC",
-  upload_date: 'upload_date IS NULL, upload_date DESC, id DESC',
-  synced_at: 'synced_at IS NULL, synced_at DESC, id DESC',
-  id: 'id DESC',
-};
+function bookSortSql(order, sort) {
+  const dir = sort === 'asc' ? 'ASC' : 'DESC';
+  switch (order) {
+    case 'num_pages':
+      return 'num_pages ' + dir + ', id DESC';
+    case 'title':
+      return "COALESCE(NULLIF(title_pretty, ''), NULLIF(title_en, ''), title_ja) COLLATE NOCASE " + dir + ', id DESC';
+    case 'upload_date':
+      return 'upload_date IS NULL, upload_date ' + dir + ', id DESC';
+    case 'synced_at':
+      return 'synced_at IS NULL, synced_at ' + dir + ', id DESC';
+    case 'id':
+      return 'id ' + dir;
+    case 'favorite':
+    default:
+      return 'favorite_rank IS NULL, favorite_rank ' + dir + ', id DESC';
+  }
+}
 
 function listBooks(url, owner) {
   const q = String(url.searchParams.get('q') || '').trim();
@@ -628,7 +638,9 @@ function listBooks(url, owner) {
   }
   if (tag) { where.push('tags_json LIKE ?'); params.push('%"slug":"' + tag.replace(/"/g, '') + '"%'); }
   const order = String(url.searchParams.get('order') || 'favorite');
-  const orderSql = BOOK_SORT_SQL[order] || BOOK_SORT_SQL.favorite;
+  const sortParam = String(url.searchParams.get('sort') || '').toLowerCase();
+  const sort = sortParam === 'asc' || sortParam === 'desc' ? sortParam : (order === 'favorite' ? 'asc' : 'desc');
+  const orderSql = bookSortSql(order, sort);
   const total = db.prepare('SELECT COUNT(*) AS n FROM books WHERE ' + where.join(' AND ')).get(...params).n;
   const rows = db.prepare('SELECT ' + bookCols + ' FROM books WHERE ' + where.join(' AND ') + ' ORDER BY ' + orderSql + ' LIMIT ? OFFSET ?').all(...params, limit, offset);
   return { books: rows.map(publicBook), total, offset, limit };
