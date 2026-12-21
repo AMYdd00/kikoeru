@@ -191,7 +191,7 @@ body {
 .work-dl { font-size: 0.72rem; color: var(--text-dim); white-space: nowrap; flex-shrink: 0; }
 .work-date { font-size: 0.85rem; color: var(--text-dim); white-space: nowrap; flex-shrink: 0; }
 .work-tags { display:flex; flex-wrap:wrap; gap:4px; margin-bottom:4px; }
-.tag-chip { display:inline-block; padding:3px 10px; border-radius:10px; font-size:0.8rem; background:var(--primary-light); color:var(--primary); cursor:pointer; transition:opacity 0.2s; white-space:nowrap; }
+.tag-chip { display:inline-flex; align-items:center; justify-content:center; padding:3px 6px; border-radius:999px; font-size:0.8rem; background:var(--primary-light); color:var(--primary); cursor:pointer; transition:opacity 0.2s; white-space:nowrap; text-align:center; }
 .tag-chip:hover { opacity:0.7; }
 .tag-chip.va { background:rgba(76,175,80,0.15); color:#4caf50; }
 .tag-chip.circle { background:rgba(156,39,176,0.15); color:#9c27b0; font-weight:700; }
