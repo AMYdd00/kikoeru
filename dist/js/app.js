@@ -7610,7 +7610,10 @@ var seekOpts = [5,10,15,30,60];
         }
         topbarScrollDir = delta > 0 ? 1 : -1;
         topbarScrollDistance += Math.abs(delta);
-        if (topbarScrollDistance < 4) return;
+        // Hiding reacts to a modest downward scroll; showing again needs a deliberate upward pull
+        // so a tiny bounce/reversal while momentum continues cannot bring the dock back.
+        var topbarThreshold = topbarScrollDir < 0 ? 32 : 8;
+        if (topbarScrollDistance < topbarThreshold) return;
         topbarScrollDistance = 0;
         setTopbarDockHidden(topbarScrollDir > 0);
       });
