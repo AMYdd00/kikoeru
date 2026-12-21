@@ -3969,6 +3969,10 @@ var seekOpts = [5,10,15,30,60];
     if (!bookReaderState) return;
     bookReaderApplyZoom((Number(bookReaderState.zoom) || 1) - 0.1);
   };
+  self.booksReaderZoomReset = function() {
+    if (!bookReaderState) return;
+    bookReaderApplyZoom(1);
+  };
 
   function booksReaderMarkLoadedImages() {
     document.querySelectorAll('.book-reader-page').forEach(function(img) {
@@ -4092,7 +4096,7 @@ var seekOpts = [5,10,15,30,60];
         '<div class="book-reader-bar"><button class="book-back" onclick="window.app.navigate(\'/books/' + Number(id) + '\')">← 返回</button>' +
         '<span id="bookReaderCounter">' + startPage + ' / ' + bookReaderState.pages + '</span>' +
         '<span class="book-reader-title">' + esc(book.title || '') + '</span>' +
-        '<div class="book-reader-zoom"><button type="button" onclick="window.app.booksReaderZoomOut()" aria-label="缩小">−</button><span id="bookReaderZoomLabel">100%</span><button type="button" onclick="window.app.booksReaderZoomIn()" aria-label="放大">＋</button></div>' +
+        '<div class="book-reader-zoom"><button type="button" onclick="window.app.booksReaderZoomOut()" aria-label="缩小">−</button><span id="bookReaderZoomLabel">100%</span><button type="button" onclick="window.app.booksReaderZoomIn()" aria-label="放大">＋</button><button type="button" class="book-reader-zoom-reset" onclick="window.app.booksReaderZoomReset()" aria-label="还原大小" title="还原大小（100%）">1:1</button></div>' +
         '</div>' +
         '<div class="book-reader-stage" onclick="window.app.booksReaderClick(event)"><div class="book-reader-pages" id="bookReaderPages">' + pageImages + '</div></div>' +
         '<div class="book-reader-footer">' +
@@ -4471,7 +4475,7 @@ var seekOpts = [5,10,15,30,60];
         '<div class="book-reader-bar"><button class="book-back" onclick="window.app.navigate(\'/telegram/' + Number(id) + '\')">← 返回</button>' +
         '<span id="bookReaderCounter">' + start + ' / ' + bookReaderState.pages + '</span>' +
         '<span class="book-reader-title">' + esc(book.title || '') + '</span>' +
-        '<div class="book-reader-zoom"><button type="button" onclick="window.app.booksReaderZoomOut()" aria-label="缩小">−</button><span id="bookReaderZoomLabel">100%</span><button type="button" onclick="window.app.booksReaderZoomIn()" aria-label="放大">＋</button></div>' +
+        '<div class="book-reader-zoom"><button type="button" onclick="window.app.booksReaderZoomOut()" aria-label="缩小">−</button><span id="bookReaderZoomLabel">100%</span><button type="button" onclick="window.app.booksReaderZoomIn()" aria-label="放大">＋</button><button type="button" class="book-reader-zoom-reset" onclick="window.app.booksReaderZoomReset()" aria-label="还原大小" title="还原大小（100%）">1:1</button></div>' +
         '</div>' +
         '<div class="book-reader-stage" onclick="window.app.booksReaderClick(event)"><div class="book-reader-pages" id="bookReaderPages">' + pageImages + '</div></div>' +
         '<div class="book-reader-footer">' +
