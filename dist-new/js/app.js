@@ -1043,6 +1043,29 @@ var allWorks = [];
     if (/^\/work\/\d+/.test(pathname)) return false;
     return true;
   }
+  var topbarDockHidden = false;
+  var topbarScrollLast = 0;
+  var topbarScrollDir = 0;
+  var topbarScrollDistance = 0;
+  var topbarUserIntentAt = 0;
+  function setTopbarDockHidden(hidden) {
+    var bar = document.getElementById('topbar');
+    if (!bar) return;
+    hidden = !!hidden;
+    if (topbarDockHidden === hidden) return;
+    topbarDockHidden = hidden;
+    bar.classList.toggle('topbar-dock-hidden', hidden);
+    bar.setAttribute('aria-hidden', hidden ? 'true' : 'false');
+    bar.inert = hidden;
+  }
+  function resetTopbarDock() {
+    setTopbarDockHidden(false);
+    var content = document.getElementById('content');
+    topbarScrollLast = content ? content.scrollTop : 0;
+    topbarScrollDir = 0;
+    topbarScrollDistance = 0;
+    topbarUserIntentAt = 0;
+  }
   async function render(path, opts) {
     opts = opts || {};
     var renderSeq = ++activeRenderSeq;
@@ -1070,6 +1093,7 @@ var allWorks = [];
       navigate('/'); toast('仅管理员可访问', 'error'); return;
     }
     var content = $('#content');
+    resetTopbarDock();
     var outgoingSnapshot = null;
     if (currentViewRoute && currentViewRoute !== targetRoute && isCachedViewRoute(currentViewRoute)) {
       outgoingSnapshot = captureViewSnapshot(currentViewRoute, content);
@@ -1127,11 +1151,13 @@ var allWorks = [];
     if (opts.restore && isCachedViewRoute(targetRoute) && restoreViewSnapshot(targetRoute, content)) {
       currentViewPath = location.pathname;
       currentViewRoute = location.pathname + location.search;
+      resetTopbarDock();
       return;
     }
     if (pathOnly === '/' && opts.restore && !location.search && restoreHomeSnapshot()) {
       currentViewPath = '/';
       currentViewRoute = location.pathname + location.search;
+      resetTopbarDock();
       return;
     }
     if (!opts.restore) viewSnapshots.delete(targetRoute);
@@ -1166,6 +1192,7 @@ var allWorks = [];
     }
     currentViewPath = location.pathname;
     currentViewRoute = location.pathname + location.search;
+    resetTopbarDock();
   }
 
   function setMenuAccountExpanded(expanded) {
@@ -7543,10 +7570,43 @@ var seekOpts = [5,10,15,30,60];
   });
   var contentScrollWatch = document.getElementById('content');
   if (contentScrollWatch) {
+    var markTopbarScrollIntent = function() { topbarUserIntentAt = Date.now(); };
+    ['wheel', 'touchstart', 'touchmove', 'pointerdown'].forEach(function(ev) {
+      contentScrollWatch.addEventListener(ev, markTopbarScrollIntent, { passive: true });
+    });
+    document.addEventListener('keydown', function(e) {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'PageDown' || e.key === 'PageUp' || e.key === 'Home' || e.key === 'End' || e.key === ' ') {
+        topbarUserIntentAt = Date.now();
+      }
+    });
     contentScrollWatch.addEventListener('scroll', function() {
+      var top = contentScrollWatch.scrollTop;
       var backFab = document.getElementById('backToTopFab');
-      if (!backFab) return;
-      backFab.classList.toggle('hidden-fab', contentScrollWatch.scrollTop <= 500);
+      if (backFab) backFab.classList.toggle('hidden-fab', top <= 500);
+      var delta = top - topbarScrollLast;
+      topbarScrollLast = top;
+      if (top <= 8) {
+        topbarScrollDir = 0;
+        topbarScrollDistance = 0;
+        setTopbarDockHidden(false);
+        return;
+      }
+      if (Date.now() - topbarUserIntentAt > 700) {
+        topbarScrollDir = 0;
+        topbarScrollDistance = 0;
+        return;
+      }
+      if (Math.abs(delta) < 1) return;
+      if ((delta > 0 && topbarScrollDir < 0) || (delta < 0 && topbarScrollDir > 0)) {
+        topbarScrollDir = 0;
+        topbarScrollDistance = 0;
+      }
+      topbarScrollDir = delta > 0 ? 1 : -1;
+      topbarScrollDistance += Math.abs(delta);
+      if (topbarScrollDistance < 6) return;
+      topbarScrollDistance = 0;
+      setTopbarDockHidden(topbarScrollDir > 0);
     }, { passive: true });
   }
   netInstallSpeedObservers();
