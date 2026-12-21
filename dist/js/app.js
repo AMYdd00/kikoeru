@@ -1162,7 +1162,13 @@ var allWorks = [];
 
   function updateSideMenu() {
     var el = $('#menuUser');
-    if (el) el.innerHTML = '<span class="material-symbols-rounded">person</span> ' + (currentUser.name || '用户');
+    if (el) {
+      var userName = String(currentUser.name || '用户').trim() || '用户';
+      var initial = Array.from(userName)[0] || '?';
+      el.textContent = initial.toUpperCase();
+      el.title = userName;
+      el.setAttribute('aria-label', '当前账号：' + userName);
+    }
     var adminBtn = document.getElementById('adminMenuBtn');
     if (adminBtn) adminBtn.style.display = (currentUser.group === 'administrator') ? '' : 'none';
     var recordingsBtn = document.getElementById('recordingsMenuBtn');
