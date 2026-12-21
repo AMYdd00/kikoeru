@@ -3139,7 +3139,7 @@ var seekOpts = [5,10,15,30,60];
     }).join('');
     $('#content').innerHTML = [
       '<div class="collection-page fade-in">',
-      '  <header class="collection-hero">',
+      '  <header class="collection-hero liquid-glass">',
       '    <div class="collection-hero-copy">',
       '      <div class="collection-kicker"><span class="material-symbols-rounded">bookmarks</span><span>LIBRARY</span></div>',
       '      <h1 class="collection-heading">我的收藏</h1>',
@@ -3214,12 +3214,55 @@ var seekOpts = [5,10,15,30,60];
     '</div>';
   }
 
+  function renderCollectionMasonry(works) {
+    var list = document.getElementById('collectionList');
+    if (!list) return;
+    list.classList.add('collection-list-works');
+    var colsCount = Math.max(1, Math.min(8, parseInt(currentCols) || 2));
+    var colW = 'calc((100% - ' + (colsCount - 1) + ' * 14px) / ' + colsCount + ')';
+    var testEl = document.createElement('div');
+    testEl.style.cssText = 'position:absolute;visibility:hidden;width:' + colW + ';pointer-events:none;top:0;left:0;';
+    testEl.setAttribute('data-zh-skip', '1');
+    list.appendChild(testEl);
+    var row = document.createElement('div');
+    row.className = 'masonry-row collection-works';
+    var cols = [];
+    var heights = [];
+    for (var i = 0; i < colsCount; i++) {
+      var col = document.createElement('div');
+      col.className = 'masonry-col';
+      col.style.width = colW;
+      row.appendChild(col);
+      cols.push(col);
+      heights.push(0);
+    }
+    works.forEach(function(w, index) {
+      testEl.innerHTML = buildWorkCard(w, index);
+      var card = testEl.firstElementChild;
+      if (!card) return;
+      card.offsetHeight;
+      var h = card.getBoundingClientRect().height + 14;
+      var idx = 0, minH = heights[0];
+      for (var j = 1; j < colsCount; j++) {
+        if (heights[j] < minH) { minH = heights[j]; idx = j; }
+      }
+      cols[idx].appendChild(card);
+      heights[idx] += h;
+      card.style.animation = 'fadeIn 0.3s ease ' + (index * 0.02) + 's both';
+    });
+    list.innerHTML = '';
+    list.appendChild(row);
+  }
+
   async function loadCollection() {
     var list = document.getElementById('collectionList');
     if (!list) return;
     var seq = ++collectionLoadSeq;
     var countEl = document.getElementById('collectionCount');
     if (countEl) countEl.textContent = '—';
+    list.classList.remove('collection-list-works');
+    list.onclick = null;
+    list.onkeydown = null;
     list.innerHTML = collectionSkeletonHtml();
     var params = { page: 1, order: 'updated_at', sort: 'desc' };
     if (collectionFilter) params.filter = collectionFilter;
@@ -3235,26 +3278,7 @@ var seekOpts = [5,10,15,30,60];
         list.innerHTML = collectionEmptyHtml();
         return;
       }
-      list.innerHTML = works.map(buildCollectionCard).join('');
-      list.onclick = function(e) {
-        var chip = e.target.closest('[data-search-field]');
-        if (chip) {
-          e.stopPropagation();
-          try {
-            self.searchTag(chip.dataset.searchField, decodeURIComponent(chip.dataset.searchValue || ''));
-          } catch (err) {}
-          return;
-        }
-        var item = e.target.closest('.collection-item');
-        if (item) self.navigate('/work/' + item.dataset.workId);
-      };
-      list.onkeydown = function(e) {
-        if (e.key !== 'Enter' && e.key !== ' ') return;
-        var item = e.target.closest('.collection-item');
-        if (!item) return;
-        e.preventDefault();
-        self.navigate('/work/' + item.dataset.workId);
-      };
+      renderCollectionMasonry(works);
     } catch (e) {
       if (seq !== collectionLoadSeq) return;
       if (list) list.innerHTML = collectionErrorHtml(e.message);
@@ -3633,7 +3657,7 @@ var seekOpts = [5,10,15,30,60];
       booksState.offset = append ? booksState.offset + books.length : books.length;
       booksState.total = data.total || 0;
       var count = document.getElementById('booksCount');
-      if (count) count.textContent = booksState.total + ' 本';
+      if (count) count.textContent = count.closest('.books-hero') ? String(booksState.total) : (booksState.total + ' 本');
       var hint = document.getElementById('booksLoadHint');
       if (hint) hint.textContent = booksState.offset < booksState.total ? '继续向下滚动，自动加载更多…' : (booksState.total ? '已经到底了' : '');
     } catch (err) {
@@ -3860,10 +3884,16 @@ var seekOpts = [5,10,15,30,60];
     booksState.q = '';
     booksState.tag = '';
     content.innerHTML = '<div class="books-page fade-in">' +
-      '<div class="books-head"><div class="books-title-row"><h1>我的本子</h1>' +
+      '<section class="collection-hero books-hero liquid-glass">' +
+      '<div class="collection-hero-copy">' +
+      '<div class="collection-kicker"><span class="material-symbols-rounded">auto_stories</span><span>NHENTAI LIBRARY</span></div>' +
+      '<h1 class="collection-heading">我的本子</h1>' +
+      '<p class="collection-subtitle">本地收藏与阅读</p></div>' +
+      '<div class="books-hero-side">' +
+      '<div class="collection-total"><strong id="booksCount">0</strong><span>本子</span></div>' +
       '<div class="books-head-actions"><button class="btn-primary" id="booksSyncBtn" onclick="window.app.booksSync()">同步收藏</button>' +
-      '<button class="books-settings-icon" onclick="window.app.booksToggleSettings()" title="设置" aria-label="设置"><span class="material-symbols-rounded">settings</span></button></div></div>' +
-      '<span class="books-count-inline"><span id="booksCount">0 本</span></span></div>' +
+      '<button class="books-settings-icon" onclick="window.app.booksToggleSettings()" title="设置" aria-label="设置"><span class="material-symbols-rounded">settings</span></button></div>' +
+      '</div></section>' +
       '<div class="tg-import-row books-search-row"><input id="nhentaiSearchInput" type="text" placeholder="nhentai 本子号或链接" autocomplete="off"><button id="nhentaiSearchBtn" class="nhentai-search-btn" onclick="window.app.nhentaiSearch()">搜索本子</button></div>' +
       '<div id="booksSyncBar" class="books-sync-bar"></div>' +
       '<div id="booksSettingsPanel" class="books-settings hidden">' +
@@ -4428,6 +4458,8 @@ var seekOpts = [5,10,15,30,60];
       // in-progress rows have no cover/pages and stay visible only as scan
       // progress, not as empty cards in the grid.
       var books = (data.books || []).filter(function(book) { return !!book.readable; });
+      var tgCount = document.getElementById('tgCount');
+      if (tgCount) tgCount.textContent = String(books.length);
       var state = { cards: [] };
       bookMasonryStates.set(grid, state);
       state.cards = books.map(telegramCardElement);
@@ -4452,7 +4484,7 @@ var seekOpts = [5,10,15,30,60];
     var job = status && status.job;
     var progress = document.getElementById('tgProgress');
     var fill = document.getElementById('tgProgressFill');
-    if (!job || job.state === 'idle') {
+    if (!job || job.state === 'idle' || job.state === 'done') {
       bar.classList.remove('show');
       bar.textContent = '';
       if (progress) progress.classList.remove('show');
@@ -4465,8 +4497,7 @@ var seekOpts = [5,10,15,30,60];
     var processedLinks = Number(job.processed) || 0;
     var pagesTotal = Number(job.pagesTotal) || 0;
     var currentPage = Number(job.page) || 0;
-    if (job.state === 'done') fraction = 1;
-    else if (job.state === 'running' && totalLinks > 0) {
+    if (job.state === 'running' && totalLinks > 0) {
       fraction = (processedLinks + (pagesTotal > 0 ? Math.min(1, Math.max(0, currentPage / pagesTotal)) : 0)) / totalLinks;
       fraction = Math.min(1, Math.max(0, fraction));
     }
@@ -4476,8 +4507,6 @@ var seekOpts = [5,10,15,30,60];
       var overall = totalLinks > 1 ? '整体 ' + processedLinks + '/' + totalLinks + ' 本' : '';
       if (pagesTotal > 0) overall += (overall ? ' · ' : '') + '当前 ' + currentPage + '/' + pagesTotal + ' 页';
       bar.textContent = (overall ? overall + ' · ' : '') + (job.message || '正在下载…');
-    } else if (job.state === 'done') {
-      bar.textContent = job.message || ('下载完成：' + (job.title || ''));
     } else {
       bar.textContent = '下载失败：' + (job.error || job.message || '未知错误');
     }
@@ -4496,7 +4525,10 @@ var seekOpts = [5,10,15,30,60];
       if (importBtn) importBtn.disabled = busy;
       if (scanBtn) scanBtn.disabled = busy;
       if (state === 'running') tgPollTimer = setTimeout(telegramPoll, 1000);
-      else if (state === 'done' && tgLastState !== 'done') loadTelegramBooks();
+      else if (state === 'done' && tgLastState !== 'done') {
+        loadTelegramBooks();
+        if (tgLastState === 'running') toast('Telegram 任务完成');
+      }
       tgLastState = state;
     }).catch(function() { tgPollTimer = setTimeout(telegramPoll, 1500); });
   }
@@ -4537,7 +4569,13 @@ var seekOpts = [5,10,15,30,60];
     var restore = tgLastView;
     tgLastView = null;
     content.innerHTML = '<div class="books-page tg-page fade-in">' +
-      '<div class="books-head"><div class="books-title-row"><h1>TG 本子</h1></div></div>' +
+      '<section class="collection-hero tg-hero liquid-glass">' +
+      '<div class="collection-hero-copy">' +
+      '<div class="collection-kicker"><span class="material-symbols-rounded">send</span><span>TELEGRAM LIBRARY</span></div>' +
+      '<h1 class="collection-heading">TG 本子</h1>' +
+      '<p class="collection-subtitle">Telegram 收藏与导入</p></div>' +
+      '<div class="collection-total"><strong id="tgCount">—</strong><span>本子</span></div>' +
+      '</section>' +
       (isAdmin ? '<div class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="粘贴 t.me 或 telegra.ph 链接"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button>' +
       '<button id="tgScanBtn" class="tg-scan-btn" onclick="window.app.telegramScanSaved()">扫描收藏</button></div>' +
       '' : '') +
@@ -7014,7 +7052,7 @@ var seekOpts = [5,10,15,30,60];
     var wrap = document.getElementById('menuColSliderWrap');
     if (!wrap) return;
     var pct = ((currentCols - 1) / 7) * 100;
-    var sliderHTML = '<div class="menu-col-slider"><span class="material-symbols-rounded" style="font-size:20px">grid_view</span><input type="range" min="1" max="8" value="' + currentCols + '" style="--col-pct:' + pct + '%" oninput="this.style.setProperty(\'--col-pct\',((this.value-1)/7)*100+\'%\');window.app.setCols(this.value)"><span id="menuColLabel">列数</span></div>';
+    var sliderHTML = '<div class="menu-col-slider liquid-glass"><span class="material-symbols-rounded" style="font-size:20px">grid_view</span><input type="range" min="1" max="8" value="' + currentCols + '" style="--col-pct:' + pct + '%" oninput="this.style.setProperty(\'--col-pct\',((this.value-1)/7)*100+\'%\');window.app.setCols(this.value)"><span id="menuColLabel">列数</span></div>';
     wrap.innerHTML = sliderHTML;
     bindMenuSliderLabel(wrap.querySelector('input'), wrap.querySelector('#menuColLabel'), '列数');
   }
@@ -7025,7 +7063,7 @@ var seekOpts = [5,10,15,30,60];
     var limit = parseInt(currentTagLimit);
     var disp = limit === 0 ? 13 : limit;
     var pct = ((disp - 3) / 10) * 100;
-    var sliderHTML = '<div class="menu-col-slider"><span class="material-symbols-rounded" style="font-size:20px">label</span><input type="range" min="3" max="13" value="' + disp + '" style="--col-pct:' + pct + '%" oninput="var v=parseInt(this.value);var tagVal=v===13?0:v;this.style.setProperty(\'--col-pct\',((v-3)/10)*100+\'%\');window.app.setTagLimit(tagVal)"><span id="menuTagLabel">标签数</span></div>';
+    var sliderHTML = '<div class="menu-col-slider liquid-glass"><span class="material-symbols-rounded" style="font-size:20px">label</span><input type="range" min="3" max="13" value="' + disp + '" style="--col-pct:' + pct + '%" oninput="var v=parseInt(this.value);var tagVal=v===13?0:v;this.style.setProperty(\'--col-pct\',((v-3)/10)*100+\'%\');window.app.setTagLimit(tagVal)"><span id="menuTagLabel">标签数</span></div>';
     wrap.innerHTML = sliderHTML;
     bindMenuSliderLabel(wrap.querySelector('input'), wrap.querySelector('#menuTagLabel'), '标签数');
   }
