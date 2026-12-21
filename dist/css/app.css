@@ -1825,7 +1825,7 @@ body {
 .book-reader-zoom { display: flex; align-items: center; gap: 3px; flex: 0 0 auto; }
 .book-reader-zoom button { width: 30px; height: 30px; padding: 0; border: 1px solid rgba(255,255,255,0.18); border-radius: 8px; background: rgba(255,255,255,0.08); color: #fff; font-size: 1rem; line-height: 1; cursor: pointer; }
 .book-reader-zoom button:hover { background: rgba(255,255,255,0.16); }
-.book-reader-zoom .book-reader-zoom-reset { width: 34px; font-size: 0.74rem; font-variant-numeric: tabular-nums; }
+.book-reader-zoom .book-reader-zoom-reset { width: 42px; font-size: 0.78rem; }
 .book-reader-zoom span { min-width: 42px; text-align: center; font-size: 0.72rem; color: rgba(255,255,255,0.78); font-variant-numeric: tabular-nums; }
 .book-reader-footer { position: relative; z-index: 5; display: flex; align-items: center; justify-content: center; gap: 12px; padding: 9px calc(12px + var(--safe-right)) calc(9px + var(--safe-bottom)) calc(12px + var(--safe-left)); background: rgba(12,12,14,0.96); border-top: 1px solid rgba(255,255,255,0.1); flex: 0 0 auto; }
 .book-reader-footer button { border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.08); color: #fff; border-radius: 8px; padding: 8px 18px; cursor: pointer; font-size: 0.82rem; }
