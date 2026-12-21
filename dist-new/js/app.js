@@ -1160,15 +1160,28 @@ var allWorks = [];
     currentViewRoute = location.pathname + location.search;
   }
 
+  function setMenuAccountExpanded(expanded) {
+    var account = document.getElementById('menuAccount');
+    var el = document.getElementById('menuUser');
+    if (!account || !el) return;
+    var userName = String(currentUser.name || '用户').trim() || '用户';
+    var initial = Array.from(userName)[0] || '?';
+    account.classList.toggle('expanded', !!expanded);
+    el.textContent = expanded ? userName : initial.toUpperCase();
+    el.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    el.title = expanded ? userName : '点击展开账号';
+    el.setAttribute('aria-label', '当前账号：' + userName + (expanded ? '，点击收起' : '，点击展开'));
+  }
+
+  self.toggleMenuAccount = function() {
+    var account = document.getElementById('menuAccount');
+    if (!account) return;
+    setMenuAccountExpanded(!account.classList.contains('expanded'));
+  };
+
   function updateSideMenu() {
     var el = $('#menuUser');
-    if (el) {
-      var userName = String(currentUser.name || '用户').trim() || '用户';
-      var initial = Array.from(userName)[0] || '?';
-      el.textContent = initial.toUpperCase();
-      el.title = userName;
-      el.setAttribute('aria-label', '当前账号：' + userName);
-    }
+    if (el) setMenuAccountExpanded(false);
     var adminBtn = document.getElementById('adminMenuBtn');
     if (adminBtn) adminBtn.style.display = (currentUser.group === 'administrator') ? '' : 'none';
     var recordingsBtn = document.getElementById('recordingsMenuBtn');
@@ -7215,7 +7228,7 @@ var seekOpts = [5,10,15,30,60];
     var fullEl = document.getElementById('fullPlayer');
     if (fullEl) fullEl.classList.add('hidden');
     navigate('/login');
-    toggleMenu();
+    closeMenuNow();
     toast('已退出');
   };
   var menuOpen = false, menuCloseTimer = 0;
@@ -7254,6 +7267,12 @@ var seekOpts = [5,10,15,30,60];
     e.preventDefault();
     e.stopPropagation();
     closeMenuNow();
+  }, true);
+  document.addEventListener('click', function(e) {
+    var account = document.getElementById('menuAccount');
+    if (!account || !account.classList.contains('expanded')) return;
+    if (e.target && e.target.closest && e.target.closest('#menuAccount')) return;
+    setMenuAccountExpanded(false);
   }, true);
 
   function renderMenuColSlider() {
