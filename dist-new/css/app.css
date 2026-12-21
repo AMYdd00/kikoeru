@@ -1156,6 +1156,9 @@ body {
 .sort-popup button:hover { background: var(--hover); color: var(--primary); }
 .sort-popup button.active { color: var(--primary); font-weight: 600; }
 .sort-popup .sort-dir { font-size: 0.82rem; opacity: 0.8; font-variant-numeric: tabular-nums; }
+/* Lift floating sort/back-to-top controls clear of the mini player while it is visible. */
+#app:has(#miniPlayer:not(.hidden)) .fab-container { bottom: calc(104px + var(--safe-bottom)); }
+#app:has(#miniPlayer:not(.hidden)) .sort-popup { bottom: calc(168px + var(--safe-bottom)); }
 .col-slider { display:flex; align-items:center; gap:4px; font-size:0.8rem; color:var(--text-dim); white-space:nowrap; }
 .col-slider input[type=range] { width:50px; accent-color:var(--primary); }
 .admin-actions { display:flex; flex-direction:column; gap:12px; margin:16px 0 24px; }
