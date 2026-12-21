@@ -10,10 +10,35 @@
   <link rel="icon" href="/statics/app-logo-128x128.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/statics/icons/apple-icon-180x180.png">
   <title>Kikoeru</title>
-  <link rel="stylesheet" href="/css/app.css?v=202">
+  <script>
+    (function() {
+      try {
+        var ua = navigator.userAgent || '';
+        var isChromium = /(?:Chrome|Chromium|Edg|OPR)\//.test(ua) && !/CriOS\//.test(ua);
+        if (isChromium && window.CSS && CSS.supports && CSS.supports('backdrop-filter', 'url(#liquidGlassRefract)')) {
+          document.documentElement.classList.add('glass-refract-enabled');
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/css/app.css?v=203">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20,100..700,0,0">
 </head>
 <body>
+  <svg class="liquid-glass-defs" width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;pointer-events:none">
+    <defs>
+      <filter id="liquidGlassRefract" x="-10%" y="-30%" width="120%" height="160%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.009 0.014" numOctaves="2" seed="8" result="noise"/>
+        <feGaussianBlur in="noise" stdDeviation="1.2" result="softNoise"/>
+        <feDisplacementMap in="SourceGraphic" in2="softNoise" scale="18" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+      <filter id="liquidGlassRefractSmall" x="-25%" y="-25%" width="150%" height="150%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.032 0.042" numOctaves="1" seed="14" result="noise"/>
+        <feGaussianBlur in="noise" stdDeviation="0.65" result="softNoise"/>
+        <feDisplacementMap in="SourceGraphic" in2="softNoise" scale="8" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+    </defs>
+  </svg>
   <div id="app">
     <nav id="topbar" class="liquid-glass">
       <button id="homeBtn" class="icon-btn" onclick="window.app.navigate('/')"><span class="material-symbols-rounded">home</span></button>
@@ -146,10 +171,10 @@
       <button type="button" class="server-status-action" id="serverStatusAction">立即重试</button>
     </div>
   </div>
-  <script src="/js/status.js?v=202"></script>
+  <script src="/js/status.js?v=203"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/2.5.0/socket.io.min.js"></script>
-  <script src="/js/api.js?v=202"></script>
-  <script src="/js/player.js?v=202"></script>
-  <script src="/js/app.js?v=202"></script>
+  <script src="/js/api.js?v=203"></script>
+  <script src="/js/player.js?v=203"></script>
+  <script src="/js/app.js?v=203"></script>
 </body>
 </html>
