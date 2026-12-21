@@ -886,7 +886,7 @@ body {
 }
 .menu-feature-btn.on .menu-switch { background:var(--primary); border-color:var(--primary); }
 .menu-feature-btn.on .menu-switch::after { transform:translateX(15px); background:#fff; }
-#menuUser { display:flex; align-items:center; justify-content:center; align-self:flex-start; flex:0 0 auto; width:46px; height:46px; padding:0; margin-top:2px; background:var(--primary-light); color:var(--primary); border-radius:50%; font-weight:700; font-size:1.05rem; line-height:1; user-select:none; }
+#menuUser { display:flex; align-items:center; justify-content:center; align-self:flex-end; flex:0 0 auto; width:46px; height:46px; padding:0; margin-top:18px; background:var(--primary-light); color:var(--primary); border-radius:50%; font-weight:700; font-size:1.05rem; line-height:1; user-select:none; }
 #menuUser .material-symbols-rounded { font-size:22px; }
 
 /* ===== Toast ===== */
@@ -1874,8 +1874,6 @@ body {
 /* ===== Liquid Glass ===== */
 #topbar.liquid-glass,
 .collection-hero.liquid-glass,
-.theme-dock.liquid-glass,
-.menu-col-slider.liquid-glass,
 #menuUser.liquid-glass,
 .fab.liquid-glass,
 .sort-popup.liquid-glass,
