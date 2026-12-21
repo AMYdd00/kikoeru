@@ -6748,10 +6748,9 @@ var seekOpts = [5,10,15,30,60];
     el.style.backgroundColor = getComputedStyle(cover).backgroundColor;
     el.style.borderRadius = '12px';
     el.style.boxShadow = getComputedStyle(cover).boxShadow;
-    el.style.transformOrigin = '0 0';
     el.style.pointerEvents = 'none';
     el.style.zIndex = '10001';
-    el.style.willChange = 'transform';
+    el.style.willChange = 'left, top, width, height, border-radius';
     document.body.appendChild(el);
     coverFlightEl = el;
     cover.style.opacity = '0';
@@ -6764,13 +6763,20 @@ var seekOpts = [5,10,15,30,60];
     var rects = coverFlightRects();
     if (!el || !rects) return;
     p = Math.max(0, Math.min(1, p));
-    var sx = rects.mini.width / rects.full.width;
-    var sy = rects.mini.height / rects.full.height;
-    var dx = rects.mini.left - rects.full.left;
-    var dy = rects.mini.top - rects.full.top;
-    var scaleX = sx + (1 - sx) * p;
-    var scaleY = sy + (1 - sy) * p;
-    el.style.transform = 'translate(' + (dx * (1 - p)) + 'px,' + (dy * (1 - p)) + 'px) scale(' + scaleX + ',' + scaleY + ')';
+    var left = rects.full.left + (rects.mini.left - rects.full.left) * p;
+    var top = rects.full.top + (rects.mini.top - rects.full.top) * p;
+    var width = rects.full.width + (rects.mini.width - rects.full.width) * p;
+    var height = rects.full.height + (rects.mini.height - rects.full.height) * p;
+    el.style.left = left + 'px';
+    el.style.top = top + 'px';
+    el.style.width = width + 'px';
+    el.style.height = height + 'px';
+    el.style.borderRadius = (12 + (10 - 12) * p) + 'px';
+  }
+
+  function setCoverFlightTransition(el, duration, easing) {
+    var value = duration + ' ' + easing;
+    el.style.transition = 'left ' + value + ', top ' + value + ', width ' + value + ', height ' + value + ', border-radius ' + value;
   }
 
   function endCoverFlight() {
@@ -6833,7 +6839,7 @@ var seekOpts = [5,10,15,30,60];
       full.style.opacity = '1';
       full.style.pointerEvents = '';
       if (flight) {
-        flight.style.transition = 'transform 0.3s cubic-bezier(0.4,0,0.2,1)';
+        setCoverFlightTransition(flight, '0.3s', 'cubic-bezier(0.4,0,0.2,1)');
         setCoverFlightProgress(1);
       }
       if (coverWrap) {
@@ -6892,7 +6898,7 @@ var seekOpts = [5,10,15,30,60];
         full.style.opacity = '0';
       }
       if (coverFlightEl) {
-        coverFlightEl.style.transition = 'transform 0.2s ease';
+        setCoverFlightTransition(coverFlightEl, '0.2s', 'ease');
         setCoverFlightProgress(0);
       }
       if (mini && Player.currentTrack) {
@@ -6921,7 +6927,7 @@ var seekOpts = [5,10,15,30,60];
         full.style.opacity = '1';
       }
       if (coverFlightEl) {
-        coverFlightEl.style.transition = 'transform 0.2s ease';
+        setCoverFlightTransition(coverFlightEl, '0.2s', 'ease');
         setCoverFlightProgress(1);
       }
       if (coverWrap) {
@@ -6972,7 +6978,7 @@ var seekOpts = [5,10,15,30,60];
       full.style.transition = 'opacity 0.24s ease';
       full.style.opacity = '0';
       if (flight) {
-        flight.style.transition = 'transform 0.24s ease';
+        setCoverFlightTransition(flight, '0.24s', 'ease');
         setCoverFlightProgress(0);
       }
       if (coverWrap) {
