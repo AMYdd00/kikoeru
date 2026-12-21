@@ -3321,6 +3321,8 @@ var seekOpts = [5,10,15,30,60];
   var bookReaderSuppressTapUntil = 0;
   var bookReaderProgrammaticScrollUntil = 0;
   var bookReaderOrientationTimer = 0;
+  var bookReaderOrientationFitTimer = 0;
+  var bookReaderDockRaf = 0;
   var BOOK_READER_ZOOM_MIN = 0.2;
   var BOOK_READER_ZOOM_MAX = 3;
 
@@ -4075,16 +4077,22 @@ var seekOpts = [5,10,15,30,60];
     if (!reader || !stage) return;
     var next = !!hidden;
     if (reader.classList.contains('reader-docks-hidden') === next) return;
-    var oldTop = stage.getBoundingClientRect().top;
-    var oldScrollTop = stage.scrollTop;
+    var lastTop = stage.getBoundingClientRect().top;
     reader.classList.toggle('reader-docks-hidden', next);
-    var newTop = stage.getBoundingClientRect().top;
-    if (Math.abs(newTop - oldTop) > 0.5) {
-      bookReaderProgrammaticScrollUntil = Date.now() + 250;
-      var targetScrollTop = oldScrollTop + newTop - oldTop;
-      if (!next && oldScrollTop <= 0) targetScrollTop = 0;
-      stage.scrollTop = Math.max(0, targetScrollTop);
-    }
+    if (bookReaderDockRaf) cancelAnimationFrame(bookReaderDockRaf);
+    var started = performance.now();
+    var duration = 380;
+    bookReaderProgrammaticScrollUntil = Date.now() + duration + 150;
+    var step = function(now) {
+      bookReaderDockRaf = 0;
+      if (!stage.isConnected) return;
+      var top = stage.getBoundingClientRect().top;
+      var delta = top - lastTop;
+      lastTop = top;
+      if (Math.abs(delta) > 0.01) stage.scrollTop = Math.max(0, stage.scrollTop + delta);
+      if (now - started < duration) bookReaderDockRaf = requestAnimationFrame(step);
+    };
+    bookReaderDockRaf = requestAnimationFrame(step);
   }
 
   function bookReaderApplyZoom(nextZoom, anchorX, anchorY) {
@@ -4179,33 +4187,48 @@ var seekOpts = [5,10,15,30,60];
     stage.addEventListener('dblclick', function(e) { e.preventDefault(); }, { passive: false });
   }
 
-  function bookReaderHandleViewportResize() {
+  function bookReaderHandleViewportResize(force) {
     if (!bookReaderState) return;
     if (!document.querySelector('.book-reader')) return;
     var orientation = window.innerWidth > window.innerHeight ? 'landscape' : 'portrait';
-    if (bookReaderState.orientation === orientation) return;
+    if (force !== true && bookReaderState.orientation === orientation) return;
     var anchorIndex = bookReaderState.index;
     bookReaderState.orientation = orientation;
     if (bookReaderOrientationTimer) clearTimeout(bookReaderOrientationTimer);
     bookReaderOrientationTimer = setTimeout(function() {
       bookReaderOrientationTimer = 0;
       if (!bookReaderState) return;
+      var reader = document.querySelector('.book-reader');
       var stage = document.querySelector('.book-reader-stage');
       var pages = document.getElementById('bookReaderPages');
-      if (!stage || !pages) return;
+      if (!reader || !stage || !pages) return;
       var finalOrientation = window.innerWidth > window.innerHeight ? 'landscape' : 'portrait';
       if (bookReaderState.orientation !== finalOrientation) return;
       var img = pages.children[anchorIndex] || pages.children[bookReaderState.index] || pages.children[0];
       var currentZoom = Number(bookReaderState.zoom) || 1;
       var baseWidth = (pages.offsetWidth || stage.clientWidth) / currentZoom;
-      setBookReaderDocksHidden(false);
       var targetZoom = 1;
-      if (finalOrientation === 'landscape' && img && img.naturalWidth > 0 && img.naturalHeight > 0) {
-        targetZoom = (stage.clientHeight * img.naturalWidth) / (baseWidth * img.naturalHeight);
-        targetZoom = Math.max(BOOK_READER_ZOOM_MIN, Math.min(1, targetZoom));
+      if (finalOrientation === 'landscape') {
+        setBookReaderDocksHidden(true);
+        var fullHeight = reader.clientHeight;
+        if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+          targetZoom = (fullHeight * img.naturalWidth) / (baseWidth * img.naturalHeight);
+          targetZoom = Math.max(BOOK_READER_ZOOM_MIN, Math.min(1, targetZoom));
+        }
+      } else {
+        setBookReaderDocksHidden(false);
       }
       bookReaderApplyZoom(targetZoom);
       bookReaderScrollToPage(anchorIndex, false);
+      if (bookReaderOrientationFitTimer) clearTimeout(bookReaderOrientationFitTimer);
+      bookReaderOrientationFitTimer = setTimeout(function() {
+        bookReaderOrientationFitTimer = 0;
+        if (!bookReaderState) return;
+        var nowOrientation = window.innerWidth > window.innerHeight ? 'landscape' : 'portrait';
+        if (nowOrientation !== finalOrientation) return;
+        if (!document.getElementById('bookReaderPages')) return;
+        bookReaderScrollToPage(anchorIndex, false);
+      }, 420);
     }, 180);
   }
   window.addEventListener('resize', bookReaderHandleViewportResize);
@@ -4283,24 +4306,27 @@ var seekOpts = [5,10,15,30,60];
         return booksEndpoint('/' + Number(id) + '/page/' + page);
       });
       content.innerHTML = '<div class="book-reader">' +
-        '<div class="book-reader-bar"><button class="book-back" onclick="window.app.goBack(\'/books/' + Number(id) + '\')">← 返回</button>' +
+        '<div class="book-reader-bar-dock"><div class="book-reader-bar"><button class="book-back" onclick="window.app.goBack(\'/books/' + Number(id) + '\')">← 返回</button>' +
         '<span id="bookReaderCounter">' + startPage + ' / ' + bookReaderState.pages + '</span>' +
         '<span class="book-reader-title">' + esc(book.title || '') + '</span>' +
         '<div class="book-reader-zoom"><button type="button" onclick="window.app.booksReaderZoomOut()" aria-label="缩小">−</button><span id="bookReaderZoomLabel">100%</span><button type="button" onclick="window.app.booksReaderZoomIn()" aria-label="放大">＋</button><button type="button" class="book-reader-zoom-reset" onclick="window.app.booksReaderZoomReset()" aria-label="还原大小" title="还原大小（100%）">还原</button></div>' +
-        '</div>' +
+        '</div></div>' +
         '<div class="book-reader-stage" onclick="window.app.booksReaderClick(event)"><div class="book-reader-pages" id="bookReaderPages">' + pageImages + '</div></div>' +
-        '<div class="book-reader-footer">' +
+        '<div class="book-reader-footer-dock"><div class="book-reader-footer">' +
         '<button id="bookReaderPrev" onclick="window.app.booksReaderPrev()">← 上一页</button>' +
         '<button id="bookReaderBack" onclick="window.app.goBack(\'/books/' + Number(id) + '\')">返回详情</button>' +
         '<button id="bookReaderNext" onclick="window.app.booksReaderNext()">下一页 →</button>' +
-        '</div></div>';
+        '</div></div></div>';
       setBookReaderZoomViewport(true);
       booksReaderMarkLoadedImages();
       bookReaderUpdate();
       booksReaderBindDrag();
       booksReaderBindPinchZoom();
       bookReaderBindScroll();
-      requestAnimationFrame(function() { bookReaderScrollToPage(startPage - 1, false); });
+      requestAnimationFrame(function() {
+        bookReaderScrollToPage(startPage - 1, false);
+        if (bookReaderState && bookReaderState.orientation === 'landscape') bookReaderHandleViewportResize(true);
+      });
     } catch (err) {
       content.innerHTML = '<div class="books-empty">加载阅读器失败：' + esc(err.message || '未知错误') + '</div>';
     }
@@ -4671,24 +4697,27 @@ var seekOpts = [5,10,15,30,60];
         return telegramEndpoint('/books/' + Number(id) + '/page/' + page);
       });
       content.innerHTML = '<div class="book-reader">' +
-        '<div class="book-reader-bar"><button class="book-back" onclick="window.app.goBack(\'/telegram/' + Number(id) + '\')">← 返回</button>' +
+        '<div class="book-reader-bar-dock"><div class="book-reader-bar"><button class="book-back" onclick="window.app.goBack(\'/telegram/' + Number(id) + '\')">← 返回</button>' +
         '<span id="bookReaderCounter">' + start + ' / ' + bookReaderState.pages + '</span>' +
         '<span class="book-reader-title">' + esc(book.title || '') + '</span>' +
         '<div class="book-reader-zoom"><button type="button" onclick="window.app.booksReaderZoomOut()" aria-label="缩小">−</button><span id="bookReaderZoomLabel">100%</span><button type="button" onclick="window.app.booksReaderZoomIn()" aria-label="放大">＋</button><button type="button" class="book-reader-zoom-reset" onclick="window.app.booksReaderZoomReset()" aria-label="还原大小" title="还原大小（100%）">还原</button></div>' +
-        '</div>' +
+        '</div></div>' +
         '<div class="book-reader-stage" onclick="window.app.booksReaderClick(event)"><div class="book-reader-pages" id="bookReaderPages">' + pageImages + '</div></div>' +
-        '<div class="book-reader-footer">' +
+        '<div class="book-reader-footer-dock"><div class="book-reader-footer">' +
         '<button id="bookReaderPrev" onclick="window.app.booksReaderPrev()">← 上一页</button>' +
         '<button onclick="window.app.goBack(\'/telegram/' + Number(id) + '\')">返回详情</button>' +
         '<button id="bookReaderNext" onclick="window.app.booksReaderNext()">下一页 →</button>' +
-        '</div></div>';
+        '</div></div></div>';
       setBookReaderZoomViewport(true);
       booksReaderMarkLoadedImages();
       bookReaderUpdate();
       booksReaderBindDrag();
       booksReaderBindPinchZoom();
       bookReaderBindScroll();
-      requestAnimationFrame(function() { bookReaderScrollToPage(start - 1, false); });
+      requestAnimationFrame(function() {
+        bookReaderScrollToPage(start - 1, false);
+        if (bookReaderState && bookReaderState.orientation === 'landscape') bookReaderHandleViewportResize(true);
+      });
     } catch (err) {
       content.innerHTML = '<div class="books-empty">加载阅读器失败：' + esc(err.message || '未知错误') + '</div>';
     }

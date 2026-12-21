@@ -1824,7 +1824,8 @@ body {
 
 /* ===== Book reader ===== */
 .book-reader { position: fixed; inset: 0; z-index: 20000; background: #000; color: #fff; display: flex; flex-direction: column; }
-.book-reader-bar { position: relative; z-index: 5; display: flex; align-items: center; gap: 10px; padding: calc(8px + var(--safe-top)) calc(12px + var(--safe-right)) 8px calc(12px + var(--safe-left)); background: rgba(12,12,14,0.94); border-bottom: 1px solid rgba(255,255,255,0.1); flex: 0 0 auto; max-height: 240px; overflow: hidden; }
+.book-reader-bar-dock, .book-reader-footer-dock { flex: 0 0 auto; display: grid; grid-template-rows: 1fr; min-height: 0; overflow: hidden; transition: grid-template-rows 0.28s cubic-bezier(0.2, 0.8, 0.2, 1); }
+.book-reader-bar { position: relative; z-index: 5; display: flex; align-items: center; gap: 10px; padding: calc(8px + var(--safe-top)) calc(12px + var(--safe-right)) 8px calc(12px + var(--safe-left)); background: rgba(12,12,14,0.94); border-bottom: 1px solid rgba(255,255,255,0.1); flex: 0 0 auto; min-height: 0; overflow: hidden; transition: opacity 0.18s ease, padding-top 0.28s cubic-bezier(0.2,0.8,0.2,1), padding-bottom 0.28s cubic-bezier(0.2,0.8,0.2,1), border-bottom-width 0.28s cubic-bezier(0.2,0.8,0.2,1); }
 .book-reader-bar .book-back { color: #fff; margin: 0; }
 .book-reader-title { color: rgba(255,255,255,0.6); font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; text-align: right; }
 .book-reader-stage { position: relative; z-index: 1; flex: 1; min-height: 0; overflow-y: auto; overflow-x: auto; padding: 0 var(--safe-right) 0 var(--safe-left); margin: 0; display: block; background: #000; cursor: grab; touch-action: manipulation; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
@@ -1837,9 +1838,11 @@ body {
 .book-reader-zoom button:hover { background: rgba(255,255,255,0.16); }
 .book-reader-zoom .book-reader-zoom-reset { width: 42px; font-size: 0.78rem; }
 .book-reader-zoom span { min-width: 42px; text-align: center; font-size: 0.72rem; color: rgba(255,255,255,0.78); font-variant-numeric: tabular-nums; }
-.book-reader-footer { position: relative; z-index: 5; display: flex; align-items: center; justify-content: center; gap: 12px; padding: 9px calc(12px + var(--safe-right)) calc(9px + var(--safe-bottom)) calc(12px + var(--safe-left)); background: rgba(12,12,14,0.96); border-top: 1px solid rgba(255,255,255,0.1); flex: 0 0 auto; max-height: 200px; overflow: hidden; }
-.book-reader.reader-docks-hidden .book-reader-bar { max-height: 0; padding-top: 0; padding-bottom: 0; opacity: 0; border-bottom-width: 0; pointer-events: none; }
-.book-reader.reader-docks-hidden .book-reader-footer { max-height: 0; padding-top: 0; padding-bottom: 0; opacity: 0; border-top-width: 0; pointer-events: none; }
+.book-reader-footer { position: relative; z-index: 5; display: flex; align-items: center; justify-content: center; gap: 12px; padding: 9px calc(12px + var(--safe-right)) calc(9px + var(--safe-bottom)) calc(12px + var(--safe-left)); background: rgba(12,12,14,0.96); border-top: 1px solid rgba(255,255,255,0.1); flex: 0 0 auto; min-height: 0; overflow: hidden; transition: opacity 0.18s ease, padding-top 0.28s cubic-bezier(0.2,0.8,0.2,1), padding-bottom 0.28s cubic-bezier(0.2,0.8,0.2,1), border-top-width 0.28s cubic-bezier(0.2,0.8,0.2,1); }
+.book-reader.reader-docks-hidden .book-reader-bar-dock, .book-reader.reader-docks-hidden .book-reader-footer-dock { grid-template-rows: 0fr; }
+.book-reader.reader-docks-hidden .book-reader-bar, .book-reader.reader-docks-hidden .book-reader-footer { opacity: 0; pointer-events: none; }
+.book-reader.reader-docks-hidden .book-reader-bar { padding-top: 0; padding-bottom: 0; border-bottom-width: 0; }
+.book-reader.reader-docks-hidden .book-reader-footer { padding-top: 0; padding-bottom: 0; border-top-width: 0; }
 .book-reader-footer button { border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.08); color: #fff; border-radius: 8px; padding: 8px 18px; cursor: pointer; font-size: 0.82rem; }
 .book-reader-footer button:hover:not(:disabled) { background: rgba(255,255,255,0.16); }
 .book-reader-footer button:disabled { opacity: 0.35; cursor: not-allowed; }
