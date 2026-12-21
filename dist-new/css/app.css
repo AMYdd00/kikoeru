@@ -1876,7 +1876,9 @@ body {
 .collection-hero.liquid-glass,
 .theme-dock.liquid-glass,
 .menu-col-slider.liquid-glass,
-#menuUser.liquid-glass {
+#menuUser.liquid-glass,
+.fab.liquid-glass,
+.sort-popup.liquid-glass {
   background: var(--glass-bg);
   border: 0;
   box-shadow: inset 0 0 0 0.5px var(--glass-border), var(--glass-shadow);
@@ -1887,6 +1889,9 @@ body {
   border-radius: 0;
   box-shadow: inset 0 -0.5px 0 var(--glass-border), var(--glass-shadow);
 }
+.fab.liquid-glass { color: var(--primary); }
+.sort-popup.liquid-glass { border-radius: 16px; padding: 6px; }
+.sort-popup.liquid-glass button { border-radius: 10px; padding: 9px 14px; }
 .books-hero-side { flex-shrink: 0; display: flex; flex-direction: row; align-items: center; gap: 10px; }
 .books-hero .books-head-actions { flex-wrap: nowrap; }
 .books-hero .books-head-actions .btn-primary,

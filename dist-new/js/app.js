@@ -5,6 +5,23 @@ const App = (function() {
   var currentPage = 1, totalPages = 1, loading = false;
   var currentUser = {};
   var SORT_VALUES = ['release', 'dl_count', 'rate_average_2dp', 'price', 'review_count', 'created_at'];
+  var AUDIO_SORT_OPTIONS = [
+    { key: 'release', label: '发售日' },
+    { key: 'dl_count', label: '下载量' },
+    { key: 'rate_average_2dp', label: '评分' },
+    { key: 'price', label: '价格' },
+    { key: 'review_count', label: '评论数' },
+    { key: 'created_at', label: '入库时间' },
+  ];
+  var COLLECTION_SORT_OPTIONS = [{ key: 'updated_at', label: '最近更新' }].concat(AUDIO_SORT_OPTIONS);
+  var BOOK_SORT_OPTIONS = [
+    { key: 'favorite', label: '收藏顺序' },
+    { key: 'num_pages', label: '页数' },
+    { key: 'title', label: '标题' },
+    { key: 'upload_date', label: '发售日' },
+    { key: 'synced_at', label: '入库时间' },
+    { key: 'id', label: '本子号' },
+  ];
   var savedSort = localStorage.getItem('kikoeru-sort');
   var currentSort = SORT_VALUES.indexOf(savedSort) !== -1 ? savedSort : 'release';
 var currentCols = parseInt(localStorage.getItem('kikoeru-cols'));
@@ -1220,7 +1237,7 @@ var allWorks = [];
     if (path === '/books' || /^\/books\/tag\//.test(path)) {
       routeState = { booksState: Object.assign({}, booksState) };
     } else if (path === '/collection') {
-      routeState = { collectionFilter: collectionFilter };
+      routeState = { collectionFilter: collectionFilter, collectionSort: collectionSort };
     }
     return {
       route: route,
@@ -1265,6 +1282,9 @@ var allWorks = [];
     }
     if (snap.routeState && snap.routeState.collectionFilter !== undefined) {
       collectionFilter = snap.routeState.collectionFilter;
+    }
+    if (snap.routeState && snap.routeState.collectionSort !== undefined) {
+      collectionSort = snap.routeState.collectionSort;
     }
     content.scrollTop = snap.scrollTop;
     requestAnimationFrame(function() {
@@ -1396,29 +1416,33 @@ var allWorks = [];
     } catch (err) { $('#content').innerHTML = '<div class="error">加载失败: ' + esc(err.message) + '</div>'; }
   }
 
-  function renderToolbar() {
-    var fabHtml = '<div class="fab-container" id="fabContainer">' +
-      '<button class="fab" id="sortFab" onclick="window.app.toggleSortPopup()"><span class="material-symbols-rounded">swap_vert</span></button>' +
-      '<button class="fab hidden-fab" id="backToTopFab" onclick="document.getElementById(\'content\').scrollTo({top:0,behavior:\'smooth\'})"><span class="material-symbols-rounded">keyboard_arrow_up</span></button>' +
+  function renderFabToolbar(context, options, active) {
+    var buttons = (options || []).map(function(opt) {
+      return '<button type="button" data-sort="' + esc(opt.key) + '"' + (opt.key === active ? ' class="active"' : '') +
+        ' onclick="window.app.changePageSort(\'' + context + '\',\'' + esc(opt.key) + '\')">' + esc(opt.label) + '</button>';
+    }).join('');
+    return '<div class="fab-container" id="fabContainer">' +
+      '<button type="button" class="fab liquid-glass" id="sortFab" aria-label="切换排序" title="切换排序" onclick="window.app.toggleSortPopup()"><span class="material-symbols-rounded">swap_vert</span></button>' +
+      '<button type="button" class="fab liquid-glass hidden-fab" id="backToTopFab" aria-label="回到顶部" title="回到顶部" onclick="window.app.pageBackToTop()"><span class="material-symbols-rounded">keyboard_arrow_up</span></button>' +
       '</div>' +
-      '<div class="sort-popup" id="sortPopup">' + 
-      '<button data-sort="release"' + (currentSort==='release'?' class="active"':'') + ' onclick="window.app.changeSortFromFab(\'release\')">发售日</button>' +
-      '<button data-sort="dl_count"' + (currentSort==='dl_count'?' class="active"':'') + ' onclick="window.app.changeSortFromFab(\'dl_count\')">下载量</button>' +
-      '<button data-sort="rate_average_2dp"' + (currentSort==='rate_average_2dp'?' class="active"':'') + ' onclick="window.app.changeSortFromFab(\'rate_average_2dp\')">评分</button>' +
-      '<button data-sort="price"' + (currentSort==='price'?' class="active"':'') + ' onclick="window.app.changeSortFromFab(\'price\')">价格</button>' +
-      '<button data-sort="review_count"' + (currentSort==='review_count'?' class="active"':'') + ' onclick="window.app.changeSortFromFab(\'review_count\')">评论数</button>' +
-      '<button data-sort="created_at"' + (currentSort==='created_at'?' class="active"':'') + ' onclick="window.app.changeSortFromFab(\'created_at\')">入库时间</button>' +
-      '</div>';
-    $('#content').innerHTML = fabHtml;
+      '<div class="sort-popup liquid-glass" id="sortPopup">' + buttons + '</div>';
+  }
+
+  function renderToolbar() {
+    $('#content').innerHTML = renderFabToolbar('home', AUDIO_SORT_OPTIONS, currentSort);
   }
 
   self.toggleSortPopup = function() {
     var popup = document.getElementById('sortPopup');
+    if (!popup) return;
+    var opening = !popup.classList.contains('show');
     popup.classList.toggle('show');
-    if (popup.classList.contains('show')) {
+    if (opening) {
       setTimeout(function() {
         document.addEventListener('click', self.closeSortPopup);
       }, 10);
+    } else {
+      document.removeEventListener('click', self.closeSortPopup);
     }
   };
   self.closeSortPopup = function(e) {
@@ -1430,14 +1454,55 @@ var allWorks = [];
     }
   };
 
-  self.changeSortFromFab = function(sort) {
+  self.pageBackToTop = function() {
+    var content = document.getElementById('content');
+    if (content) {
+      if (content.scrollTo) content.scrollTo({ top: 0, behavior: 'smooth' });
+      else content.scrollTop = 0;
+    }
+    var fab = document.getElementById('backToTopFab');
+    if (fab) fab.classList.add('hidden-fab');
+  };
+
+  self.changeSortFromFab = function(sort) { self.changePageSort('home', sort); };
+
+  self.changePageSort = function(context, sort) {
     var popup = document.getElementById('sortPopup');
-    popup.classList.remove('show');
-    popup.querySelectorAll('button').forEach(function(b) { b.classList.remove('active'); });
-    popup.querySelector('button[data-sort="' + sort + '"]').classList.add('active');
-    currentSort = sort; currentPage = 1; allWorks = []; colHeights = [];
-    localStorage.setItem('kikoeru-sort', currentSort);
-    showWorksPage();
+    if (popup) popup.classList.remove('show');
+    document.removeEventListener('click', self.closeSortPopup);
+    var content = document.getElementById('content');
+    if (context === 'home') {
+      if (SORT_VALUES.indexOf(sort) === -1) return;
+      currentSort = sort; currentPage = 1; allWorks = []; colHeights = [];
+      localStorage.setItem('kikoeru-sort', currentSort);
+      showWorksPage();
+      return;
+    }
+    if (context === 'books') {
+      var validBooksSort = BOOK_SORT_OPTIONS.some(function(opt) { return opt.key === sort; });
+      if (!validBooksSort) return;
+      booksState.sort = sort;
+      localStorage.setItem('kikoeru-books-sort', sort);
+      booksLastView = null;
+      if (content) content.scrollTop = 0;
+      showBooksPage();
+      return;
+    }
+    if (context === 'collection') {
+      var validCollectionSort = COLLECTION_SORT_OPTIONS.some(function(opt) { return opt.key === sort; });
+      if (!validCollectionSort) return;
+      collectionSort = sort;
+      localStorage.setItem('kikoeru-collection-sort', collectionSort);
+      if (content) content.scrollTop = 0;
+      if (popup) {
+        popup.querySelectorAll('button[data-sort]').forEach(function(b) {
+          b.classList.toggle('active', b.getAttribute('data-sort') === sort);
+        });
+      }
+      var fab = document.getElementById('backToTopFab');
+      if (fab) fab.classList.add('hidden-fab');
+      loadCollection();
+    }
   };
 
 self.setCols = function(n) {
@@ -3097,6 +3162,8 @@ var seekOpts = [5,10,15,30,60];
   };
 
   var collectionFilter = '';
+  var savedCollectionSort = localStorage.getItem('kikoeru-collection-sort');
+  var collectionSort = COLLECTION_SORT_OPTIONS.some(function(opt) { return opt.key === savedCollectionSort; }) ? savedCollectionSort : 'updated_at';
   var collectionLoadSeq = 0;
   var COLLECTION_FILTERS = [
     { key: '', label: '全部' },
@@ -3150,7 +3217,7 @@ var seekOpts = [5,10,15,30,60];
       '  <div class="collection-filter-wrap"><div class="collection-filters" id="collectionFilters">' + filterBtns + '</div></div>',
       '  <div id="collectionList" class="collection-list">' + collectionSkeletonHtml() + '</div>',
       '</div>'
-    ].join('');
+    ].join('') + renderFabToolbar('collection', COLLECTION_SORT_OPTIONS, collectionSort);
     await loadCollection();
   }
 
@@ -3264,7 +3331,7 @@ var seekOpts = [5,10,15,30,60];
     list.onclick = null;
     list.onkeydown = null;
     list.innerHTML = collectionSkeletonHtml();
-    var params = { page: 1, order: 'updated_at', sort: 'desc' };
+    var params = { page: 1, order: collectionSort, sort: 'desc' };
     if (collectionFilter) params.filter = collectionFilter;
     try {
       var d = await API.getReviews(params);
@@ -3313,7 +3380,8 @@ var seekOpts = [5,10,15,30,60];
   };
 
   // ==================== 本子图库 / nhentai 收藏同步 ====================
-  var booksState = { tag: '', q: '', settings: null, syncTimer: 0, offset: 0, total: 0, loading: false };
+  var savedBooksSort = localStorage.getItem('kikoeru-books-sort');
+  var booksState = { tag: '', q: '', settings: null, syncTimer: 0, offset: 0, total: 0, loading: false, sort: BOOK_SORT_OPTIONS.some(function(opt) { return opt.key === savedBooksSort; }) ? savedBooksSort : 'favorite' };
   var booksLastView = null;
   var tgLastView = null;
   var bookReaderState = null;
@@ -3637,6 +3705,7 @@ var seekOpts = [5,10,15,30,60];
       var query = new URLSearchParams();
       if (booksState.q) query.set('q', booksState.q);
       if (booksState.tag) query.set('tag', booksState.tag);
+      if (booksState.sort) query.set('order', booksState.sort);
       query.set('limit', '100');
       query.set('offset', String(append ? booksState.offset : 0));
       var data = await booksApi('?' + query.toString());
@@ -3917,7 +3986,7 @@ var seekOpts = [5,10,15,30,60];
       '</div>' +
       '<div class="books-grid" id="booksGrid"><div class="books-empty">加载中…</div></div>' +
       '<div id="booksLoadHint" class="books-load-hint"></div>' +
-      '</div>';
+      '</div>' + renderFabToolbar('books', BOOK_SORT_OPTIONS, booksState.sort);
     content.scrollTop = 0;
     booksState.offset = 0;
     booksState.total = 0;
@@ -7354,6 +7423,14 @@ var seekOpts = [5,10,15,30,60];
     var trackDur = Player.currentTrack.duration || 0;
     self.updateProgress(trackDur ? (Player.currentTime / trackDur) * 100 : 0, Player.currentTime, trackDur);
   });
+  var contentScrollWatch = document.getElementById('content');
+  if (contentScrollWatch) {
+    contentScrollWatch.addEventListener('scroll', function() {
+      var backFab = document.getElementById('backToTopFab');
+      if (!backFab) return;
+      backFab.classList.toggle('hidden-fab', contentScrollWatch.scrollTop <= 500);
+    }, { passive: true });
+  }
   netInstallSpeedObservers();
   self.navigate = navigate; self.render = render;
   return self;
