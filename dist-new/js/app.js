@@ -6790,15 +6790,17 @@ var seekOpts = [5,10,15,30,60];
     var rects = coverFlightRects();
     if (!el || !rects) return;
     p = Math.max(0, Math.min(1, p));
-    var left = rects.full.left + (rects.mini.left - rects.full.left) * p;
-    var top = rects.full.top + (rects.mini.top - rects.full.top) * p;
-    var width = rects.full.width + (rects.mini.width - rects.full.width) * p;
-    var height = rects.full.height + (rects.mini.height - rects.full.height) * p;
+    // p=1 is the full player state, p=0 is the mini player state (same convention as the old transform flight).
+    var miniP = 1 - p;
+    var left = rects.full.left + (rects.mini.left - rects.full.left) * miniP;
+    var top = rects.full.top + (rects.mini.top - rects.full.top) * miniP;
+    var width = rects.full.width + (rects.mini.width - rects.full.width) * miniP;
+    var height = rects.full.height + (rects.mini.height - rects.full.height) * miniP;
     el.style.left = left + 'px';
     el.style.top = top + 'px';
     el.style.width = width + 'px';
     el.style.height = height + 'px';
-    el.style.borderRadius = (12 + (10 - 12) * p) + 'px';
+    el.style.borderRadius = (12 + (10 - 12) * miniP) + 'px';
   }
 
   function setCoverFlightTransition(el, duration, easing) {
