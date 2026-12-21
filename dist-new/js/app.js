@@ -3322,7 +3322,9 @@ var seekOpts = [5,10,15,30,60];
   var bookReaderProgrammaticScrollUntil = 0;
   var bookReaderOrientationTimer = 0;
   var bookReaderOrientationFitTimer = 0;
+  var bookReaderOrientationAnchor = -1;
   var bookReaderDockRaf = 0;
+  var bookReaderDockShift = 0;
   var BOOK_READER_ZOOM_MIN = 0.2;
   var BOOK_READER_ZOOM_MAX = 3;
 
@@ -4022,6 +4024,10 @@ var seekOpts = [5,10,15,30,60];
     var stage = document.querySelector('.book-reader-stage');
     var pages = document.getElementById('bookReaderPages');
     if (!stage || !pages) return;
+    if (bookReaderOrientationTimer) { clearTimeout(bookReaderOrientationTimer); bookReaderOrientationTimer = 0; }
+    bookReaderOrientationAnchor = -1;
+    bookReaderDockShift = 0;
+    if (bookReaderDockRaf) { cancelAnimationFrame(bookReaderDockRaf); bookReaderDockRaf = 0; }
     var raf = 0;
     var lastScrollTop = stage.scrollTop;
     var scrollDir = 0;
@@ -4029,17 +4035,19 @@ var seekOpts = [5,10,15,30,60];
     var update = function() {
       raf = 0;
       if (!bookReaderState || !stage.isConnected) return;
-      var stageTop = stage.getBoundingClientRect().top;
-      var probe = stageTop + Math.min(80, stage.clientHeight * 0.25);
-      var items = pages.querySelectorAll('.book-reader-page');
-      var index = 0;
-      for (var i = 0; i < items.length; i++) {
-        if (items[i].getBoundingClientRect().top <= probe) index = i;
-        else break;
-      }
-      if (index !== bookReaderState.index) {
-        bookReaderState.index = index;
-        bookReaderUpdate();
+      if (!bookReaderOrientationTimer) {
+        var stageTop = stage.getBoundingClientRect().top - (bookReaderDockShift || 0);
+        var probe = stageTop + Math.min(80, stage.clientHeight * 0.25);
+        var items = pages.querySelectorAll('.book-reader-page');
+        var index = 0;
+        for (var i = 0; i < items.length; i++) {
+          if (items[i].getBoundingClientRect().top <= probe) index = i;
+          else break;
+        }
+        if (index !== bookReaderState.index) {
+          bookReaderState.index = index;
+          bookReaderUpdate();
+        }
       }
       var currentTop = stage.scrollTop;
       var delta = currentTop - lastScrollTop;
@@ -4071,31 +4079,54 @@ var seekOpts = [5,10,15,30,60];
     meta.setAttribute('content', 'width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover');
   }
 
-  function setBookReaderDocksHidden(hidden) {
+  function setBookReaderDocksHidden(hidden, immediate) {
     var reader = document.querySelector('.book-reader');
     var stage = document.querySelector('.book-reader-stage');
     if (!reader || !stage) return;
     var next = !!hidden;
-    if (reader.classList.contains('reader-docks-hidden') === next) return;
-    var lastTop = stage.getBoundingClientRect().top;
+    var pages = document.getElementById('bookReaderPages');
+    var currentlyHidden = reader.classList.contains('reader-docks-hidden');
+    if (immediate) {
+      if (bookReaderDockRaf) { cancelAnimationFrame(bookReaderDockRaf); bookReaderDockRaf = 0; }
+      if (pages) pages.style.removeProperty('transform');
+      bookReaderDockShift = 0;
+      reader.classList.add('reader-docks-instant');
+      reader.classList.toggle('reader-docks-hidden', next);
+      stage.getBoundingClientRect();
+      requestAnimationFrame(function() { reader.classList.remove('reader-docks-instant'); });
+      return;
+    }
+    if (currentlyHidden === next) return;
+    var startTop = stage.getBoundingClientRect().top;
+    bookReaderDockShift = 0;
     reader.classList.toggle('reader-docks-hidden', next);
     if (bookReaderDockRaf) cancelAnimationFrame(bookReaderDockRaf);
     var started = performance.now();
-    var duration = 380;
-    bookReaderProgrammaticScrollUntil = Date.now() + duration + 150;
+    var duration = 360;
+    bookReaderProgrammaticScrollUntil = Date.now() + duration + 200;
+    var finish = function(finalTop) {
+      var delta = finalTop - startTop;
+      if (Math.abs(delta) > 0.01) stage.scrollTop = Math.max(0, stage.scrollTop + delta);
+      if (pages) pages.style.removeProperty('transform');
+      bookReaderDockShift = 0;
+      bookReaderDockRaf = 0;
+    };
     var step = function(now) {
       bookReaderDockRaf = 0;
       if (!stage.isConnected) return;
       var top = stage.getBoundingClientRect().top;
-      var delta = top - lastTop;
-      lastTop = top;
-      if (Math.abs(delta) > 0.01) stage.scrollTop = Math.max(0, stage.scrollTop + delta);
-      if (now - started < duration) bookReaderDockRaf = requestAnimationFrame(step);
+      if (now - started >= duration) {
+        finish(top);
+        return;
+      }
+      bookReaderDockShift = top - startTop;
+      if (pages) pages.style.transform = 'translate3d(0,' + (startTop - top) + 'px,0)';
+      bookReaderDockRaf = requestAnimationFrame(step);
     };
     bookReaderDockRaf = requestAnimationFrame(step);
   }
 
-  function bookReaderApplyZoom(nextZoom, anchorX, anchorY) {
+  function bookReaderApplyZoom(nextZoom, anchorX, anchorY, skipScroll) {
     if (!bookReaderState) return;
     var stage = document.querySelector('.book-reader-stage');
     var pages = document.getElementById('bookReaderPages');
@@ -4118,6 +4149,7 @@ var seekOpts = [5,10,15,30,60];
     bookReaderProgrammaticScrollUntil = Date.now() + 250;
     pages.style.width = (zoom * 100) + '%';
     if (label) label.textContent = Math.round(zoom * 100) + '%';
+    if (skipScroll) return;
     var newW = pages.offsetWidth || 1;
     var newH = pages.offsetHeight || 1;
     var targetLeft = pages.offsetLeft + ratioX * newW - ax;
@@ -4191,12 +4223,23 @@ var seekOpts = [5,10,15,30,60];
     if (!bookReaderState) return;
     if (!document.querySelector('.book-reader')) return;
     var orientation = window.innerWidth > window.innerHeight ? 'landscape' : 'portrait';
-    if (force !== true && bookReaderState.orientation === orientation) return;
-    var anchorIndex = bookReaderState.index;
+    var timerPending = !!bookReaderOrientationTimer;
+    var orientationChanged = bookReaderState.orientation !== orientation;
+    if (force !== true && !orientationChanged && !timerPending) return;
+    if (orientationChanged || force === true || bookReaderOrientationAnchor < 0) {
+      bookReaderOrientationAnchor = bookReaderState.index;
+    }
+    var anchorIndex = bookReaderOrientationAnchor;
     bookReaderState.orientation = orientation;
+    bookReaderProgrammaticScrollUntil = Date.now() + 1000;
     if (bookReaderOrientationTimer) clearTimeout(bookReaderOrientationTimer);
+    if (bookReaderOrientationFitTimer) {
+      clearTimeout(bookReaderOrientationFitTimer);
+      bookReaderOrientationFitTimer = 0;
+    }
     bookReaderOrientationTimer = setTimeout(function() {
       bookReaderOrientationTimer = 0;
+      bookReaderOrientationAnchor = -1;
       if (!bookReaderState) return;
       var reader = document.querySelector('.book-reader');
       var stage = document.querySelector('.book-reader-stage');
@@ -4207,29 +4250,17 @@ var seekOpts = [5,10,15,30,60];
       var img = pages.children[anchorIndex] || pages.children[bookReaderState.index] || pages.children[0];
       var currentZoom = Number(bookReaderState.zoom) || 1;
       var baseWidth = (pages.offsetWidth || stage.clientWidth) / currentZoom;
+      var hideInLandscape = finalOrientation === 'landscape';
+      setBookReaderDocksHidden(hideInLandscape, true);
       var targetZoom = 1;
-      if (finalOrientation === 'landscape') {
-        setBookReaderDocksHidden(true);
-        var fullHeight = reader.clientHeight;
-        if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
-          targetZoom = (fullHeight * img.naturalWidth) / (baseWidth * img.naturalHeight);
-          targetZoom = Math.max(BOOK_READER_ZOOM_MIN, Math.min(1, targetZoom));
-        }
-      } else {
-        setBookReaderDocksHidden(false);
+      if (hideInLandscape && img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+        targetZoom = (reader.clientHeight * img.naturalWidth) / (baseWidth * img.naturalHeight);
+        targetZoom = Math.max(BOOK_READER_ZOOM_MIN, Math.min(1, targetZoom));
       }
-      bookReaderApplyZoom(targetZoom);
+      bookReaderApplyZoom(targetZoom, undefined, undefined, true);
       bookReaderScrollToPage(anchorIndex, false);
-      if (bookReaderOrientationFitTimer) clearTimeout(bookReaderOrientationFitTimer);
-      bookReaderOrientationFitTimer = setTimeout(function() {
-        bookReaderOrientationFitTimer = 0;
-        if (!bookReaderState) return;
-        var nowOrientation = window.innerWidth > window.innerHeight ? 'landscape' : 'portrait';
-        if (nowOrientation !== finalOrientation) return;
-        if (!document.getElementById('bookReaderPages')) return;
-        bookReaderScrollToPage(anchorIndex, false);
-      }, 420);
-    }, 180);
+      bookReaderProgrammaticScrollUntil = Date.now() + 600;
+    }, 60);
   }
   window.addEventListener('resize', bookReaderHandleViewportResize);
   window.addEventListener('orientationchange', function() { setTimeout(bookReaderHandleViewportResize, 150); });
