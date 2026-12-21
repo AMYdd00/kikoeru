@@ -3296,6 +3296,7 @@ var seekOpts = [5,10,15,30,60];
   var bookReaderDragged = false;
   var bookReaderSuppressTapUntil = 0;
   var bookReaderProgrammaticScrollUntil = 0;
+  var bookReaderOrientationTimer = 0;
   var BOOK_READER_ZOOM_MIN = 0.2;
   var BOOK_READER_ZOOM_MAX = 3;
 
@@ -4148,6 +4149,38 @@ var seekOpts = [5,10,15,30,60];
     stage.addEventListener('dblclick', function(e) { e.preventDefault(); }, { passive: false });
   }
 
+  function bookReaderHandleViewportResize() {
+    if (!bookReaderState) return;
+    if (!document.querySelector('.book-reader')) return;
+    var orientation = window.innerWidth > window.innerHeight ? 'landscape' : 'portrait';
+    if (bookReaderState.orientation === orientation) return;
+    var anchorIndex = bookReaderState.index;
+    bookReaderState.orientation = orientation;
+    if (bookReaderOrientationTimer) clearTimeout(bookReaderOrientationTimer);
+    bookReaderOrientationTimer = setTimeout(function() {
+      bookReaderOrientationTimer = 0;
+      if (!bookReaderState) return;
+      var stage = document.querySelector('.book-reader-stage');
+      var pages = document.getElementById('bookReaderPages');
+      if (!stage || !pages) return;
+      var finalOrientation = window.innerWidth > window.innerHeight ? 'landscape' : 'portrait';
+      if (bookReaderState.orientation !== finalOrientation) return;
+      var img = pages.children[anchorIndex] || pages.children[bookReaderState.index] || pages.children[0];
+      var currentZoom = Number(bookReaderState.zoom) || 1;
+      var baseWidth = (pages.offsetWidth || stage.clientWidth) / currentZoom;
+      setBookReaderDocksHidden(false);
+      var targetZoom = 1;
+      if (finalOrientation === 'landscape' && img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+        targetZoom = (stage.clientHeight * img.naturalWidth) / (baseWidth * img.naturalHeight);
+        targetZoom = Math.max(BOOK_READER_ZOOM_MIN, Math.min(1, targetZoom));
+      }
+      bookReaderApplyZoom(targetZoom);
+      bookReaderScrollToPage(anchorIndex, false);
+    }, 180);
+  }
+  window.addEventListener('resize', bookReaderHandleViewportResize);
+  window.addEventListener('orientationchange', function() { setTimeout(bookReaderHandleViewportResize, 150); });
+
   self.booksReaderPrev = function() {
     if (!bookReaderState || bookReaderState.index <= 0) return;
     bookReaderScrollToPage(bookReaderState.index - 1, true);
@@ -4214,7 +4247,7 @@ var seekOpts = [5,10,15,30,60];
       if (!book.readable) { content.innerHTML = '<div class="books-empty">还没有下载整本，请先返回本子详情下载。</div>'; return; }
       var readerParams = new URLSearchParams(location.search);
       var startPage = Math.max(1, Math.min(Number(book.pages || 1), Number(readerParams.get('page')) || 1));
-      bookReaderState = { id: Number(id), index: startPage - 1, pages: Number(book.pages || 0), zoom: 1 };
+      bookReaderState = { id: Number(id), index: startPage - 1, pages: Number(book.pages || 0), zoom: 1, orientation: window.innerWidth > window.innerHeight ? 'landscape' : 'portrait' };
       content.classList.add('reading-active');
       var pageImages = bookReaderPagesHtml(bookReaderState.pages, function(page) {
         return booksEndpoint('/' + Number(id) + '/page/' + page);
@@ -4593,6 +4626,7 @@ var seekOpts = [5,10,15,30,60];
       var start = Math.max(1, Math.min(Number(book.pages || 1), Number(params.get('page')) || 1));
       bookReaderState = {
         id: Number(id), index: start - 1, pages: Number(book.pages || 0), zoom: 1,
+        orientation: window.innerWidth > window.innerHeight ? 'landscape' : 'portrait',
       };
       content.classList.add('reading-active');
       var pageImages = bookReaderPagesHtml(bookReaderState.pages, function(page) {
