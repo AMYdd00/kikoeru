@@ -7578,6 +7578,135 @@ var seekOpts = [5,10,15,30,60];
     var trackDur = Player.currentTrack.duration || 0;
     self.updateProgress(trackDur ? (Player.currentTime / trackDur) * 100 : 0, Player.currentTime, trackDur);
   });
+  // ===== Liquid Glass: per-surface edge-refraction lens =====
+  // A rounded rectangle displacement map makes the rim bend the backdrop like a lens,
+  // while the centre stays neutral/clear (instead of blurring the whole surface).
+  var GLASS_SVG_NS = 'http://www.w3.org/2000/svg';
+  var GLASS_XLINK_NS = 'http://www.w3.org/1999/xlink';
+  var glassLensSeq = 0;
+  var glassLensRecords = new Map();
+  var glassLensRefreshRaf = 0;
+  var glassLensResizeObserver = null;
+  var glassLensMutationObserver = null;
+  var glassLensInitialized = false;
+
+  function glassLensRadiusPx(el, w, h) {
+    var cs = getComputedStyle(el);
+    var raw = cs.borderTopLeftRadius || cs.borderRadius || '0';
+    var n = parseFloat(raw) || 0;
+    if (/%\s*$/.test(raw)) n = Math.min(w, h) * n / 100;
+    return Math.max(0, Math.min(n, w / 2, h / 2));
+  }
+
+  function buildGlassLensMap(w, h, radius, depth) {
+    var gy1 = Math.ceil((radius / h) * 15);
+    var gy2 = Math.floor(100 - (radius / h) * 15);
+    var gx1 = Math.ceil((radius / w) * 15);
+    var gx2 = Math.floor(100 - (radius / w) * 15);
+    var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '">' +
+      '<defs>' +
+        '<linearGradient id="gy" x1="0" x2="0" y1="' + gy1 + '%" y2="' + gy2 + '%"><stop offset="0%" stop-color="#0F0"/><stop offset="100%" stop-color="#000"/></linearGradient>' +
+        '<linearGradient id="gx" x1="' + gx1 + '%" x2="' + gx2 + '%" y1="0" y2="0"><stop offset="0%" stop-color="#F00"/><stop offset="100%" stop-color="#000"/></linearGradient>' +
+        '<filter id="soft" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="2"/></filter>' +
+        '<filter id="depth" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="' + depth + '"/></filter>' +
+      '</defs>' +
+      '<rect x="0" y="0" width="' + w + '" height="' + h + '" fill="#808080"/>' +
+      '<g filter="url(#soft)">' +
+        '<rect x="0" y="0" width="' + w + '" height="' + h + '" fill="#000080"/>' +
+        '<rect x="0" y="0" width="' + w + '" height="' + h + '" fill="url(#gy)" style="mix-blend-mode:screen"/>' +
+        '<rect x="0" y="0" width="' + w + '" height="' + h + '" fill="url(#gx)" style="mix-blend-mode:screen"/>' +
+        '<rect x="' + depth + '" y="' + depth + '" width="' + (w - depth * 2) + '" height="' + (h - depth * 2) + '" fill="#808080" rx="' + radius + '" ry="' + radius + '" filter="url(#depth)"/>' +
+      '</g></svg>';
+    return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
+  }
+
+  function ensureGlassLensRecord(el) {
+    var rec = glassLensRecords.get(el);
+    if (rec) return rec;
+    var id = 'glassLens' + (++glassLensSeq);
+    var filter = document.createElementNS(GLASS_SVG_NS, 'filter');
+    filter.setAttribute('id', id);
+    filter.setAttribute('color-interpolation-filters', 'sRGB');
+    var feImage = document.createElementNS(GLASS_SVG_NS, 'feImage');
+    feImage.setAttribute('x', '0');
+    feImage.setAttribute('y', '0');
+    feImage.setAttribute('preserveAspectRatio', 'none');
+    feImage.setAttribute('result', 'map');
+    var displace = document.createElementNS(GLASS_SVG_NS, 'feDisplacementMap');
+    displace.setAttribute('in', 'SourceGraphic');
+    displace.setAttribute('in2', 'map');
+    displace.setAttribute('xChannelSelector', 'R');
+    displace.setAttribute('yChannelSelector', 'G');
+    filter.appendChild(feImage);
+    filter.appendChild(displace);
+    var defs = document.getElementById('liquidGlassFilterDefs');
+    if (!defs) return null;
+    defs.appendChild(filter);
+    rec = { filter: filter, feImage: feImage, displace: displace, key: '' };
+    glassLensRecords.set(el, rec);
+    if (glassLensResizeObserver) glassLensResizeObserver.observe(el);
+    el.style.setProperty('--glass-refract', 'url("#' + id + '")');
+    return rec;
+  }
+
+  function refreshLiquidGlassLenses() {
+    glassLensRefreshRaf = 0;
+    if (!document.documentElement.classList.contains('glass-refract-enabled')) return;
+    var els = document.querySelectorAll('.liquid-glass');
+    var alive = new Set();
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      alive.add(el);
+      var rec = ensureGlassLensRecord(el);
+      if (!rec) continue;
+      var rect = el.getBoundingClientRect();
+      var w = Math.round(rect.width);
+      var h = Math.round(rect.height);
+      if (w < 12 || h < 12) continue;
+      var radius = glassLensRadiusPx(el, w, h);
+      var depth = Math.max(4, Math.min(14, Math.round(Math.min(w, h) * 0.18), Math.floor(Math.min(w, h) * 0.34)));
+      var key = w + 'x' + h + '|' + Math.round(radius * 10) / 10 + '|' + depth;
+      if (rec.key === key) continue;
+      rec.key = key;
+      var map = buildGlassLensMap(w, h, radius, depth);
+      rec.feImage.setAttribute('href', map);
+      rec.feImage.setAttributeNS(GLASS_XLINK_NS, 'xlink:href', map);
+      rec.feImage.setAttribute('width', w);
+      rec.feImage.setAttribute('height', h);
+      rec.displace.setAttribute('scale', String(Math.round(depth * 2.2)));
+    }
+    glassLensRecords.forEach(function(rec, el) {
+      if (alive.has(el)) return;
+      try { rec.filter.remove(); } catch (e) {}
+      if (glassLensResizeObserver) { try { glassLensResizeObserver.unobserve(el); } catch (e) {} }
+      glassLensRecords.delete(el);
+    });
+  }
+
+  function scheduleGlassLensRefresh() {
+    if (!document.documentElement.classList.contains('glass-refract-enabled')) return;
+    if (glassLensRefreshRaf) return;
+    glassLensRefreshRaf = requestAnimationFrame(refreshLiquidGlassLenses);
+  }
+
+  function initLiquidGlassLenses() {
+    if (glassLensInitialized) return;
+    if (!document.documentElement.classList.contains('glass-refract-enabled')) return;
+    if (!window.ResizeObserver || !window.MutationObserver) return;
+    glassLensInitialized = true;
+    glassLensResizeObserver = new ResizeObserver(scheduleGlassLensRefresh);
+    glassLensMutationObserver = new MutationObserver(function(mutations) {
+      for (var i = 0; i < mutations.length; i++) {
+        if (mutations[i].target && mutations[i].target.closest && mutations[i].target.closest('.liquid-glass-defs')) return;
+      }
+      scheduleGlassLensRefresh();
+    });
+    glassLensMutationObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+    window.addEventListener('resize', scheduleGlassLensRefresh, { passive: true });
+    window.addEventListener('orientationchange', scheduleGlassLensRefresh, { passive: true });
+    scheduleGlassLensRefresh();
+  }
+
   var contentScrollWatch = document.getElementById('content');
   if (contentScrollWatch) {
     contentScrollWatch.addEventListener('scroll', function() {
@@ -7619,6 +7748,7 @@ var seekOpts = [5,10,15,30,60];
       });
     }, { passive: true });
   }
+  initLiquidGlassLenses();
   netInstallSpeedObservers();
   self.navigate = navigate; self.render = render;
   return self;

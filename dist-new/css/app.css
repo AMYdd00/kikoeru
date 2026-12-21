@@ -16,13 +16,17 @@
   --mini-bar-height: calc(78px + var(--safe-bottom));
   --mini-cover-size: 60px;
   --glass-bg:
-    radial-gradient(120% 150% at 16% -30%, rgba(255,255,255,0.95), rgba(255,255,255,0) 48%),
-    radial-gradient(100% 130% at 100% 120%, rgba(255,255,255,0.55), rgba(255,255,255,0) 48%),
-    linear-gradient(135deg, rgba(255,255,255,0.70), rgba(255,255,255,0.48) 46%, rgba(255,255,255,0.60));
+    radial-gradient(120% 150% at 16% -30%, rgba(255,255,255,0.70), rgba(255,255,255,0) 46%),
+    radial-gradient(100% 130% at 100% 120%, rgba(255,255,255,0.35), rgba(255,255,255,0) 48%),
+    linear-gradient(135deg, rgba(255,255,255,0.42), rgba(255,255,255,0.18) 46%, rgba(255,255,255,0.30));
+  --glass-bg-regular:
+    radial-gradient(120% 150% at 16% -30%, rgba(255,255,255,0.86), rgba(255,255,255,0) 48%),
+    radial-gradient(100% 130% at 100% 120%, rgba(255,255,255,0.48), rgba(255,255,255,0) 48%),
+    linear-gradient(135deg, rgba(255,255,255,0.64), rgba(255,255,255,0.44) 46%, rgba(255,255,255,0.54));
   --glass-bg-strong:
-    radial-gradient(120% 150% at 16% -30%, rgba(255,255,255,0.96), rgba(255,255,255,0) 48%),
-    radial-gradient(100% 130% at 100% 120%, rgba(255,255,255,0.65), rgba(255,255,255,0) 48%),
-    linear-gradient(135deg, rgba(255,255,255,0.84), rgba(255,255,255,0.64) 46%, rgba(255,255,255,0.78));
+    radial-gradient(120% 150% at 16% -30%, rgba(255,255,255,0.93), rgba(255,255,255,0) 48%),
+    radial-gradient(100% 130% at 100% 120%, rgba(255,255,255,0.60), rgba(255,255,255,0) 48%),
+    linear-gradient(135deg, rgba(255,255,255,0.80), rgba(255,255,255,0.60) 46%, rgba(255,255,255,0.72));
   --glass-border: rgba(255,255,255,0.78);
   --glass-shadow:
     0 10px 26px rgba(24,36,56,0.12),
@@ -32,13 +36,13 @@
     inset 0 -1px 1px rgba(16,32,56,0.12),
     inset 0 -10px 18px rgba(255,255,255,0.10);
   --glass-filter: blur(10px) saturate(180%) contrast(104%) brightness(102%);
-  --glass-refract: url(#liquidGlassRefract) blur(2px) saturate(180%) contrast(106%) brightness(102%);
-  --glass-refract-small: url(#liquidGlassRefractSmall) blur(2px) saturate(175%) contrast(106%) brightness(102%);
+  --glass-filter-clear: saturate(180%) contrast(106%) brightness(104%);
+  --glass-refract: blur(0px);
   --mini-frost-bg:
-    radial-gradient(120% 160% at 18% 0%, rgba(255,255,255,0.62), rgba(255,255,255,0) 52%),
-    linear-gradient(135deg, rgba(213,234,255,0.58), rgba(158,199,246,0.42));
-  --mini-frost-border: rgba(255,255,255,0.62);
-  --mini-frost-filter: blur(18px) saturate(150%) brightness(1.03);
+    radial-gradient(120% 160% at 18% 0%, rgba(255,255,255,0.72), rgba(255,255,255,0) 52%),
+    linear-gradient(135deg, rgba(221,239,255,0.68), rgba(170,207,247,0.50));
+  --mini-frost-border: rgba(255,255,255,0.75);
+  --mini-frost-filter: blur(24px) saturate(155%) brightness(1.04);
 }
 [data-theme="dark"] {
   --bg: #1e1e1e; --surface: #2a2a2a; --mini-bg: #363636; --text: #e0e0e0; --text-dim: #999;
@@ -51,9 +55,13 @@
   --player-bg: #2a2a2a;
   --cover-bg: #3a3a3a;
   --glass-bg:
-    radial-gradient(120% 150% at 16% -30%, rgba(255,255,255,0.30), rgba(255,255,255,0) 50%),
-    radial-gradient(100% 130% at 100% 120%, rgba(120,170,255,0.16), rgba(120,170,255,0) 50%),
-    linear-gradient(135deg, rgba(98,112,148,0.54), rgba(36,41,56,0.38) 46%, rgba(50,59,78,0.46));
+    radial-gradient(120% 150% at 16% -30%, rgba(255,255,255,0.24), rgba(255,255,255,0) 50%),
+    radial-gradient(100% 130% at 100% 120%, rgba(120,170,255,0.12), rgba(120,170,255,0) 50%),
+    linear-gradient(135deg, rgba(86,100,135,0.34), rgba(28,32,45,0.20) 46%, rgba(44,51,70,0.28));
+  --glass-bg-regular:
+    radial-gradient(120% 150% at 16% -30%, rgba(255,255,255,0.32), rgba(255,255,255,0) 50%),
+    radial-gradient(100% 130% at 100% 120%, rgba(120,170,255,0.14), rgba(120,170,255,0) 50%),
+    linear-gradient(135deg, rgba(86,100,135,0.48), rgba(32,37,52,0.34) 46%, rgba(44,51,70,0.42));
   --glass-bg-strong:
     radial-gradient(120% 150% at 16% -30%, rgba(255,255,255,0.33), rgba(255,255,255,0) 50%),
     radial-gradient(100% 130% at 100% 120%, rgba(120,170,255,0.16), rgba(120,170,255,0) 50%),
@@ -67,13 +75,12 @@
     inset 0 -1px 1px rgba(0,0,0,0.55),
     inset 0 0 22px rgba(100,170,255,0.08);
   --glass-filter: blur(10px) saturate(170%) contrast(106%) brightness(104%);
-  --glass-refract: url(#liquidGlassRefract) blur(2px) saturate(170%) contrast(108%) brightness(104%);
-  --glass-refract-small: url(#liquidGlassRefractSmall) blur(2px) saturate(165%) contrast(108%) brightness(104%);
+  --glass-filter-clear: saturate(170%) contrast(108%) brightness(104%);
   --mini-frost-bg:
     radial-gradient(120% 160% at 18% 0%, rgba(255,255,255,0.24), rgba(255,255,255,0) 52%),
     linear-gradient(135deg, rgba(84,146,224,0.42), rgba(46,88,146,0.34));
   --mini-frost-border: rgba(255,255,255,0.24);
-  --mini-frost-filter: blur(18px) saturate(140%) brightness(1.04);
+  --mini-frost-filter: blur(24px) saturate(145%) brightness(1.05);
 }
 [data-theme="oled"] {
   --bg: #000; --surface: #111; --mini-bg: #1e1e1e; --text: #e0e0e0; --text-dim: #888;
@@ -89,6 +96,10 @@
     radial-gradient(120% 150% at 16% -30%, rgba(255,255,255,0.22), rgba(255,255,255,0) 50%),
     radial-gradient(100% 130% at 100% 120%, rgba(110,160,255,0.12), rgba(110,160,255,0) 50%),
     linear-gradient(135deg, rgba(46,56,78,0.48), rgba(10,13,19,0.34) 46%, rgba(30,36,52,0.42));
+  --glass-bg-regular:
+    radial-gradient(120% 150% at 16% -30%, rgba(255,255,255,0.30), rgba(255,255,255,0) 50%),
+    radial-gradient(100% 130% at 100% 120%, rgba(110,160,255,0.12), rgba(110,160,255,0) 50%),
+    linear-gradient(135deg, rgba(46,56,78,0.46), rgba(10,13,19,0.30) 46%, rgba(30,36,52,0.38));
   --glass-bg-strong:
     radial-gradient(120% 150% at 16% -30%, rgba(255,255,255,0.26), rgba(255,255,255,0) 50%),
     radial-gradient(100% 130% at 100% 120%, rgba(110,160,255,0.12), rgba(110,160,255,0) 50%),
@@ -102,13 +113,12 @@
     inset 0 -1px 1px rgba(0,0,0,0.65),
     inset 0 0 24px rgba(110,170,255,0.07);
   --glass-filter: blur(10px) saturate(175%) contrast(108%) brightness(105%);
-  --glass-refract: url(#liquidGlassRefract) blur(2px) saturate(175%) contrast(110%) brightness(105%);
-  --glass-refract-small: url(#liquidGlassRefractSmall) blur(2px) saturate(170%) contrast(110%) brightness(105%);
+  --glass-filter-clear: saturate(175%) contrast(110%) brightness(105%);
   --mini-frost-bg:
     radial-gradient(120% 160% at 18% 0%, rgba(255,255,255,0.20), rgba(255,255,255,0) 52%),
     linear-gradient(135deg, rgba(72,130,210,0.42), rgba(34,70,126,0.34));
   --mini-frost-border: rgba(255,255,255,0.22);
-  --mini-frost-filter: blur(18px) saturate(145%) brightness(1.05);
+  --mini-frost-filter: blur(24px) saturate(145%) brightness(1.05);
 }
 * { margin:0; padding:0; box-sizing:border-box; }
 body {
@@ -528,7 +538,6 @@ body {
   user-select:none; -webkit-user-select:none; -webkit-touch-callout:none;
   -webkit-tap-highlight-color:transparent;
   cursor:pointer; touch-action:none;
-  will-change:opacity;
 }
 /* Played portion: frosted glass over the clear liquid-glass mini bar */
 #miniProgressFill {
@@ -1969,12 +1978,12 @@ body {
 html.glass-refract-enabled #topbar.liquid-glass,
 html.glass-refract-enabled .collection-hero.liquid-glass,
 html.glass-refract-enabled .server-status-card.liquid-glass {
-  backdrop-filter: var(--glass-refract);
+  backdrop-filter: var(--glass-filter-clear) var(--glass-refract);
 }
 html.glass-refract-enabled #menuUser.liquid-glass,
 html.glass-refract-enabled .fab.liquid-glass,
 html.glass-refract-enabled .sort-popup.liquid-glass {
-  backdrop-filter: var(--glass-refract-small);
+  backdrop-filter: var(--glass-filter-clear) var(--glass-refract);
 }
 #menuUser.liquid-glass,
 .sort-popup.liquid-glass,
@@ -1982,7 +1991,7 @@ html.glass-refract-enabled .sort-popup.liquid-glass {
   background: var(--glass-bg-strong);
 }
 #topbar.liquid-glass {
-  background: var(--glass-bg-strong);
+  background: var(--glass-bg-regular);
   border-radius: 0;
   box-shadow: inset 0 -0.5px 0 var(--glass-border), var(--glass-shadow);
 }
@@ -2000,16 +2009,19 @@ html.glass-refract-enabled .sort-popup.liquid-glass {
   inset: 0;
   z-index: 0;
   pointer-events: none;
-  background: var(--glass-bg-strong);
+  background: var(--glass-bg-regular);
   box-shadow: inset 0 0.75px 0 var(--glass-border), var(--glass-shadow);
   -webkit-backdrop-filter: var(--glass-filter);
   backdrop-filter: var(--glass-filter);
 }
 html.glass-refract-enabled #miniPlayer.liquid-glass::before {
-  backdrop-filter: var(--glass-refract);
+  backdrop-filter: var(--glass-filter-clear) var(--glass-refract);
 }
 .fab.liquid-glass { color: var(--primary); }
-.sort-popup.liquid-glass { border-radius: 16px; padding: 6px; }
+.sort-popup.liquid-glass {
+  --glass-filter-clear: blur(6px) saturate(165%) contrast(106%) brightness(104%);
+  border-radius: 16px; padding: 6px;
+}
 .sort-popup.liquid-glass button { border-radius: 10px; padding: 9px 14px; }
 .books-hero-side { flex-shrink: 0; display: flex; flex-direction: row; align-items: center; gap: 10px; }
 .books-hero .books-head-actions { flex-wrap: nowrap; }
