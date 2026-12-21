@@ -83,11 +83,13 @@ body {
 
 /* ===== Content ===== */
 #content {
-  position:fixed; top:calc(56px + var(--safe-top)); bottom:0; left:0; right:0; overflow-y:auto;
+  position:fixed; top:0; bottom:0; left:0; right:0; overflow-y:auto;
   padding:16px;
+  padding-top:calc(56px + var(--safe-top) + 16px);
   padding-left:calc(16px + var(--safe-left));
   padding-right:calc(16px + var(--safe-right));
   padding-bottom:calc(84px + var(--safe-bottom));
+  scroll-padding-top:calc(56px + var(--safe-top));
   -webkit-overflow-scrolling:touch;
 }
 #content.work-detail-active {
