@@ -1047,7 +1047,7 @@ var allWorks = [];
   var topbarScrollLast = 0;
   var topbarScrollDir = 0;
   var topbarScrollDistance = 0;
-  var topbarUserIntentAt = 0;
+  var topbarScrollRaf = 0;
   function setTopbarDockHidden(hidden) {
     var bar = document.getElementById('topbar');
     if (!bar) return;
@@ -1058,13 +1058,17 @@ var allWorks = [];
     bar.setAttribute('aria-hidden', hidden ? 'true' : 'false');
     bar.inert = hidden;
   }
-  function resetTopbarDock() {
-    setTopbarDockHidden(false);
+  // Resync after our own programmatic scroll restores so they never count as a user scroll direction.
+  function syncTopbarScrollPosition() {
+    if (topbarScrollRaf) { cancelAnimationFrame(topbarScrollRaf); topbarScrollRaf = 0; }
     var content = document.getElementById('content');
     topbarScrollLast = content ? content.scrollTop : 0;
     topbarScrollDir = 0;
     topbarScrollDistance = 0;
-    topbarUserIntentAt = 0;
+  }
+  function resetTopbarDock() {
+    setTopbarDockHidden(false);
+    syncTopbarScrollPosition();
   }
   async function render(path, opts) {
     opts = opts || {};
@@ -1179,12 +1183,13 @@ var allWorks = [];
     if (preserveScroll) {
       // The route is rendered synchronously enough for heights to be known here;
       // restore on the next frame so the new content can lay out first.
-      requestAnimationFrame(function() { content.scrollTop = savedScrollTop; });
+      requestAnimationFrame(function() { content.scrollTop = savedScrollTop; syncTopbarScrollPosition(); });
     } else if (isGenericScrollRoute(targetRoute) && routeScrollMemory.has(targetRoute)) {
       var rememberedScrollTop = routeScrollMemory.get(targetRoute);
       var restoreGenericScroll = function() {
         if (renderSeq !== activeRenderSeq) return;
         content.scrollTop = rememberedScrollTop;
+        syncTopbarScrollPosition();
       };
       requestAnimationFrame(restoreGenericScroll);
       setTimeout(restoreGenericScroll, 250);
@@ -1347,6 +1352,7 @@ var allWorks = [];
     content.scrollTop = snap.scrollTop;
     requestAnimationFrame(function() {
       if (content.firstChild && currentViewRoute === route) content.scrollTop = snap.scrollTop;
+      syncTopbarScrollPosition();
     });
     return true;
   }
@@ -4105,6 +4111,7 @@ var seekOpts = [5,10,15,30,60];
         } else {
           content.scrollTop = Number(restore.scrollTop) || 0;
         }
+        syncTopbarScrollPosition();
       };
       requestAnimationFrame(applyBooksRestore);
       [300, 800, 1600].forEach(function(ms) { setTimeout(applyBooksRestore, ms); });
@@ -4896,6 +4903,7 @@ var seekOpts = [5,10,15,30,60];
         } else {
           content.scrollTop = Number(restore.scrollTop) || 0;
         }
+        syncTopbarScrollPosition();
       };
       requestAnimationFrame(applyTelegramRestore);
       setTimeout(applyTelegramRestore, 300);
@@ -7572,43 +7580,40 @@ var seekOpts = [5,10,15,30,60];
   });
   var contentScrollWatch = document.getElementById('content');
   if (contentScrollWatch) {
-    var markTopbarScrollIntent = function() { topbarUserIntentAt = Date.now(); };
-    ['wheel', 'touchstart', 'touchmove', 'pointerdown'].forEach(function(ev) {
-      contentScrollWatch.addEventListener(ev, markTopbarScrollIntent, { passive: true });
-    });
-    document.addEventListener('keydown', function(e) {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'PageDown' || e.key === 'PageUp' || e.key === 'Home' || e.key === 'End' || e.key === ' ') {
-        topbarUserIntentAt = Date.now();
-      }
-    });
     contentScrollWatch.addEventListener('scroll', function() {
       var top = contentScrollWatch.scrollTop;
       var backFab = document.getElementById('backToTopFab');
       if (backFab) backFab.classList.toggle('hidden-fab', top <= 500);
-      var delta = top - topbarScrollLast;
-      topbarScrollLast = top;
       if (top <= 8) {
+        topbarScrollLast = top;
         topbarScrollDir = 0;
         topbarScrollDistance = 0;
         setTopbarDockHidden(false);
         return;
       }
-      if (Date.now() - topbarUserIntentAt > 700) {
-        topbarScrollDir = 0;
+      if (topbarScrollRaf) return;
+      topbarScrollRaf = requestAnimationFrame(function() {
+        topbarScrollRaf = 0;
+        var currentTop = contentScrollWatch.scrollTop;
+        var delta = currentTop - topbarScrollLast;
+        topbarScrollLast = currentTop;
+        if (currentTop <= 8) {
+          topbarScrollDir = 0;
+          topbarScrollDistance = 0;
+          setTopbarDockHidden(false);
+          return;
+        }
+        if (Math.abs(delta) < 1) return;
+        if ((delta > 0 && topbarScrollDir < 0) || (delta < 0 && topbarScrollDir > 0)) {
+          topbarScrollDir = 0;
+          topbarScrollDistance = 0;
+        }
+        topbarScrollDir = delta > 0 ? 1 : -1;
+        topbarScrollDistance += Math.abs(delta);
+        if (topbarScrollDistance < 4) return;
         topbarScrollDistance = 0;
-        return;
-      }
-      if (Math.abs(delta) < 1) return;
-      if ((delta > 0 && topbarScrollDir < 0) || (delta < 0 && topbarScrollDir > 0)) {
-        topbarScrollDir = 0;
-        topbarScrollDistance = 0;
-      }
-      topbarScrollDir = delta > 0 ? 1 : -1;
-      topbarScrollDistance += Math.abs(delta);
-      if (topbarScrollDistance < 6) return;
-      topbarScrollDistance = 0;
-      setTopbarDockHidden(topbarScrollDir > 0);
+        setTopbarDockHidden(topbarScrollDir > 0);
+      });
     }, { passive: true });
   }
   netInstallSpeedObservers();
