@@ -4,7 +4,7 @@
   --border: rgba(0,0,0,0.08); --hover: rgba(0,0,0,0.04);
   --primary: #1976d2; --primary-light: #e3f2fd; --accent: #ff4081;
   --bump-bg: #e3f2fd;
-  --playbtn: #1976d2; --playbtn-text: #fff;
+  --playbtn: #1976d2; --playbtn-text: #000;
   --shadow-sm: 0 1px 3px rgba(0,0,0,0.08); --shadow-md: 0 4px 12px rgba(0,0,0,0.1);
   --topbar-bg: rgba(255,255,255,0.85);
   --player-bg: #fff;
@@ -25,7 +25,7 @@
   --border: rgba(255,255,255,0.08); --hover: rgba(255,255,255,0.06);
   --primary: #64b5f6; --primary-light: rgba(100,181,246,0.15); --accent: #ff80ab;
   --bump-bg: #3d4953;
-  --playbtn: #64b5f6; --playbtn-text: #1e1e1e;
+  --playbtn: #64b5f6; --playbtn-text: #000;
   --shadow-sm: 0 1px 3px rgba(0,0,0,0.3); --shadow-md: 0 4px 12px rgba(0,0,0,0.4);
   --topbar-bg: rgba(30,30,30,0.9);
   --player-bg: #2a2a2a;
@@ -1665,7 +1665,7 @@ body {
 .tg-import-row .btn-primary { width: auto; margin-top: 0; border: 0; border-radius: 9px; padding: 10px 20px; cursor: pointer; font-size: 0.84rem; }
 .tg-scan-btn { width: auto; border: 0; border-radius: 9px; padding: 10px 16px; cursor: pointer; font-size: 0.84rem; background: var(--primary-light); color: var(--primary); white-space: nowrap; }
 .tg-scan-btn:hover { opacity: 0.85; }
-.nhentai-search-btn { width: auto; border: 0; border-radius: 9px; padding: 10px 18px; cursor: pointer; font-size: 0.84rem; background: var(--primary); color: #fff; white-space: nowrap; }
+.nhentai-search-btn { width: auto; border: 0; border-radius: 9px; padding: 10px 18px; cursor: pointer; font-size: 0.84rem; background: var(--primary); color: var(--playbtn-text); white-space: nowrap; }
 .nhentai-search-btn:hover { opacity: 0.88; }
 .books-load-hint { min-height: 20px; padding: 12px 0 4px; text-align: center; color: var(--text-dim); font-size: 0.75rem; }
 .nhentai-result-dialog { width: 560px; max-width: 92vw; }
@@ -1764,7 +1764,7 @@ body {
 .recording-sources { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 14px; }
 .recording-source-chip { border: 1px solid var(--border); background: var(--surface); color: var(--text-dim); border-radius: 999px; padding: 6px 12px; font-size: 0.78rem; cursor: pointer; }
 .recording-source-chip:hover { color: var(--primary); border-color: var(--primary); }
-.recording-source-chip.on { background: var(--primary); border-color: var(--primary); color: #fff; }
+.recording-source-chip.on { background: var(--primary); border-color: var(--primary); color: var(--playbtn-text); }
 .recordings-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 16px; align-items: start; }
 .recording-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; cursor: pointer; transition: transform 0.18s ease, box-shadow 0.18s ease; }
 .recording-card:hover { transform: translateY(-2px); box-shadow: var(--shadow-md); }
@@ -1792,7 +1792,7 @@ body {
 .recording-variant-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .recording-variant-btn { border: 1px solid var(--border); background: var(--surface); color: var(--text); border-radius: 8px; padding: 7px 12px; font-size: 0.78rem; cursor: pointer; }
 .recording-variant-btn:hover { border-color: var(--primary); color: var(--primary); }
-.recording-variant-btn.on { background: var(--primary); border-color: var(--primary); color: #fff; }
+.recording-variant-btn.on { background: var(--primary); border-color: var(--primary); color: var(--playbtn-text); }
 .recording-player-error { color: var(--text-dim); font-size: 0.8rem; margin: 10px 0 0; }
 .recording-player-audio { max-width: 1080px; padding: 0 0 70px; }
 .recording-audio-hero { position: relative; overflow: hidden; border-radius: 18px; padding: 16px 16px 32px; }
@@ -1811,7 +1811,7 @@ body {
 .recording-player-audio .recording-variant-row { justify-content: center; }
 .recording-player-audio .recording-variant-btn { background: rgba(255,255,255,0.12); border-color: rgba(255,255,255,0.22); color: #fff; }
 .recording-player-audio .recording-variant-btn:hover { border-color: #fff; color: #fff; }
-.recording-player-audio .recording-variant-btn.on { background: var(--primary); border-color: var(--primary); color: #fff; }
+.recording-player-audio .recording-variant-btn.on { background: var(--primary); border-color: var(--primary); color: var(--playbtn-text); }
 @media (max-width: 640px) {
   .recordings-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
   .recording-card-body { padding: 7px 8px 8px; }
