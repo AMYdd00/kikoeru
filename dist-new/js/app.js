@@ -3969,7 +3969,7 @@ var seekOpts = [5,10,15,30,60];
           '<div class="books-grid book-preview-grid" id="bookPreviewGrid">' + thumbs + '</div></div>';
       }
       content.innerHTML = '<div class="book-detail fade-in">' +
-        '<div class="book-detail-main"><div class="book-detail-cover"><img src="' + esc(coverUrl) + '" alt=""></div>' +
+        '<div class="book-detail-main"><div class="book-detail-cover"><img src="' + esc(coverUrl) + '" alt="" onload="this.parentElement.classList.toggle(\'cover-wide\', this.naturalWidth > this.naturalHeight)"></div>' +
         '<div class="book-detail-info"><h1 class="book-detail-title">' + esc(book.title || '') + '</h1>' +
         '<p class="books-sub">#' + Number(book.id) + ' · ' + (book.pages || 0) + ' 页 · ' +
         '<a class="tg-source-link" href="https://nhentai.net/g/' + Number(book.id) + '/" target="_blank" rel="noopener noreferrer">打开 nhentai 原帖</a></p>' +
@@ -4697,7 +4697,7 @@ var seekOpts = [5,10,15,30,60];
         (book.username ? ' · @' + esc(book.username) : '') +
         (book.source_url ? ' · <a class="tg-source-link" href="' + esc(book.source_url) + '" target="_blank" rel="noopener noreferrer">打开 Telegram 原帖</a>' : '');
       content.innerHTML = '<div class="book-detail fade-in">' +
-        '<div class="book-detail-main"><div class="book-detail-cover"><img src="' + esc(coverUrl) + '" alt=""></div>' +
+        '<div class="book-detail-main"><div class="book-detail-cover"><img src="' + esc(coverUrl) + '" alt="" onload="this.parentElement.classList.toggle(\'cover-wide\', this.naturalWidth > this.naturalHeight)"></div>' +
         '<div class="book-detail-info"><h1 class="book-detail-title">' + esc(book.title || '') + '</h1>' +
         '<p class="books-sub">' + tgMeta + '</p>' +
         (book.caption ? '<p class="tg-detail-caption">' + esc(book.caption) + '</p>' : '') +
