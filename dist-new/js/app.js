@@ -4090,6 +4090,13 @@ var seekOpts = [5,10,15,30,60];
     if (next) next.disabled = bookReaderState.index >= bookReaderState.pages - 1;
   }
 
+  function bookReaderTopDockInset() {
+    var reader = document.querySelector('.book-reader');
+    if (!reader || reader.classList.contains('reader-docks-hidden')) return 0;
+    var topDock = document.querySelector('.book-reader-bar-dock');
+    return topDock ? Math.max(0, topDock.getBoundingClientRect().height) : 0;
+  }
+
   function bookReaderScrollToPage(index, smooth) {
     if (!bookReaderState) return;
     bookReaderProgrammaticScrollUntil = Date.now() + (smooth ? 900 : 300);
@@ -4100,11 +4107,8 @@ var seekOpts = [5,10,15,30,60];
     var target = pages && pages.children[index];
     if (stage && target) {
       var top = target.getBoundingClientRect().top - stage.getBoundingClientRect().top + stage.scrollTop;
-      var reader = document.querySelector('.book-reader');
-      if (reader && !reader.classList.contains('reader-docks-hidden')) {
-        var topDock = document.querySelector('.book-reader-bar-dock');
-        if (topDock) top = Math.max(0, top - topDock.getBoundingClientRect().height);
-      }
+      var topInset = bookReaderTopDockInset();
+      if (topInset) top = Math.max(0, top - topInset);
       if (stage.scrollTo) stage.scrollTo({ top: Math.max(0, top), behavior: smooth ? 'smooth' : 'auto' });
       else stage.scrollTop = Math.max(0, top);
     }
@@ -4150,7 +4154,9 @@ var seekOpts = [5,10,15,30,60];
       if (!bookReaderState || !stage.isConnected) return;
       if (!bookReaderOrientationTimer && !bookReaderOrientationFrozen) {
         var stageTop = stage.getBoundingClientRect().top - (bookReaderDockShift || 0);
-        var probe = stageTop + Math.min(80, stage.clientHeight * 0.25);
+        var topInset = bookReaderTopDockInset();
+        var probe = stageTop + Math.max(Math.min(80, stage.clientHeight * 0.25), topInset + 24);
+        probe = Math.min(probe, stageTop + stage.clientHeight - 4);
         var items = pages.querySelectorAll('.book-reader-page');
         var index = 0;
         for (var i = 0; i < items.length; i++) {
