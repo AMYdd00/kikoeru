@@ -3888,7 +3888,7 @@ var seekOpts = [5,10,15,30,60];
     content.innerHTML = '<div class="books-page fade-in">' +
       '<section class="collection-hero books-hero liquid-glass">' +
       '<div class="collection-hero-copy">' +
-      '<div class="collection-kicker"><span class="material-symbols-rounded">auto_stories</span><span>NHENTAI LIBRARY</span></div>' +
+      '<div class="collection-kicker"><span class="material-symbols-rounded">auto_stories</span><span>NHENTAI</span></div>' +
       '<h1 class="collection-heading">我的本子</h1>' +
       '<p class="collection-subtitle">本地收藏与阅读</p></div>' +
       '<div class="books-hero-side">' +
