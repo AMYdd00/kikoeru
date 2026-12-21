@@ -1878,7 +1878,8 @@ body {
 .menu-col-slider.liquid-glass,
 #menuUser.liquid-glass,
 .fab.liquid-glass,
-.sort-popup.liquid-glass {
+.sort-popup.liquid-glass,
+.server-status-card.liquid-glass {
   background: var(--glass-bg);
   border: 0;
   box-shadow: inset 0 0 0 0.5px var(--glass-border), var(--glass-shadow);
@@ -1906,3 +1907,30 @@ body {
   .books-hero .books-settings-icon { width: 30px; height: 30px; }
   .books-hero-side { gap: 8px; }
 }
+
+/* ===== Server status page ===== */
+.server-status {
+  position: fixed; inset: 0; z-index: 99999;
+  display: flex; align-items: center; justify-content: center;
+  padding: calc(24px + var(--safe-top)) calc(22px + var(--safe-right)) calc(24px + var(--safe-bottom)) calc(22px + var(--safe-left));
+  background: radial-gradient(120% 100% at 50% 0%, var(--primary-light), transparent 62%), var(--bg);
+}
+.server-status[hidden] { display: none !important; }
+.server-status-card {
+  width: min(340px, 100%); padding: 30px 24px 24px; border-radius: 26px;
+  display: flex; flex-direction: column; align-items: center; text-align: center;
+}
+.server-status-spinner {
+  width: 44px; height: 44px; margin-bottom: 18px; border-radius: 50%;
+  border: 3px solid var(--primary-light); border-top-color: var(--primary);
+  animation: serverStatusSpin 0.9s linear infinite;
+}
+@keyframes serverStatusSpin { to { transform: rotate(360deg); } }
+.server-status-kicker { margin-bottom: 8px; color: var(--primary); font-size: 0.62rem; font-weight: 750; letter-spacing: 0.16em; }
+.server-status-title { margin: 0 0 9px; color: var(--text); font-size: 1.4rem; line-height: 1.25; font-weight: 750; letter-spacing: -0.02em; }
+.server-status-desc { margin: 0; max-width: 256px; color: var(--text-dim); font-size: 0.82rem; line-height: 1.65; }
+.server-status-action {
+  margin-top: 20px; padding: 9px 22px; border: 0; border-radius: 999px;
+  background: var(--primary); color: #000; font: inherit; font-size: 0.82rem; font-weight: 650; cursor: pointer;
+}
+.server-status-action:disabled { opacity: 0.55; cursor: wait; }
