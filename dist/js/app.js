@@ -3424,6 +3424,14 @@ var seekOpts = [5,10,15,30,60];
       var state = bookMasonryStates.get(grid);
       if (state) renderBookMasonry(grid, state.fastLayout === true);
     });
+    applyBookPreviewColumns();
+  }
+
+  function applyBookPreviewColumns() {
+    var cols = Math.max(1, parseInt(currentCols) || 4);
+    document.querySelectorAll('.book-preview-grid').forEach(function(grid) {
+      grid.style.gridTemplateColumns = 'repeat(' + cols + ', minmax(0, 1fr))';
+    });
   }
 
   function bookCardElement(book) {
@@ -3442,10 +3450,9 @@ var seekOpts = [5,10,15,30,60];
   function bindBookPreviewGrid(id) {
     var grid = document.getElementById(id);
     if (!grid) return;
-    var cards = Array.prototype.slice.call(grid.children);
-    if (!cards.length) return;
-    bookMasonryStates.set(grid, { cards: cards });
-    renderBookMasonry(grid);
+    bookMasonryStates.delete(grid);
+    grid.classList.add('book-preview-grid');
+    applyBookPreviewColumns();
   }
 
   function waitBookImages(cards, timeoutMs) {

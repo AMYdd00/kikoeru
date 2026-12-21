@@ -1756,8 +1756,8 @@ body {
 .book-preview-head h2 { margin: 0; font-size: 1.05rem; }
 .book-preview-head .book-preview-tip { color: var(--text-dim); font-size: 0.75rem; }
 .book-preview-head .book-preview-count { color: var(--text-dim); font-size: 0.75rem; margin-left: auto; }
-.book-preview-grid { display: block; }
-.book-preview-item { display: block; width: 100%; height: auto; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #151517; cursor: pointer; }
+.book-preview-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: stretch; }
+.book-preview-item { display: flex; align-items: center; justify-content: center; width: 100%; height: auto; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface); cursor: pointer; }
 .book-preview-item img { display: block; width: 100%; height: auto; object-fit: contain; }
 /* ===== Recordings ===== */
 .recordings-search-row .nhentai-search-btn { background: var(--primary); }
@@ -1853,7 +1853,6 @@ body {
   .books-head { flex-direction: column; align-items: flex-start; }
   .books-count-inline { margin-left: 0; }
   .book-detail-main { flex-direction: column; }
-  .book-preview-grid { display: block; }
   .book-reader-bar { padding: calc(6px + var(--safe-top)) calc(9px + var(--safe-right)) 6px calc(9px + var(--safe-left)); gap: 8px; }
   .book-reader-title { display: none; }
   .book-reader-footer { gap: 8px; padding-left: calc(9px + var(--safe-left)); padding-right: calc(9px + var(--safe-right)); }
