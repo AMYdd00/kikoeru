@@ -118,9 +118,9 @@ body {
   display:flex; align-items:center;
   padding: var(--safe-top) calc(8px + var(--safe-right)) 0 calc(8px + var(--safe-left));
   z-index:100; border-bottom:1px solid var(--border);
-  transition: transform 0.28s cubic-bezier(0.2,0.8,0.2,1), opacity 0.2s ease;
+  transition: transform 0.28s cubic-bezier(0.2,0.8,0.2,1);
 }
-#topbar.topbar-dock-hidden { transform: translate3d(0,-105%,0); opacity: 0; pointer-events: none; }
+#topbar.topbar-dock-hidden { transform: translate3d(0,-105%,0); pointer-events: none; }
 [data-theme="oled"] #topbar {
   border-bottom-color: rgba(255,255,255,0.10);
 }
