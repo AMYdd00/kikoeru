@@ -143,3 +143,20 @@ translate-helper/config.json
 translate-helper/telegram-config.json
 translate-helper/telegram-session.txt
 translate-helper/package-lock.json
+
+# Local secrets, API keys, tokens and runtime databases (never publish)
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
+*.pem
+*.key
+*.p12
+*.pfx
+translate-helper/*.log
+translate-helper/latest.log
+translate-helper/*.session
+translate-helper/*-session.txt

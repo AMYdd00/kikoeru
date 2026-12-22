@@ -4,7 +4,7 @@
 >
 > 所有翻译都在你自己的电脑上完成，不上传音声、字幕或文本到在线翻译服务。
 
-- 仓库：<https://github.com/<your-account>/kikoeru>
+- 仓库：<https://github.com/AMYdd00/kikoeru>
 - 前端静态资源版本：`v206`（发布时同步更新 `dist-new/app-version.json` 的 `version`；需要提前显示更新中时把 `updating.json` 的 `updating` 设为 `true`，完成后设回 `false`）
 - 许可证：GPL-3.0
 
@@ -121,7 +121,7 @@ D:\Kikoeru
 
 ```powershell
 cd D:\
-git clone https://github.com/<your-account>/kikoeru.git Kikoeru
+git clone https://github.com/AMYdd00/kikoeru.git Kikoeru
 cd Kikoeru
 ```
 
@@ -331,8 +331,8 @@ Copy-Item config.example.json config.json
   "llmConcurrency": 4,
   "zhCachePath": "D:\\Kikoeru\\sqlite\\zh-cache.sqlite3",
   "recordingRoots": [
-    { "name": "录播", "path": "E:\\Library\\录播" },
-    { "name": "猫羽かりん", "path": "E:\\Backup\\H\\Bangumi\\猫羽かりん" }
+    { "name": "录播", "path": "E:\\Media\\Recordings" },
+    { "name": "其他录播", "path": "E:\\Media\\MoreRecordings" }
   ],
   "recordingCoverRoot": "D:\\Kikoeru\\books\\covers\\recordings"
 }
@@ -457,10 +457,8 @@ helper 的 `config.json` 同步配置宿主机映射（key 与 `name` 一致）�
 
 ```json
 "recordingRoots": [
-  { "name": "录播", "path": "E:\\Library\\录播" },
-  { "name": "猫羽かりん", "path": "E:\\Backup\\H\\Bangumi\\猫羽かりん" },
-  { "name": "レナ・ベースティア", "path": "E:\\Backup\\H\\Bangumi\\レナ・ベースティア" },
-  { "name": "SUZUASMR", "path": "E:\\Backup\\H\\Bangumi\\SUZUASMR" }
+  { "name": "录播", "path": "E:\\Media\\Recordings" },
+  { "name": "其他录播", "path": "E:\\Media\\MoreRecordings" }
 ]
 ```
 
@@ -720,13 +718,13 @@ translate-helper/telegram-session.txt
 不会写入 GitHub。下载后的本体默认放在：
 
 ```text
-E:\Backup\telegram\<本子ID>\
+D:\Kikoeru\sqlite\telegram-books\<本子ID>\
 ```
 
 封面保存在：
 
 ```text
-D:\server\kikoeru\books\covers\telegram\
+D:\Kikoeru\sqlite\telegram-covers\
 ```
 
 支持粘贴的链接：
@@ -1162,7 +1160,7 @@ Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
 
 - 上游后端：<https://github.com/kikoeru-project/kikoeru>
 - 上游前端：<https://github.com/kikoeru-project/kikoeru-quasar>
-- 本定制仓库：<https://github.com/<your-account>/kikoeru>
+- 本定制仓库：<https://github.com/AMYdd00/kikoeru>
 - License: GPL-3.0-only，详见 [LICENSE](LICENSE)
 
 本项目保留上游版权与许可证。前端定制、翻译 helper、本地化逻辑作为同仓库扩展发布。

@@ -161,4 +161,3 @@
     window.addEventListener('pageshow', function () { if (!inFlight && !reloadScheduled) check(); });
     check();
   })();
-  
