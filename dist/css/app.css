@@ -1977,6 +1977,13 @@ html.glass-refract-enabled .collection-hero.liquid-glass,
 html.glass-refract-enabled .server-status-card.liquid-glass {
   backdrop-filter: var(--glass-filter-clear) var(--glass-refract);
 }
+/* The dock passes over large page titles while scrolling. Blur the backdrop
+   before the lens displacement so the title underneath cannot show through as
+   a second, readable text layer on top of the dock's own title. */
+html.glass-refract-enabled #topbar.liquid-glass {
+  -webkit-backdrop-filter: var(--glass-filter) var(--glass-refract);
+  backdrop-filter: var(--glass-filter) var(--glass-refract);
+}
 html.glass-refract-enabled #menuUser.liquid-glass,
 html.glass-refract-enabled .fab.liquid-glass,
 html.glass-refract-enabled .sort-popup.liquid-glass {
