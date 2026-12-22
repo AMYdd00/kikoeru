@@ -1097,6 +1097,7 @@ var allWorks = [];
       navigate('/'); toast('仅管理员可访问', 'error'); return;
     }
     var content = $('#content');
+    parkRecordingMedia();
     resetTopbarDock();
     var outgoingSnapshot = null;
     if (currentViewRoute && currentViewRoute !== targetRoute && isCachedViewRoute(currentViewRoute)) {
@@ -3472,6 +3473,7 @@ var seekOpts = [5,10,15,30,60];
   var savedBooksSortDir = localStorage.getItem('kikoeru-books-sort-dir');
   var initialBooksSortDir = savedBooksSortDir === 'asc' || savedBooksSortDir === 'desc' ? savedBooksSortDir : (initialBooksSort === 'favorite' ? 'asc' : 'desc');
   var booksState = { tag: '', q: '', settings: null, syncTimer: 0, offset: 0, total: 0, loading: false, sort: initialBooksSort, sortDir: initialBooksSortDir };
+  var booksSyncHideTimer = 0;
   var booksLastView = null;
   var tgLastView = null;
   var bookReaderState = null;
@@ -3767,9 +3769,16 @@ var seekOpts = [5,10,15,30,60];
     return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB/s';
   }
 
+  function hideBooksSync() {
+    if (booksSyncHideTimer) { clearTimeout(booksSyncHideTimer); booksSyncHideTimer = 0; }
+    var el = document.getElementById('booksSyncBar');
+    if (el) { el.innerHTML = ''; el.classList.remove('show'); }
+  }
+
   function renderBooksSync(status) {
     var el = document.getElementById('booksSyncBar');
     if (!el) return;
+    if (booksSyncHideTimer) { clearTimeout(booksSyncHideTimer); booksSyncHideTimer = 0; }
     if (!status || status.state === 'idle') { el.innerHTML = ''; el.classList.remove('show'); return; }
     el.classList.add('show');
     var text = '';
@@ -3789,6 +3798,17 @@ var seekOpts = [5,10,15,30,60];
     }
     el.innerHTML = '<span class="books-sync-text">' + esc(text) + '</span>' +
       (speed > 0 ? '<span class="books-sync-speed">' + esc(booksFormatSpeed(speed)) + '</span>' : '');
+    if (status.state !== 'running') {
+      // Completed / failed / cancelled jobs are only a transient notice; do not leave
+      // the old job's status bar stuck on the page forever (the backend keeps the
+      // last job snapshot for status polling).
+      booksSyncHideTimer = setTimeout(function() {
+        booksSyncHideTimer = 0;
+        if (!el) return;
+        el.innerHTML = '';
+        el.classList.remove('show');
+      }, status.state === 'done' ? 2600 : 4000);
+    }
   }
 
   async function loadBooksList(append) {
@@ -4117,8 +4137,14 @@ var seekOpts = [5,10,15,30,60];
       [300, 800, 1600].forEach(function(ms) { setTimeout(applyBooksRestore, ms); });
     }
     booksApi('/sync/status').then(function(s) {
-      renderBooksSync(s);
-      if (s.state === 'running') booksState.syncTimer = setTimeout(booksPollSync, 1000);
+      if (s.state === 'running') {
+        renderBooksSync(s);
+        booksState.syncTimer = setTimeout(booksPollSync, 1000);
+      } else {
+        // The backend retains the last finished job; opening the page later must
+        // not resurrect a stale “同步完成” notice.
+        hideBooksSync();
+      }
     }).catch(function() {});
   }
 
@@ -5188,6 +5214,354 @@ var seekOpts = [5,10,15,30,60];
       navigate('/recordings/' + encodeURIComponent(state.id) + '?variant=' + encodeURIComponent(state.selectedVariant.ext) + '&audio=1');
     }
   };
+  var recordingSession = null;
+
+  function recordingUiActive() {
+    return !!(recordingSession && recordingSession.media);
+  }
+
+  function recordingGetHome() {
+    var home = document.getElementById('recordingMediaHome');
+    if (!home) {
+      home = document.createElement('div');
+      home.id = 'recordingMediaHome';
+      home.className = 'recording-media-home';
+      home.setAttribute('aria-hidden', 'true');
+      document.body.appendChild(home);
+    }
+    return home;
+  }
+
+  // Keep the live <video>/<audio> element outside the route DOM so navigation
+  // never destroys it or stops playback. It is re-attached when revisiting the
+  // recording's own player page.
+  function parkRecordingMedia() {
+    var session = recordingSession;
+    if (!session || !session.media) return;
+    var content = document.getElementById('content');
+    if (content && content.contains(session.media)) recordingGetHome().appendChild(session.media);
+  }
+
+  function recordingLoadingText(session) {
+    if (session.invalidSourceVideo) return '这个录播文件尚未处理完或已损坏，正在检查…';
+    return session.audioElementMode ? '正在加载音频…' : '正在加载视频…';
+  }
+
+  function recordingSetPageStatus(session, text) {
+    if (!session) return;
+    session.statusText = String(text || '');
+    if (session !== recordingSession) return;
+    var el = document.getElementById('recordingMediaStatus');
+    if (!el) return;
+    el.textContent = session.statusText;
+    el.classList.toggle('show', !!session.statusText);
+  }
+
+  function recordingClearLoadGuard(session) {
+    if (session && session.loadGuard) {
+      clearTimeout(session.loadGuard);
+      session.loadGuard = 0;
+    }
+  }
+
+  function recordingTimeoutText(session) {
+    if (session.invalidSourceVideo) return '这个录播文件尚未处理完或已损坏，暂时无法播放；请稍后刷新';
+    if (session.audioElementMode) return '音频加载超时，请检查网络或切换其他格式';
+    return '视频未能开始播放：可能是当前浏览器不支持此视频编码，或网络较慢；可以尝试「仅播放音频」';
+  }
+
+  function recordingStartLoadGuard(session) {
+    recordingClearLoadGuard(session);
+    session.loadGuard = setTimeout(function() {
+      session.loadGuard = 0;
+      if (session !== recordingSession || session.errorShown) return;
+      var media = session.media;
+      if (!media || media.readyState >= 1 || media.error) return;
+      session.errorShown = true;
+      recordingSetPageStatus(session, recordingTimeoutText(session));
+    }, session.invalidSourceVideo ? 2500 : (session.audioElementMode ? 10000 : 8000));
+  }
+
+  function recordingHandleMediaError(session) {
+    if (!session || session !== recordingSession || session.errorShown) return;
+    session.errorShown = true;
+    recordingClearLoadGuard(session);
+    var code = session.media && session.media.error ? session.media.error.code : 0;
+    var msg = '播放失败：' + (session.invalidSourceVideo ? '这个录播文件尚未处理完或已损坏' :
+      (code === 2 ? '网络读取失败' : ((code === 3 || code === 4) ? '当前浏览器无法解码这个视频，可以点「仅播放音频」' : '文件损坏或格式不受支持')));
+    recordingSetPageStatus(session, msg);
+  }
+
+  function recordingPauseOtherAudio() {
+    if (typeof Player !== 'undefined' && Player && Player.isPlaying) {
+      try { Player.togglePlay(); } catch (e) {}
+    }
+  }
+
+  function recordingMiniSetIcon() {
+    var session = recordingSession;
+    if (!session || !session.media) return;
+    var btn = document.getElementById('miniPlay');
+    if (!btn) return;
+    var span = btn.querySelector('span');
+    if (span) span.textContent = (!session.media.paused && !session.media.ended) ? 'pause' : 'play_arrow';
+  }
+
+  function recordingMiniUpdateProgress() {
+    var session = recordingSession;
+    if (!session || !session.media) return;
+    var media = session.media;
+    var dur = (isFinite(media.duration) && media.duration > 0) ? media.duration : (Number(session.item.duration) || 0);
+    var cur = Number(media.currentTime) || 0;
+    var pct = dur > 0 ? Math.max(0, Math.min(100, cur / dur * 100)) : 0;
+    var fill = document.getElementById('miniProgressFill');
+    if (fill) fill.style.width = pct + '%';
+    var buf = document.getElementById('miniBufferFill');
+    if (buf) {
+      buf.style.setProperty('--mini-progress-pct', pct + '%');
+      buf.style.setProperty('--mini-buffer-gradient', 'linear-gradient(to right, transparent, transparent)');
+    }
+  }
+
+  function recordingMiniUpdateUi() {
+    var session = recordingSession;
+    if (!session || !session.media) return;
+    var mini = document.getElementById('miniPlayer');
+    if (!mini) return;
+    mini.classList.remove('hidden');
+    mini.classList.add('recording-mode');
+    mini.style.transition = '';
+    mini.style.opacity = '';
+    mini.style.transform = '';
+    mini.style.zIndex = '';
+    if (mini._origBg !== undefined) mini.style.background = mini._origBg;
+    var fp = document.getElementById('fullPlayer');
+    if (fp && !fp.classList.contains('hidden')) fp.classList.add('hidden');
+    var titleText = session.item.title || '录播';
+    var title = document.getElementById('miniTitle');
+    if (title) {
+      if (title.dataset.title !== titleText) setTitleText(title, titleText);
+      title.style.transition = '';
+      title.style.opacity = '';
+      title.style.transform = '';
+    }
+    var cover = document.getElementById('miniCover');
+    if (cover) {
+      cover.style.backgroundImage = 'url("' + session.thumbUrl + '")';
+      cover.style.transition = '';
+      cover.style.opacity = '';
+      cover.style.transform = '';
+      cover.style.width = '';
+      cover.style.height = '';
+      cover.style.overflow = '';
+      cover.style.borderRadius = '';
+    }
+    var textEl = document.getElementById('miniText');
+    if (textEl) {
+      textEl.style.overflow = '';
+      if (textEl._origPos !== undefined) textEl.style.position = textEl._origPos;
+      if (textEl._origLeft !== undefined) textEl.style.left = textEl._origLeft;
+      if (textEl._origTop !== undefined) textEl.style.top = textEl._origTop;
+      if (textEl._origWidth !== undefined) textEl.style.width = textEl._origWidth;
+    }
+    recordingMiniSetIcon();
+    recordingMiniUpdateProgress();
+    requestAnimationFrame(refreshTitleScrollers);
+  }
+
+  function recordingTogglePlayback() {
+    var session = recordingSession;
+    if (!session || !session.media) return;
+    var media = session.media;
+    if (media.paused || media.ended) {
+      recordingPauseOtherAudio();
+      if (media.ended) { try { media.currentTime = 0; } catch (e) {} }
+      try {
+        var promise = media.play();
+        if (promise && promise.catch) promise.catch(function() {});
+      } catch (e) {}
+    } else {
+      try { media.pause(); } catch (e) {}
+    }
+  }
+
+  function recordingStartPlayback(session) {
+    if (!session || session !== recordingSession || session.started) return;
+    var media = session.media;
+    if (!media || media.readyState < 1) return;
+    session.started = true;
+    if (session.startTime > 0) {
+      try {
+        var t = session.startTime;
+        if (isFinite(media.duration) && media.duration > 0) t = Math.min(t, Math.max(0, media.duration - 0.25));
+        media.currentTime = t;
+      } catch (e) {}
+    }
+    if (session.shouldPlay) {
+      recordingPauseOtherAudio();
+      try {
+        var promise = media.play();
+        if (promise && promise.catch) promise.catch(function() {});
+      } catch (e) {}
+    } else {
+      try { media.pause(); } catch (e) {}
+    }
+  }
+
+  function recordingApplyMediaSession(session) {
+    if (!('mediaSession' in navigator) || !window.MediaMetadata) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: session.item.title || '', artist: session.item.source || '录播', album: session.item.date || '',
+        artwork: [{ src: session.thumbUrl, sizes: '640x360', type: 'image/jpeg' }],
+      });
+      navigator.mediaSession.setActionHandler('play', function() {
+        if (recordingSession !== session) return;
+        recordingPauseOtherAudio();
+        try { session.media.play(); } catch (e) {}
+      });
+      navigator.mediaSession.setActionHandler('pause', function() {
+        if (recordingSession !== session) return;
+        try { session.media.pause(); } catch (e) {}
+      });
+      navigator.mediaSession.setActionHandler('seekto', function(details) {
+        if (recordingSession !== session || !details || details.seekTime == null) return;
+        try { session.media.currentTime = details.seekTime; } catch (e) {}
+      });
+      try { navigator.mediaSession.setActionHandler('previoustrack', null); } catch (e) {}
+      try { navigator.mediaSession.setActionHandler('nexttrack', null); } catch (e) {}
+    } catch (e) {}
+  }
+
+  function recordingBindMedia(session) {
+    var media = session.media;
+    media.addEventListener('play', function() {
+      if (session !== recordingSession) return;
+      recordingPauseOtherAudio();
+      recordingMiniSetIcon();
+      try { if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'; } catch (e) {}
+      var mini = document.getElementById('miniPlayer');
+      if (mini) mini.classList.remove('hidden');
+    });
+    media.addEventListener('pause', function() {
+      if (session !== recordingSession) return;
+      recordingMiniSetIcon();
+      try { if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'; } catch (e) {}
+    });
+    media.addEventListener('ended', function() {
+      if (session !== recordingSession) return;
+      recordingMiniSetIcon();
+      try { if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'none'; } catch (e) {}
+    });
+    ['timeupdate', 'seeking', 'seeked', 'durationchange', 'progress'].forEach(function(ev) {
+      media.addEventListener(ev, function() {
+        if (session !== recordingSession) return;
+        recordingMiniUpdateProgress();
+      });
+    });
+    media.addEventListener('loadstart', function() {
+      if (session !== recordingSession || session.errorShown) return;
+      recordingSetPageStatus(session, recordingLoadingText(session));
+    });
+    media.addEventListener('waiting', function() {
+      if (session !== recordingSession || session.errorShown) return;
+      recordingSetPageStatus(session, '缓冲中…');
+    });
+    media.addEventListener('stalled', function() {
+      if (session !== recordingSession || session.errorShown) return;
+      recordingSetPageStatus(session, '网络较慢，正在等待数据…');
+    });
+    media.addEventListener('loadedmetadata', function() {
+      if (session !== recordingSession) return;
+      recordingClearLoadGuard(session);
+      recordingStartPlayback(session);
+      recordingMiniUpdateProgress();
+    });
+    ['loadeddata', 'canplay', 'playing'].forEach(function(ev) {
+      media.addEventListener(ev, function() {
+        if (session !== recordingSession) return;
+        recordingClearLoadGuard(session);
+        if (!session.errorShown) recordingSetPageStatus(session, '');
+      });
+    });
+    media.addEventListener('error', function() { recordingHandleMediaError(session); });
+  }
+
+  function recordingCreateSession(info) {
+    var key = String(info.id) + '|' + String(info.playVariant.ext || '') + '|' + (info.audioElementMode ? 'a' : 'v');
+    var media = document.createElement(info.audioElementMode ? 'audio' : 'video');
+    media.id = 'recordingMedia';
+    media.className = 'recording-media' + (info.audioElementMode ? ' recording-audio' : '');
+    media.controls = true;
+    media.preload = 'metadata';
+    media.setAttribute('playsinline', '');
+    media.setAttribute('webkit-playsinline', '');
+    if (!info.audioElementMode) media.poster = info.thumbUrl;
+    var session = {
+      key: key, id: info.id, item: info.item, selectedExt: info.selectedVariant.ext,
+      playVariant: info.playVariant, audioOnly: !!info.audioOnly, audioElementMode: !!info.audioElementMode,
+      invalidSourceVideo: !!info.invalidSourceVideo, thumbUrl: info.thumbUrl, mediaUrl: info.mediaUrl,
+      media: media, started: false, startTime: Number(info.startTime) || 0, shouldPlay: info.shouldPlay !== false,
+      statusText: '', errorShown: false, loadGuard: 0
+    };
+    recordingSession = session;
+    recordingBindMedia(session);
+    recordingApplyMediaSession(session);
+    media.src = info.mediaUrl;
+    return session;
+  }
+
+  function activateRecordingSession(info) {
+    var key = String(info.id) + '|' + String(info.playVariant.ext || '') + '|' + (info.audioElementMode ? 'a' : 'v');
+    var session = recordingSession;
+    var reuse = !!(session && session.media && session.key === key);
+    var slot;
+    if (!reuse) {
+      if (session) stopRecordingSession();
+      session = recordingCreateSession(info);
+      slot = document.getElementById('recordingMediaSlot');
+      if (slot) slot.appendChild(session.media);
+      recordingSetPageStatus(session, recordingLoadingText(session));
+      recordingStartLoadGuard(session);
+      if (session.shouldPlay) recordingPauseOtherAudio();
+      if (session.media.readyState >= 1) recordingStartPlayback(session);
+    } else {
+      session.item = info.item;
+      session.selectedExt = info.selectedVariant.ext;
+      session.playVariant = info.playVariant;
+      session.audioOnly = !!info.audioOnly;
+      session.invalidSourceVideo = !!info.invalidSourceVideo;
+      session.thumbUrl = info.thumbUrl;
+      slot = document.getElementById('recordingMediaSlot');
+      if (slot) slot.appendChild(session.media);
+      recordingApplyMediaSession(session);
+      if (info.resume) {
+        session.startTime = Number(info.startTime) || 0;
+        session.shouldPlay = !!info.shouldPlay;
+        session.started = false;
+        if (session.shouldPlay) recordingPauseOtherAudio();
+        recordingStartPlayback(session);
+      }
+      if (session.errorShown) recordingSetPageStatus(session, session.statusText);
+      else if (session.media.readyState >= 2) recordingSetPageStatus(session, '');
+      else recordingSetPageStatus(session, session.statusText || recordingLoadingText(session));
+    }
+    recordingMiniUpdateUi();
+    return session;
+  }
+
+  function stopRecordingSession() {
+    var session = recordingSession;
+    if (!session) return;
+    recordingSession = null;
+    recordingClearLoadGuard(session);
+    try { session.media.pause(); } catch (e) {}
+    try { session.media.removeAttribute('src'); session.media.load(); } catch (e) {}
+    if (session.media.parentNode) session.media.parentNode.removeChild(session.media);
+    var mini = document.getElementById('miniPlayer');
+    if (mini) mini.classList.remove('recording-mode');
+  }
+
   async function showRecordingPlayerPage(id) {
     $('#pageTitle').textContent = '录播';
     var content = document.getElementById('content');
@@ -5209,12 +5583,7 @@ var seekOpts = [5,10,15,30,60];
       var audioElementMode = audioOnly || playVariant.kind === 'audio';
       var mediaUrl = withHelperToken(recordingsEndpoint('/media?id=' + encodeURIComponent(item.id) + '&ext=' + encodeURIComponent(playVariant.ext)));
       var thumbUrl = withHelperToken(recordingsEndpoint('/thumb?id=' + encodeURIComponent(item.id)));
-      var mediaHtml;
-      if (audioElementMode) {
-        mediaHtml = '<audio id="recordingMedia" class="recording-media recording-audio" controls playsinline preload="metadata"><source src="' + esc(mediaUrl) + '"></audio>';
-      } else {
-        mediaHtml = '<video id="recordingMedia" class="recording-media" controls playsinline preload="metadata" poster="' + esc(thumbUrl) + '"><source src="' + esc(mediaUrl) + '" type="' + esc(recordingMime(variant.ext)) + '"></video>';
-      }
+      var mediaHtml = '<div id="recordingMediaSlot"></div>';
       var variantsHtml = variants.map(function(v) {
         return '<button type="button" class="recording-variant-btn' + (v.ext === variant.ext ? ' on' : '') + '" onclick="window.app.recordingSelectVariant(\'' + esc(v.ext) + '\')">' +
           esc(String(v.ext).toUpperCase()) + ' · ' + recordingFormatSize(v.size) + '</button>';
@@ -5255,68 +5624,20 @@ var seekOpts = [5,10,15,30,60];
       recordingPlayResume = null;
       var startTime = resume && isFinite(resume.time) ? Math.max(0, Number(resume.time) || 0) : 0;
       var shouldPlay = resume ? !!resume.playing : true;
-      var media = document.getElementById('recordingMedia');
-      if (media) {
-        var errorShown = false;
-        var statusEl = document.getElementById('recordingMediaStatus');
-        var setMediaStatus = function(text) {
-          if (!statusEl) return;
-          statusEl.textContent = text || '';
-          statusEl.classList.toggle('show', !!text);
-        };
-        var loadGuard = 0;
-        var clearLoadGuard = function() {
-          if (loadGuard) { clearTimeout(loadGuard); loadGuard = 0; }
-        };
-        media.addEventListener('loadstart', function() { if (!errorShown) setMediaStatus(audioElementMode ? '正在加载音频…' : '正在加载视频…'); });
-        media.addEventListener('waiting', function() { if (!errorShown) setMediaStatus('缓冲中…'); });
-        media.addEventListener('stalled', function() { if (!errorShown) setMediaStatus('网络较慢，正在等待数据…'); });
-        media.addEventListener('loadedmetadata', clearLoadGuard);
-        media.addEventListener('loadeddata', function() { clearLoadGuard(); if (!errorShown) setMediaStatus(''); });
-        media.addEventListener('canplay', function() { clearLoadGuard(); if (!errorShown) setMediaStatus(''); });
-        media.addEventListener('playing', function() { clearLoadGuard(); if (!errorShown) setMediaStatus(''); });
-        media.addEventListener('error', function() {
-          if (errorShown) return;
-          clearLoadGuard();
-          var code = media.error ? media.error.code : 0;
-          errorShown = true;
-          setMediaStatus('播放失败：' + (invalidSourceVideo ? '这个录播文件尚未处理完或已损坏' : (code === 2 ? '网络读取失败' : ((code === 3 || code === 4) ? '当前浏览器无法解码这个视频，可以点「仅播放音频」' : '文件损坏或格式不受支持'))));
-        });
-        var applyResumeAndPlay = function() {
-          clearLoadGuard();
-          if (startTime > 0) {
-            try {
-              if (isFinite(media.duration) && media.duration > 0) startTime = Math.min(startTime, Math.max(0, media.duration - 0.25));
-              media.currentTime = startTime;
-            } catch (e) {}
-          }
-          if (shouldPlay) {
-            try { var playPromise = media.play(); if (playPromise && playPromise.catch) playPromise.catch(function() {}); } catch (e) {}
-          }
-          if (media.readyState >= 2 && !errorShown) setMediaStatus('');
-        };
-        loadGuard = setTimeout(function() {
-          loadGuard = 0;
-          if (!media.isConnected || media.readyState >= 1 || media.error || errorShown) return;
-          errorShown = true;
-          setMediaStatus(invalidSourceVideo ? '这个录播文件尚未处理完或已损坏，暂时无法播放；请稍后刷新' : (audioElementMode ? '音频加载超时，请检查网络或切换其他格式' : '视频未能开始播放：可能是当前浏览器不支持此视频编码，或网络较慢；可以尝试「仅播放音频」'));
-        }, invalidSourceVideo ? 2500 : (audioElementMode ? 10000 : 8000));
-        if (media.readyState >= 1) applyResumeAndPlay();
-        else media.addEventListener('loadedmetadata', applyResumeAndPlay, { once: true });
-        if ('mediaSession' in navigator && window.MediaMetadata) {
-          try {
-            navigator.mediaSession.metadata = new MediaMetadata({
-              title: item.title || '', artist: item.source || '录播', album: item.date || '',
-              artwork: [{ src: thumbUrl, sizes: '640x360', type: 'image/jpeg' }],
-            });
-            navigator.mediaSession.setActionHandler('play', function() { try { media.play(); } catch (e) {} });
-            navigator.mediaSession.setActionHandler('pause', function() { try { media.pause(); } catch (e) {} });
-            navigator.mediaSession.setActionHandler('seekto', function(details) {
-              if (details && details.seekTime != null) { try { media.currentTime = details.seekTime; } catch (e) {} }
-            });
-          } catch (e) {}
-        }
-      }
+      activateRecordingSession({
+        id: item.id,
+        item: item,
+        selectedVariant: variant,
+        playVariant: playVariant,
+        audioOnly: audioOnly,
+        audioElementMode: audioElementMode,
+        mediaUrl: mediaUrl,
+        thumbUrl: thumbUrl,
+        invalidSourceVideo: invalidSourceVideo,
+        startTime: startTime,
+        shouldPlay: shouldPlay,
+        resume: resume
+      });
     } catch (err) {
       content.innerHTML = '<div class="books-empty">加载录播失败：' + esc(err.message || '未知错误') + '</div>';
     }
@@ -6416,6 +6737,7 @@ var seekOpts = [5,10,15,30,60];
   }
 
   self.onTrackChange = function(t) {
+    if (recordingUiActive()) stopRecordingSession();
     netAudioTrackChanged();
     endCoverFlight();
     setTitleText(document.getElementById('playerTrackTitle'), t.title || '');
@@ -6479,8 +6801,9 @@ var seekOpts = [5,10,15,30,60];
     var fullPlay = document.getElementById('playerPlay');
     var miniPlay = document.getElementById('miniPlay');
     if (fullPlay) fullPlay.querySelector('span').textContent = ic;
-    if (miniPlay) miniPlay.querySelector('span').textContent = ic;
-    [fullPlay, miniPlay].forEach(function(btn) {
+    var recordingActive = recordingUiActive();
+    if (miniPlay && !recordingActive) miniPlay.querySelector('span').textContent = ic;
+    (recordingActive ? [fullPlay] : [fullPlay, miniPlay]).forEach(function(btn) {
       if (!btn) return;
       btn.classList.remove('play-pop');
       void btn.offsetWidth;
@@ -6488,6 +6811,7 @@ var seekOpts = [5,10,15,30,60];
       if (btn._playPopTimer) clearTimeout(btn._playPopTimer);
       btn._playPopTimer = setTimeout(function() { btn.classList.remove('play-pop'); }, 320);
     });
+    if (recordingActive) recordingMiniSetIcon();
   };
 
   self.setPlayerLoading = function(active, text) {
@@ -6578,12 +6902,14 @@ var seekOpts = [5,10,15,30,60];
   }
 
   self.updateBuffer = function() {
+    if (recordingUiActive()) return;
     var dur = Player.duration || (Player.currentTrack && Player.currentTrack.duration) || 0;
     var cur = Player.currentTime || 0;
     paintBuffer(dur ? (cur / dur) * 100 : 0, dur);
   };
 
   self.updateProgress = function(pct, cur, dur) {
+    if (recordingUiActive()) return;
     if (miniDragged || seekDragging || Date.now() < seekHoldUntil) return;
     lastProgressPct = pct; lastProgressCur = cur; lastProgressDur = dur;
     if (lastProgressRaf) return; // already queued
@@ -6636,7 +6962,10 @@ var seekOpts = [5,10,15,30,60];
       self.seek(seekDragLastPct);
     });
   })();
-  self.togglePlay = function() { Player.togglePlay(); };
+  self.togglePlay = function() {
+    if (recordingUiActive()) { recordingTogglePlayback(); return; }
+    Player.togglePlay();
+  };
 
   // Unified mouse/touch play button handling. A small finger movement should
   // still count as a tap instead of being swallowed by the full-player drag
@@ -7042,7 +7371,17 @@ var seekOpts = [5,10,15,30,60];
     }, 280);
   };
 
-  self.expandPlayer = expandPlayer;
+  self.expandPlayer = function(fromDrag) {
+    if (recordingUiActive()) {
+      var rs = recordingSession;
+      var target = '/recordings/' + encodeURIComponent(String(rs.id)) +
+        '?variant=' + encodeURIComponent(String(rs.selectedExt || (rs.playVariant && rs.playVariant.ext) || '')) +
+        (rs.audioOnly ? '&audio=1' : '');
+      if (location.pathname + location.search !== target) navigate(target);
+      return;
+    }
+    return expandPlayer(fromDrag);
+  };
 
   var miniDragged = false, miniSeekActive = false, miniRectCache = null, miniSeekRaf = 0, miniLastPct = 0, miniStartPct = 0, miniStartX = 0, miniStartY = 0, miniStartSeconds = 0;
   var miniExpandGesture = false, miniExpandDy = 0, miniExpandThreshold = 120;
@@ -7052,6 +7391,7 @@ var seekOpts = [5,10,15,30,60];
   var MINI_GESTURE_DEAD_ZONE = 10;
   self.miniSeekDown = function(e) {
     if (e.target.closest('#miniPlay')) return;
+    if (recordingUiActive()) return;
     var miniEl = document.getElementById('miniPlayer');
     if (!miniEl) return;
     var rect = miniEl.getBoundingClientRect();
@@ -7300,6 +7640,7 @@ var seekOpts = [5,10,15,30,60];
   }
 
   self.logout = function() {
+    stopRecordingSession();
     API.clearToken();
     homeSnapshot = null;
     viewSnapshots.clear();
@@ -7520,7 +7861,7 @@ var seekOpts = [5,10,15,30,60];
         miniEl.style.transform = '';
         miniEl.style.zIndex = '';
         if (miniEl._origBg !== undefined) miniEl.style.background = miniEl._origBg;
-        if (Player.currentTrack && !fullWasOpen) miniEl.classList.remove('hidden');
+        if ((Player.currentTrack || recordingUiActive()) && !fullWasOpen) miniEl.classList.remove('hidden');
       }
     var mCv = document.getElementById('miniCover');
     if (mCv) { mCv.style.transition = 'none'; mCv.style.transform = ''; mCv.style.width = ''; mCv.style.height = ''; mCv.style.backgroundSize = ''; mCv.style.overflow = ''; mCv.style.borderRadius = ''; mCv.style.opacity = '1'; }
@@ -7541,7 +7882,7 @@ var seekOpts = [5,10,15,30,60];
       return;
     }
     // Visible again: show exactly one player surface and sync the UI with the audio element.
-    if (!Player.currentTrack) {
+    if (!Player.currentTrack && !recordingUiActive()) {
       if (fp) fp.classList.add('hidden');
       if (miniEl) miniEl.classList.add('hidden');
       return;
@@ -7567,6 +7908,12 @@ var seekOpts = [5,10,15,30,60];
     if (mCvV) mCvV.style.transition = '';
     var mTtlV = document.getElementById('miniTitle');
     if (mTtlV) mTtlV.style.transition = '';
+    if (recordingUiActive()) {
+      if (fp) fp.classList.add('hidden');
+      if (miniEl) miniEl.classList.remove('hidden');
+      recordingMiniUpdateUi();
+      return;
+    }
     if (fullOpen) {
       if (miniEl) miniEl.classList.add('hidden');
       if (fp) fp.classList.remove('hidden');

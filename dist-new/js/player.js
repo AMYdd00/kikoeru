@@ -106,7 +106,8 @@ const Player = (() => {
   }
 
   // Media Session setup for iOS lock screen / control center
-  if ('mediaSession' in navigator) {
+  function bindAudioMediaSessionHandlers() {
+    if (!('mediaSession' in navigator)) return;
     navigator.mediaSession.setActionHandler('play', () => playAudio());
     navigator.mediaSession.setActionHandler('pause', () => audio.pause());
     navigator.mediaSession.setActionHandler('previoustrack', () => prevTrack());
@@ -115,6 +116,7 @@ const Player = (() => {
       if (d.seekTime != null) scheduleUserSeek(d.seekTime);
     });
   }
+  bindAudioMediaSessionHandlers();
 
   function serializeTrack(track) {
     if (!track || !track.hash) return null;
@@ -257,6 +259,7 @@ const Player = (() => {
 
   function updateMediaSession(track) {
     if (!('mediaSession' in navigator)) return;
+    bindAudioMediaSessionHandlers();
     navigator.mediaSession.metadata = new MediaMetadata({
       title: track.title || 'Unknown',
       artist: track.workTitle || 'Kikoeru',
