@@ -3811,6 +3811,41 @@ var seekOpts = [5,10,15,30,60];
     }
   }
 
+  function booksHasCredentials() {
+    var s = booksState.settings;
+    return !!(s && (s.hasApiKey || s.hasUserToken));
+  }
+
+  function booksEmptyStateHtml() {
+    if (booksState.tag) return '<div class="books-empty">没有找到这个标签下的本子。</div>';
+    if (booksState.q) return '<div class="books-empty">没有找到匹配的本子。</div>';
+    var s = booksState.settings;
+    if (!s) return '<div class="books-empty">还没有本子。</div>';
+    if (!booksHasCredentials()) {
+      return '<div class="books-empty sync-onboarding">' +
+        '<span class="material-symbols-rounded sync-onboarding-icon" aria-hidden="true">auto_stories</span>' +
+        '<h3>还没有同步过 nhentai 收藏</h3>' +
+        '<p>先填写 nhentai API Key 或 User Token，再同步自己的收藏。凭据只保存在这台设备的本子设置里。</p>' +
+        '<button type="button" class="btn-primary sync-onboarding-btn" onclick="window.app.booksToggleSettings()">填写 nhentai 账号</button>' +
+        '</div>';
+    }
+    return '<div class="books-empty sync-onboarding">' +
+      '<span class="material-symbols-rounded sync-onboarding-icon" aria-hidden="true">cloud_download</span>' +
+      '<h3>还没有同步过 nhentai 收藏</h3>' +
+      '<p>账号已配置，点击下方按钮同步收藏；下载的本子会按当前账号隔离保存。</p>' +
+      '<button type="button" class="btn-primary sync-onboarding-btn" onclick="window.app.booksSync()">同步收藏</button>' +
+      '</div>';
+  }
+
+  function refreshBooksEmptyState() {
+    var grid = document.getElementById('booksGrid');
+    if (!grid) return;
+    var state = bookMasonryStates.get(grid);
+    if (state && state.cards && state.cards.length) return;
+    if (booksState.tag || booksState.q) return;
+    grid.innerHTML = booksEmptyStateHtml();
+  }
+
   async function loadBooksList(append) {
     var grid = document.getElementById('booksGrid');
     if (!grid || booksState.loading) return;
@@ -3836,7 +3871,7 @@ var seekOpts = [5,10,15,30,60];
         state = { cards: newCards };
         bookMasonryStates.set(grid, state);
         if (!state.cards.length) {
-          grid.innerHTML = '<div class="books-empty">' + (booksState.tag ? '没有找到这个标签下的本子。' : '还没有本子。点击「同步收藏」开始。') + '</div>';
+          grid.innerHTML = booksEmptyStateHtml();
         } else {
           await renderBookMasonry(grid, true);
         }
@@ -3938,6 +3973,12 @@ var seekOpts = [5,10,15,30,60];
   }
 
   self.booksSync = function() {
+    if (booksState.settings && !booksHasCredentials()) {
+      toast('请先填写 nhentai API Key 或 User Token', 'error');
+      var settingsPanel = document.getElementById('booksSettingsPanel');
+      if (settingsPanel && settingsPanel.classList.contains('hidden')) self.booksToggleSettings();
+      return;
+    }
     var btn = document.getElementById('booksSyncBtn');
     if (btn) btn.disabled = true;
     booksApi('/sync', { method: 'POST', body: {} }).then(function(data) {
@@ -3955,8 +3996,10 @@ var seekOpts = [5,10,15,30,60];
     if (!panel) return;
     panel.classList.toggle('hidden');
     if (!panel.classList.contains('hidden')) {
+      try { panel.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
       booksApi('/settings').then(function(s) {
         booksState.settings = s;
+        refreshBooksEmptyState();
         var key = document.getElementById('booksApiKey');
         var token = document.getElementById('booksUserToken');
         if (key) key.placeholder = s.hasApiKey ? '已配置，留空保持不变' : '粘贴 nhentai API Key';
@@ -3991,7 +4034,7 @@ var seekOpts = [5,10,15,30,60];
       toast('本子设置已保存');
       var panel = document.getElementById('booksSettingsPanel');
       if (panel) panel.classList.add('hidden');
-      booksApi('/settings').then(function(s) { booksState.settings = s; });
+      booksApi('/settings').then(function(s) { booksState.settings = s; refreshBooksEmptyState(); });
     }).catch(function(err) { toast(err.message || '保存失败', 'error'); });
   };
 
@@ -4117,6 +4160,7 @@ var seekOpts = [5,10,15,30,60];
     if (nhentaiInput) nhentaiInput.addEventListener('keydown', function(e) {
       if (e.key === 'Enter') { e.preventDefault(); self.nhentaiSearch(); }
     });
+    try { booksState.settings = await booksApi('/settings'); } catch (e) {}
     await loadBooksList(false);
     if (restore) {
       var wanted = Math.max(0, Number(restore.offset) || 0);
@@ -4632,6 +4676,11 @@ var seekOpts = [5,10,15,30,60];
   // ==================== Telegram 本子 ====================
   var tgPollTimer = 0;
   var tgLastState = 'idle';
+  var tgStatusData = null;
+  var tgBooksCount = 0;
+  var tgLoginStage = '';
+  var tgLoginDraft = null;
+  var tgLoginNotice = '';
 
   function telegramEndpoint(path) {
     return '/api/helper-telegram' + (path || '');
@@ -4775,6 +4824,7 @@ var seekOpts = [5,10,15,30,60];
       // in-progress rows have no cover/pages and stay visible only as scan
       // progress, not as empty cards in the grid.
       var books = (data.books || []).filter(function(book) { return !!book.readable; });
+      tgBooksCount = books.length;
       var tgCount = document.getElementById('tgCount');
       if (tgCount) tgCount.textContent = String(books.length);
       var state = { cards: [] };
@@ -4785,17 +4835,16 @@ var seekOpts = [5,10,15,30,60];
       } else {
         await renderBookMasonry(grid);
       }
+      renderTelegramOnboarding();
     } catch (err) {
       grid.innerHTML = '<div class="books-empty">加载失败：' + esc(err.message || '未知错误') + '</div>';
+      renderTelegramOnboarding();
     }
   }
 
   function renderTelegramStatus(status) {
     var hint = document.getElementById('tgHint');
-    if (hint) {
-      hint.textContent = status && status.loggedIn ? '' :
-        '尚未登录 Telegram。请先在 translate-helper 目录运行：node telegram-login.js，然后刷新本页。';
-    }
+    if (hint) hint.textContent = '';
     var bar = document.getElementById('tgStatus');
     if (!bar) return;
     var job = status && status.job;
@@ -4829,11 +4878,190 @@ var seekOpts = [5,10,15,30,60];
     }
   }
 
+  function telegramUpdateImportVisibility(loggedIn) {
+    var row = document.getElementById('tgImportRow');
+    if (row) row.classList.toggle('hidden', !loggedIn);
+  }
+
+  function telegramReadLoginDraft() {
+    var draft = tgLoginDraft || {};
+    function read(id, key) {
+      var el = document.getElementById(id);
+      if (el) draft[key] = el.value;
+    }
+    read('tgLoginApiId', 'apiId');
+    read('tgLoginApiHash', 'apiHash');
+    read('tgLoginPhone', 'phone');
+    read('tgLoginCode', 'code');
+    read('tgLoginPassword', 'password');
+    tgLoginDraft = draft;
+    return draft;
+  }
+
+  function renderTelegramOnboarding() {
+    var host = document.getElementById('tgOnboarding');
+    if (!host) return;
+    var grid = document.getElementById('tgBooksGrid');
+    var count = Number(tgBooksCount) || 0;
+    var status = tgStatusData;
+    var jobState = status && status.job ? status.job.state : 'idle';
+    var show = jobState !== 'running';
+    var html = '';
+    if (show) {
+      if (!status) {
+        show = false;
+      } else if (status.loggedIn) {
+        if (count > 0) {
+          show = false;
+        } else html = '<div class="books-settings tg-login-panel tg-login-done">' +
+          '<h3>还没有同步过 TG 本子</h3>' +
+          '<p class="books-hint">Telegram 账号已登录，但当前账号的书库还是空的。点击「扫描收藏」同步已保存消息里的 TG 本子；也可以在上方粘贴帖子链接单独下载。</p>' +
+          '<div class="books-settings-actions"><button type="button" class="btn-primary" onclick="window.app.telegramScanSaved()">扫描收藏</button></div>' +
+          '</div>';
+      } else {
+        var stage = tgLoginStage || status.loginStage || '';
+        var draft = tgLoginDraft || {};
+        var notice = tgLoginNotice ? '<p class="books-hint tg-login-notice">' + esc(tgLoginNotice) + '</p>' : '';
+        if (!stage) {
+          html = '<div class="books-settings tg-login-panel">' +
+            '<h3>登录 Telegram 账号</h3>' +
+            '<p class="books-hint">首次使用需要登录一次 Telegram 用户账号：打开 <a href="https://my.telegram.org/" target="_blank" rel="noopener noreferrer">my.telegram.org</a> → API development tools 创建应用，取得 API ID 和 API Hash，然后在这里填写手机号并接收验证码。登录信息只保存在本机。</p>' +
+            '<label>API ID<input id="tgLoginApiId" type="text" inputmode="numeric" autocomplete="off" placeholder="' + (status.hasApiConfig ? '已保存可留空，填写可更换' : '例如 1234567') + '" value="' + esc(String(draft.apiId || '')) + '"></label>' +
+            '<label>API Hash<input id="tgLoginApiHash" type="password" autocomplete="off" placeholder="' + (status.hasApiConfig ? '已保存可留空，填写可更换' : '在 my.telegram.org 取得') + '" value="' + esc(String(draft.apiHash || '')) + '"></label>' +
+            '<label>手机号（含国际区号）<input id="tgLoginPhone" type="text" inputmode="tel" autocomplete="off" placeholder="例如 +86138..." value="' + esc(String(draft.phone || '')) + '"></label>' +
+            notice +
+            '<div class="books-settings-actions"><button type="button" id="tgLoginStartBtn" class="btn-primary" onclick="window.app.telegramLoginStart()">发送验证码</button></div>' +
+            '<p class="books-hint">验证码会发送到你当前登录 Telegram 的设备；如果账号开启了两步验证，下一步还需要输入密码。</p>' +
+            '</div>';
+        } else {
+          html = '<div class="books-settings tg-login-panel">' +
+            '<h3>验证 Telegram 登录</h3>' +
+            '<p class="books-hint">' + (stage === 'password'
+              ? '该账号已开启两步验证，请输入两步验证密码后点击「验证并登录」。'
+              : '验证码已发送到你的 Telegram' + (draft.phone ? '（' + esc(String(draft.phone)) + '）' : '') + '，请填入验证码。') + '</p>' +
+            '<label>验证码<input id="tgLoginCode" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Telegram 收到的验证码" value="' + esc(String(draft.code || '')) + '"></label>' +
+            '<label>两步验证密码（如开启）<input id="tgLoginPassword" type="password" autocomplete="current-password" placeholder="没有设置两步验证可留空" value="' + esc(String(draft.password || '')) + '"></label>' +
+            notice +
+            '<div class="books-settings-actions"><button type="button" id="tgLoginVerifyBtn" class="btn-primary" onclick="window.app.telegramLoginVerify()">验证并登录</button><button type="button" class="btn-secondary" onclick="window.app.telegramLoginCancel()">重新开始</button></div>' +
+            '<p class="books-hint">登录信息只保存在本机 translate-helper；请勿把 API Hash、验证码或会话文件发给他人。</p>' +
+            '</div>';
+        }
+      }
+    }
+    if (!show) {
+      host.classList.add('hidden');
+      host.innerHTML = '';
+      return;
+    }
+    host.innerHTML = html;
+    host.classList.remove('hidden');
+    if (grid) {
+      var empty = grid.querySelector('.books-empty');
+      if (empty) empty.classList.add('hidden');
+    }
+  }
+
+  function applyTelegramStatus(status) {
+    tgStatusData = status || null;
+    if (status) {
+      if (status.loggedIn) tgLoginStage = '';
+      else if (status.loginStage) tgLoginStage = status.loginStage;
+      else if (!tgLoginStage) tgLoginStage = '';
+      telegramUpdateImportVisibility(!!status.loggedIn);
+    } else {
+      telegramUpdateImportVisibility(false);
+    }
+    renderTelegramOnboarding();
+  }
+
+  self.telegramLoginStart = function() {
+    var draft = telegramReadLoginDraft();
+    var apiId = String(draft.apiId || '').trim();
+    var apiHash = String(draft.apiHash || '').trim();
+    var phone = String(draft.phone || '').trim();
+    var existingApi = !!(tgStatusData && tgStatusData.hasApiConfig);
+    if (!apiId && !existingApi) { tgLoginNotice = '请填写 Telegram API ID'; renderTelegramOnboarding(); toast(tgLoginNotice, 'error'); return; }
+    if (!apiHash && !existingApi) { tgLoginNotice = '请填写 Telegram API Hash'; renderTelegramOnboarding(); toast(tgLoginNotice, 'error'); return; }
+    if (!phone) { tgLoginNotice = '请填写手机号（含国际区号）'; renderTelegramOnboarding(); toast(tgLoginNotice, 'error'); return; }
+    tgLoginNotice = '';
+    var btn = document.getElementById('tgLoginStartBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '发送中…'; }
+    telegramApi('/login/start', { method: 'POST', body: { apiId: apiId, apiHash: apiHash, phoneNumber: phone } }).then(function(data) {
+      tgLoginDraft = draft;
+      tgLoginStage = 'code';
+      if (tgStatusData) {
+        tgStatusData.loginStage = 'code';
+        tgStatusData.hasApiConfig = true;
+      }
+      renderTelegramOnboarding();
+      toast('验证码已发送' + (data && data.via ? '（' + data.via + '）' : ''));
+    }).catch(function(err) {
+      tgLoginNotice = err.message || '发送验证码失败';
+      tgLoginDraft = draft;
+      renderTelegramOnboarding();
+      var again = document.getElementById('tgLoginStartBtn');
+      if (again) { again.disabled = false; again.textContent = '发送验证码'; }
+      toast(tgLoginNotice, 'error');
+    });
+  };
+
+  self.telegramLoginVerify = function() {
+    var draft = telegramReadLoginDraft();
+    var stage = tgLoginStage || (tgStatusData && tgStatusData.loginStage) || '';
+    var code = String(draft.code || '').trim();
+    var password = String(draft.password || '');
+    if (stage !== 'password' && !code) { tgLoginNotice = '请输入 Telegram 验证码'; renderTelegramOnboarding(); toast(tgLoginNotice, 'error'); return; }
+    if (stage === 'password' && !password) { tgLoginNotice = '请输入两步验证密码'; renderTelegramOnboarding(); toast(tgLoginNotice, 'error'); return; }
+    tgLoginNotice = '';
+    var btn = document.getElementById('tgLoginVerifyBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '验证中…'; }
+    telegramApi('/login/verify', { method: 'POST', body: { code: code, password: password } }).then(function(data) {
+      if (!data || !data.ok) return;
+      tgLoginStage = '';
+      tgLoginNotice = '';
+      tgLoginDraft = null;
+      if (tgStatusData) {
+        tgStatusData.loggedIn = true;
+        tgStatusData.importing = false;
+        tgStatusData.loginStage = '';
+        tgStatusData.hint = '';
+      }
+      telegramUpdateImportVisibility(true);
+      renderTelegramOnboarding();
+      toast('Telegram 登录成功');
+      loadTelegramBooks();
+      telegramPoll();
+    }).catch(function(err) {
+      tgLoginNotice = err.message || '验证失败';
+      tgLoginDraft = draft;
+      if (/两步验证/.test(tgLoginNotice)) {
+        tgLoginStage = 'password';
+        if (tgStatusData) tgStatusData.loginStage = 'password';
+      } else if (/过期|失效|重新发送/.test(tgLoginNotice)) {
+        tgLoginStage = '';
+        if (tgStatusData) tgStatusData.loginStage = '';
+      }
+      renderTelegramOnboarding();
+      toast(tgLoginNotice, 'error');
+    });
+  };
+
+  self.telegramLoginCancel = function() {
+    telegramApi('/login/cancel', { method: 'POST', body: {} }).catch(function() {}).then(function() {
+      tgLoginStage = '';
+      tgLoginNotice = '';
+      if (tgStatusData) tgStatusData.loginStage = '';
+      if (tgLoginDraft) { tgLoginDraft.code = ''; tgLoginDraft.password = ''; }
+      renderTelegramOnboarding();
+    });
+  };
+
   function telegramPoll() {
     if (tgPollTimer) clearTimeout(tgPollTimer);
     tgPollTimer = 0;
     if (location.pathname !== '/telegram') return;
     telegramApi('/status').then(function(status) {
+      applyTelegramStatus(status);
       renderTelegramStatus(status);
       var state = status.job ? status.job.state : 'idle';
       var busy = !!status.importing;
@@ -4872,6 +5100,12 @@ var seekOpts = [5,10,15,30,60];
     telegramApi('/scan-saved', { method: 'POST', body: {} }).then(function(data) {
       tgLastState = 'running';
       renderTelegramStatus({ loggedIn: true, importing: true, job: data.job || { state: 'running', message: '扫描收藏中…' } });
+      if (tgStatusData) {
+        tgStatusData.loggedIn = true;
+        tgStatusData.importing = true;
+        tgStatusData.job = data.job || { state: 'running', message: '扫描收藏中…' };
+      }
+      renderTelegramOnboarding();
       telegramPoll();
     }).catch(function(err) {
       if (btn) btn.disabled = false;
@@ -4882,7 +5116,6 @@ var seekOpts = [5,10,15,30,60];
   async function showTelegramPage() {
     $('#pageTitle').textContent = 'TG本子';
     var content = document.getElementById('content');
-    var isAdmin = currentUser.group === 'administrator';
     var restore = tgLastView;
     tgLastView = null;
     content.innerHTML = '<div class="books-page tg-page fade-in">' +
@@ -4893,32 +5126,34 @@ var seekOpts = [5,10,15,30,60];
       '<p class="collection-subtitle">Telegram 收藏与导入</p></div>' +
       '<div class="collection-total"><strong id="tgCount">—</strong><span>本子</span></div>' +
       '</section>' +
-      (isAdmin ? '<div class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="粘贴 t.me 或 telegra.ph 链接"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button>' +
+      '<div id="tgOnboarding" class="hidden"></div>' +
+      '<div id="tgImportRow" class="tg-import-row hidden"><input id="tgLinkInput" type="text" placeholder="粘贴 t.me 或 telegra.ph 链接"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button>' +
       '<button id="tgScanBtn" class="tg-scan-btn" onclick="window.app.telegramScanSaved()">扫描收藏</button></div>' +
-      '' : '') +
       '<div id="tgHint" class="books-hint"></div>' +
       '<div id="tgStatus" class="books-sync-bar"></div>' +
       '<div id="tgProgress" class="tg-progress"><div id="tgProgressFill" class="tg-progress-fill"></div></div>' +
       '<div class="books-grid" id="tgBooksGrid"><div class="books-empty">加载中…</div></div>' +
       '</div>';
     content.scrollTop = 0;
+    tgStatusData = null;
+    tgBooksCount = 0;
+    tgLoginStage = '';
+    tgLoginNotice = '';
     var input = document.getElementById('tgLinkInput');
     if (input) input.addEventListener('keydown', function(e) { if (e.key === 'Enter') self.telegramImport(); });
     if (tgPollTimer) { clearTimeout(tgPollTimer); tgPollTimer = 0; }
     var telegramListPromise = loadTelegramBooks();
-    var statusPromise = Promise.resolve();
-    if (isAdmin) {
-      statusPromise = telegramApi('/status').then(function(status) {
-        renderTelegramStatus(status);
-        var running = !!(status.job && status.job.state === 'running');
-        var importBtn = document.getElementById('tgImportBtn');
-        var scanBtn = document.getElementById('tgScanBtn');
-        if (importBtn) importBtn.disabled = !!status.importing;
-        if (scanBtn) scanBtn.disabled = !!status.importing;
-        if (running) { tgLastState = 'running'; tgPollTimer = setTimeout(telegramPoll, 1000); }
-        else { tgLastState = status.job ? status.job.state : 'idle'; }
-      }).catch(function() {});
-    }
+    var statusPromise = telegramApi('/status').then(function(status) {
+      renderTelegramStatus(status);
+      applyTelegramStatus(status);
+      var running = !!(status.job && status.job.state === 'running');
+      var importBtn = document.getElementById('tgImportBtn');
+      var scanBtn = document.getElementById('tgScanBtn');
+      if (importBtn) importBtn.disabled = !!status.importing;
+      if (scanBtn) scanBtn.disabled = !!status.importing;
+      if (running) { tgLastState = 'running'; tgPollTimer = setTimeout(telegramPoll, 1000); }
+      else { tgLastState = status.job ? status.job.state : 'idle'; }
+    }).catch(function() {});
     await Promise.all([telegramListPromise, statusPromise]);
     if (restore) {
       var applyTelegramRestore = function() {

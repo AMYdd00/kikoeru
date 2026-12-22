@@ -47,6 +47,15 @@ db.exec(`
     updated_at INTEGER
   );
 `);
+db.exec(`
+  CREATE TABLE IF NOT EXISTS tg_accounts (
+    owner TEXT PRIMARY KEY,
+    api_id INTEGER NOT NULL DEFAULT 0,
+    api_hash TEXT NOT NULL DEFAULT '',
+    session TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+  );
+`);
 {
   const columns = db.prepare('PRAGMA table_info(tg_books)').all();
   if (!columns.some(function(c) { return c.name === 'source_date'; })) {
@@ -70,7 +79,8 @@ function requestContext(req) {
   return { owner: owner, admin: group === 'administrator' };
 }
 
-let client = null;
+const telegramClients = new Map();
+const telegramLoginPending = new Map();
 let importing = false;
 let job = { state: 'idle', mode: '', url: '', title: '', page: 0, total: 0, pagesTotal: 0, processed: 0, downloaded: 0, skipped: 0, failed: 0, message: '', error: '', startedAt: 0, finishedAt: 0 };
 
@@ -80,15 +90,50 @@ function jsonError(message, status = 400, code = 'TG_ERROR') {
   err.code = code;
   return err;
 }
-function loginConfig() {
+function legacyTelegramAccount() {
   try {
     const cfg = JSON.parse(fs.readFileSync(loginConfigPath, 'utf8').replace(/^\uFEFF/, ''));
-    return { apiId: Number(cfg.apiId), apiHash: String(cfg.apiHash || '') };
-  } catch (e) { return { apiId: 0, apiHash: '' }; }
+    const session = fs.existsSync(sessionPath) ? fs.readFileSync(sessionPath, 'utf8').trim() : '';
+    return { apiId: Number(cfg.apiId) || 0, apiHash: String(cfg.apiHash || ''), session: session };
+  } catch (e) { return { apiId: 0, apiHash: '', session: '' }; }
 }
-function loginReady() {
-  const cfg = loginConfig();
-  return !!(cfg.apiId && cfg.apiHash && fs.existsSync(sessionPath) && fs.readFileSync(sessionPath, 'utf8').trim());
+function telegramAccount(owner) {
+  owner = String(owner || '');
+  if (!owner) return { apiId: 0, apiHash: '', session: '' };
+  // Existing installations keep the admin account in the legacy files written by telegram-login.js.
+  if (owner === 'admin') {
+    const legacy = legacyTelegramAccount();
+    if (legacy.apiId && legacy.apiHash && legacy.session) return legacy;
+  }
+  try {
+    const row = db.prepare('SELECT api_id, api_hash, session FROM tg_accounts WHERE owner = ?').get(owner);
+    if (row) return { apiId: Number(row.api_id) || 0, apiHash: String(row.api_hash || ''), session: String(row.session || '') };
+  } catch (e) {}
+  if (owner === 'admin') return legacyTelegramAccount();
+  return { apiId: 0, apiHash: '', session: '' };
+}
+function saveTelegramConfig(owner, apiId, apiHash) {
+  const existing = telegramAccount(owner);
+  db.prepare(`INSERT INTO tg_accounts (owner, api_id, api_hash, session, updated_at) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(owner) DO UPDATE SET api_id = excluded.api_id, api_hash = excluded.api_hash, updated_at = excluded.updated_at`)
+    .run(String(owner), apiId, apiHash, existing.session || '', Date.now());
+}
+function saveTelegramAccount(owner, apiId, apiHash, session) {
+  db.prepare(`INSERT INTO tg_accounts (owner, api_id, api_hash, session, updated_at) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(owner) DO UPDATE SET api_id = excluded.api_id, api_hash = excluded.api_hash, session = excluded.session, updated_at = excluded.updated_at`)
+    .run(String(owner), apiId, apiHash, session, Date.now());
+  if (owner === 'admin') {
+    fs.writeFileSync(sessionPath, session, 'utf8');
+    fs.writeFileSync(loginConfigPath, JSON.stringify({ apiId, apiHash }, null, 2), 'utf8');
+  }
+}
+function loginConfig(owner) {
+  const account = telegramAccount(owner);
+  return { apiId: account.apiId, apiHash: account.apiHash };
+}
+function loginReady(owner) {
+  const account = telegramAccount(owner);
+  return !!(account.apiId && account.apiHash && account.session);
 }
 function proxyOptions() {
   const raw = String(appConfig.nhentaiProxy || '').trim();
@@ -98,25 +143,156 @@ function proxyOptions() {
     return { socksType: 5, ip: u.hostname, port: Number(u.port), timeout: 10 };
   } catch (e) { return undefined; }
 }
-async function getClient() {
-  if (client) return client;
-  const cfg = loginConfig();
-  if (!cfg.apiId || !cfg.apiHash || !fs.existsSync(sessionPath)) {
-    throw jsonError('尚未登录 Telegram。请在 translate-helper 目录运行 node telegram-login.js', 401, 'TG_NOT_LOGGED_IN');
+async function getClient(owner) {
+  owner = String(owner || '');
+  if (telegramClients.has(owner)) return telegramClients.get(owner);
+  const account = telegramAccount(owner);
+  if (!account.apiId || !account.apiHash || !account.session) {
+    throw jsonError('尚未登录 Telegram。请在「TG 本子」页面填写 Telegram 账号并登录', 401, 'TG_NOT_LOGGED_IN');
   }
-  const session = fs.readFileSync(sessionPath, 'utf8').trim();
-  if (!session) throw jsonError('Telegram session 为空，请重新运行 node telegram-login.js', 401, 'TG_NOT_LOGGED_IN');
   let tg;
   try { tg = require('teleproto'); }
   catch (e) { throw jsonError('Telegram 依赖未安装，请在 translate-helper 目录运行 npm install', 500, 'TG_DEPENDENCY'); }
   const { TelegramClient } = tg;
   const { StringSession } = require('teleproto/sessions');
-  client = new TelegramClient(new StringSession(session), cfg.apiId, cfg.apiHash, {
+  const tgClient = new TelegramClient(new StringSession(account.session), account.apiId, account.apiHash, {
     connectionRetries: 5,
     proxy: proxyOptions(),
   });
-  await client.connect();
-  return client;
+  await tgClient.connect();
+  telegramClients.set(owner, tgClient);
+  return tgClient;
+}
+
+function telegramLoginError(err) {
+  const raw = String((err && (err.errorMessage || err.message)) || 'Telegram 登录失败');
+  const map = [
+    ['API_ID_INVALID', 'API ID 无效'],
+    ['API_ID_PUBLISHED_FLOOD', '该 API ID 已被限制，请更换 API ID / API Hash'],
+    ['API_ID_HASH_INVALID', 'API ID 或 API Hash 无效'],
+    ['PHONE_NUMBER_INVALID', '手机号格式不正确（请包含国际区号，例如 +86...）'],
+    ['PHONE_NUMBER_BANNED', '该手机号已被 Telegram 限制'],
+    ['PHONE_NUMBER_UNOCCUPIED', '该手机号尚未注册 Telegram，请先在官方 App 中注册'],
+    ['PHONE_CODE_INVALID', '验证码不正确'],
+    ['PHONE_CODE_EMPTY', '请输入验证码'],
+    ['PHONE_CODE_EXPIRED', '验证码已过期，请重新发送'],
+    ['AUTH_RESTART', '验证码会话已失效，请重新发送验证码'],
+    ['PASSWORD_HASH_INVALID', '两步验证密码不正确'],
+    ['SESSION_PASSWORD_NEEDED', '该账号已开启两步验证，请输入两步验证密码'],
+    ['AUTH_USER_CANCEL', '登录已取消'],
+  ];
+  for (const [key, message] of map) {
+    if (raw.includes(key)) return jsonError(message, 400, 'TG_LOGIN_ERROR');
+  }
+  if (raw.includes('FLOOD')) return jsonError('操作过于频繁，请稍后再试', 429, 'TG_FLOOD');
+  return jsonError('Telegram 登录失败：' + raw.replace(/^.*?: /, ''), 400, 'TG_LOGIN_ERROR');
+}
+
+async function cancelTelegramLogin(owner) {
+  const pending = telegramLoginPending.get(owner);
+  telegramLoginPending.delete(owner);
+  if (pending && pending.client) {
+    try { await pending.client.disconnect(); } catch (e) {}
+  }
+}
+
+async function finishTelegramLogin(pending) {
+  const saved = String((pending.client.session && pending.client.session.save()) || '');
+  if (!saved) throw new Error('无法保存 Telegram 登录会话');
+  saveTelegramAccount(pending.owner, pending.apiId, pending.apiHash, saved);
+  const oldClient = telegramClients.get(pending.owner);
+  if (oldClient && oldClient !== pending.client) {
+    try { await oldClient.disconnect(); } catch (e) {}
+  }
+  telegramClients.set(pending.owner, pending.client);
+  telegramLoginPending.delete(pending.owner);
+}
+
+async function startTelegramLogin(body, owner) {
+  if (importing && job.owner === owner) throw jsonError('Telegram 任务进行中，请稍后再登录', 409, 'TG_BUSY');
+  const cfg = loginConfig(owner);
+  const apiId = Number(body.apiId || cfg.apiId);
+  const apiHash = String(body.apiHash || cfg.apiHash || '').trim();
+  const phoneNumber = String(body.phoneNumber || '').replace(/[\s-]+/g, '').trim();
+  if (!Number.isInteger(apiId) || apiId <= 0) throw jsonError('请填写 Telegram API ID', 400, 'TG_LOGIN_INPUT');
+  if (!apiHash) throw jsonError('请填写 Telegram API Hash', 400, 'TG_LOGIN_INPUT');
+  if (!/^\+?[0-9]{6,20}$/.test(phoneNumber)) {
+    throw jsonError('请填写正确的手机号（包含国际区号，例如 +86...）', 400, 'TG_LOGIN_INPUT');
+  }
+  let tg;
+  try { tg = require('teleproto'); }
+  catch (e) { throw jsonError('Telegram 依赖未安装，请在 translate-helper 目录运行 npm install', 500, 'TG_DEPENDENCY'); }
+  await cancelTelegramLogin(owner);
+  const { TelegramClient } = tg;
+  const { StringSession } = require('teleproto/sessions');
+  const pendingClient = new TelegramClient(new StringSession(''), apiId, apiHash, {
+    connectionRetries: 5,
+    proxy: proxyOptions(),
+  });
+  try {
+    await pendingClient.connect();
+    const sent = await pendingClient.sendCode({ apiId, apiHash }, phoneNumber);
+    if (!sent || !sent.phoneCodeHash) throw new Error('验证码发送失败，请稍后重试');
+    if (sent.emailRequired || sent.emailCodeSent) {
+      throw new Error('该账号要求先完成邮箱验证，请暂时在服务器运行 node telegram-login.js 登录');
+    }
+    telegramLoginPending.set(owner, {
+      owner: owner, client: pendingClient, apiId, apiHash, phoneNumber,
+      phoneCodeHash: sent.phoneCodeHash, stage: 'code', createdAt: Date.now(),
+    });
+    saveTelegramConfig(owner, apiId, apiHash);
+    return { ok: true, stage: 'code', via: sent.isCodeViaApp ? 'Telegram App' : '短信' };
+  } catch (err) {
+    try { await pendingClient.disconnect(); } catch (e) {}
+    throw telegramLoginError(err);
+  }
+}
+
+async function verifyTelegramLogin(body, owner) {
+  const pending = telegramLoginPending.get(owner);
+  if (!pending) throw jsonError('登录会话已过期，请重新发送验证码', 409, 'TG_LOGIN_EXPIRED');
+  if (Date.now() - pending.createdAt > 15 * 60 * 1000) {
+    await cancelTelegramLogin(owner);
+    throw jsonError('登录会话已过期，请重新发送验证码', 409, 'TG_LOGIN_EXPIRED');
+  }
+  if (pending.stage === 'code') {
+    const code = String(body.code || '').replace(/\s+/g, '');
+    if (!code) throw jsonError('请输入 Telegram 验证码', 400, 'TG_LOGIN_CODE_REQUIRED');
+    let Api;
+    try { Api = require('teleproto').Api; } catch (e) { throw jsonError('Telegram 依赖未安装', 500, 'TG_DEPENDENCY'); }
+    try {
+      await pending.client.invoke(new Api.auth.SignIn({
+        phoneNumber: pending.phoneNumber,
+        phoneCodeHash: pending.phoneCodeHash,
+        phoneCode: code,
+      }));
+      await finishTelegramLogin(pending);
+      return { ok: true, loggedIn: true };
+    } catch (err) {
+      const raw = String((err && (err.errorMessage || err.message)) || '');
+      if (raw.includes('SESSION_PASSWORD_NEEDED')) {
+        pending.stage = 'password';
+      } else {
+        if (raw.includes('PHONE_CODE_EXPIRED') || raw.includes('AUTH_RESTART')) await cancelTelegramLogin(owner);
+        throw telegramLoginError(err);
+      }
+    }
+  }
+  if (pending.stage === 'password') {
+    const password = String(body.password || '');
+    if (!password) throw jsonError('该账号已开启两步验证，请输入两步验证密码', 400, 'TG_LOGIN_PASSWORD_REQUIRED');
+    try {
+      await pending.client.signInWithPassword({ apiId: pending.apiId, apiHash: pending.apiHash }, {
+        password: async () => password,
+        onError: async (err) => { throw err; },
+      });
+      await finishTelegramLogin(pending);
+      return { ok: true, loggedIn: true };
+    } catch (err) {
+      throw telegramLoginError(err);
+    }
+  }
+  throw jsonError('登录会话状态异常，请重新开始', 409, 'TG_LOGIN_STATE');
 }
 
 function parseTelegramLink(raw) {
@@ -356,7 +532,7 @@ function extractTelegramLinks(message) {
 }
 
 async function scanSavedLinks(onProgress, owner) {
-  const tgClient = await getClient();
+  const tgClient = await getClient(owner);
   const entries = [];
   const seen = new Set();
   const done = new Set(db.prepare("SELECT source_url FROM tg_books WHERE status = 'done' AND owner = ?").all(owner).map(function(r) { return String(r.source_url || ''); }));
@@ -402,7 +578,7 @@ async function downloadOneLink(rawUrl, progress, meta) {
       if (existing.cover_file) { try { fs.rmSync(existing.cover_file, { force: true }); } catch (e) {} }
       db.prepare('DELETE FROM tg_books WHERE id = ?').run(existing.id);
     }
-    const tgClient = await getClient();
+    const tgClient = await getClient(owner);
     if (progress) progress({ message: '读取帖子…' });
     const post = await fetchPostMedia(tgClient, parsed);
     const title = (captionOf(post.anchor) || captionOf(post.media[0]) || ('Telegram ' + (parsed.username || parsed.chatId) + ' #' + parsed.messageId)).replace(/\s+/g, ' ').slice(0, 500);
@@ -455,7 +631,7 @@ function startBatch(urls, scanMode, owner) {
     page: 0, total: urls.length, pagesTotal: 0, processed: 0, downloaded: 0,
     skipped: 0, failed: 0,
     message: scanMode ? '扫描已保存的消息…' : '连接 Telegram…',
-    error: '', startedAt: Date.now(), finishedAt: 0,
+    error: '', startedAt: Date.now(), finishedAt: 0, owner: owner,
   };
   (async function() {
     try {
@@ -515,6 +691,19 @@ function runImport(rawUrl, owner) {
   return startBatch([rawUrl], false, owner);
 }
 
+function idleTelegramJob() {
+  return { state: 'idle', mode: '', url: '', title: '', page: 0, total: 0, pagesTotal: 0, processed: 0, downloaded: 0, skipped: 0, failed: 0, message: '', error: '', startedAt: 0, finishedAt: 0 };
+}
+function telegramJobFor(owner) {
+  if (!job || !job.owner || job.owner === owner) return job;
+  if (importing) {
+    return Object.assign(idleTelegramJob(), {
+      state: 'running', message: '另一个账号正在执行 Telegram 任务，请稍候…', startedAt: job.startedAt,
+    });
+  }
+  return idleTelegramJob();
+}
+
 function readBody(req) {
   return new Promise(function(resolve, reject) {
     let body = '';
@@ -553,20 +742,28 @@ async function handle(req, res, url) {
     const ctx = requestContext(req);
     if (req.method === 'GET' && p === '/api/telegram/books') return sendJson(res, 200, { books: listBooks(ctx.owner) });
     if (req.method === 'GET' && p === '/api/telegram/status') {
-      if (!ctx.admin) {
-        return sendJson(res, 200, {
-          loggedIn: false, importing: false,
-          job: { state: 'idle', mode: '', url: '', title: '', page: 0, total: 0, message: '', error: '' },
-          root: '', coverRoot: '', hint: '',
-        });
-      }
+      const loggedIn = loginReady(ctx.owner);
+      const cfg = loginConfig(ctx.owner);
+      const pending = telegramLoginPending.get(ctx.owner);
       return sendJson(res, 200, {
-        loggedIn: loginReady(), importing: importing, job: job, root: root, coverRoot: coverRoot,
-        hint: loginReady() ? '' : '在 translate-helper 目录运行 node telegram-login.js',
+        loggedIn, importing: importing, job: telegramJobFor(ctx.owner),
+        root: ctx.admin ? root : '', coverRoot: ctx.admin ? coverRoot : '',
+        hint: loggedIn ? '' : '请在页面填写 Telegram API ID / API Hash 并完成手机号验证',
+        loginStage: pending ? pending.stage : '',
+        hasApiConfig: !!(cfg.apiId && cfg.apiHash),
       });
     }
+    if (req.method === 'POST' && p === '/api/telegram/login/start') {
+      return sendJson(res, 200, await startTelegramLogin(await readBody(req), ctx.owner));
+    }
+    if (req.method === 'POST' && p === '/api/telegram/login/verify') {
+      return sendJson(res, 200, await verifyTelegramLogin(await readBody(req), ctx.owner));
+    }
+    if (req.method === 'POST' && p === '/api/telegram/login/cancel') {
+      await cancelTelegramLogin(ctx.owner);
+      return sendJson(res, 200, { ok: true });
+    }
     if (req.method === 'POST' && p === '/api/telegram/import') {
-      if (!ctx.admin) throw jsonError('仅管理员可以下载 Telegram 本子', 403, 'ADMIN_ONLY');
       if (importing) throw jsonError('已有 Telegram 下载任务进行中', 409, 'TG_BUSY');
       const body = await readBody(req);
       const link = String(body.url || '').trim();
@@ -575,7 +772,6 @@ async function handle(req, res, url) {
       return sendJson(res, 202, { ok: true, job: job });
     }
     if (req.method === 'POST' && p === '/api/telegram/scan-saved') {
-      if (!ctx.admin) throw jsonError('仅管理员可以扫描 Telegram 收藏', 403, 'ADMIN_ONLY');
       if (importing) throw jsonError('已有 Telegram 下载任务进行中', 409, 'TG_BUSY');
       startBatch([], true, ctx.owner);
       return sendJson(res, 202, { ok: true, job: job });

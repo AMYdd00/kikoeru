@@ -5,7 +5,7 @@
 > 所有翻译都在你自己的电脑上完成，不上传音声、字幕或文本到在线翻译服务。
 
 - 仓库：<https://github.com/AMYdd00/kikoeru>
-- 前端静态资源版本：`v206`（发布时同步更新 `dist-new/app-version.json` 的 `version`；需要提前显示更新中时把 `updating.json` 的 `updating` 设为 `true`，完成后设回 `false`）
+- 前端静态资源版本：`v207`（发布时同步更新 `dist-new/app-version.json` 的 `version`；需要提前显示更新中时把 `updating.json` 的 `updating` 设为 `true`，完成后设回 `false`）
 - 许可证：GPL-3.0
 
 ---
@@ -697,7 +697,8 @@ helper 会：
 
 1. 打开 <https://my.telegram.org/>，进入 **API development tools**；
 2. 创建应用，记下 `api_id` 和 `api_hash`；
-3. 在 `translate-helper` 目录执行：
+3. 也可以直接在网页登录：打开「TG 本子」，页面会显示「登录 Telegram 账号」卡片，填写 API ID、API Hash 和手机号，点击「发送验证码」，再输入 Telegram 验证码（如开启两步验证则同时输入密码）即可；
+4. 如果网页登录要求邮箱验证，或更习惯命令行，可在 `translate-helper` 目录执行：
 
 ```powershell
 cd D:\Kikoeru\translate-helper
@@ -705,17 +706,16 @@ npm install
 node telegram-login.js
 ```
 
-4. 按提示输入 API ID、API Hash、手机号、Telegram 验证码，以及两步验证密码（如果开启）；
-5. 登录成功后刷新「TG 本子」页面。
+5. 按提示输入 API ID、API Hash、手机号、Telegram 验证码，以及两步验证密码（如果开启）；
+6. 登录成功后刷新「TG 本子」页面，点击「扫描收藏」同步 TG 本子。
 
-登录信息只保存在本机：
+每个 Kikoeru 账号都有自己独立的 Telegram 登录；登录信息和书库只保存在本机：
 
 ```text
-translate-helper/telegram-config.json
-translate-helper/telegram-session.txt
+sqlite/telegram-books.sqlite3（tg_accounts 表，按账号隔离）
 ```
 
-不会写入 GitHub。下载后的本体默认放在：
+为兼容旧版，`admin` 账号仍可继续使用 `translate-helper/telegram-config.json` / `telegram-session.txt`。这些文件都不会写入 GitHub。下载后的本体默认放在：
 
 ```text
 D:\Kikoeru\sqlite\telegram-books\<本子ID>\
@@ -743,7 +743,7 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - 暂不支持 `t.me/+邀请码`；请先加入频道，再粘贴帖子链接；
 - 暂时只下载图片/相册，不下载 zip/PDF 文档；
 - Telegram 下载任务一次只跑一个，避免触发限流；点击「扫描收藏」不会新建多个任务，已有任务运行时再次调用会被拒绝，页面刷新/重新进入不会取消，服务器会继续执行并恢复进度；
-- 目前 TG 扫描任务在 helper 进程中运行，helper 重启或崩溃会中断当前任务；TG 扫描仅管理员账号可见；
+- 目前 TG 扫描任务在 helper 进程中运行，helper 重启或崩溃会中断当前任务；每个账号登录自己的 Telegram 并扫描自己的收藏，书库按账号隔离，同一时间只运行一个 TG 下载任务；
 - TG 收藏消息里的原始标签（语言/原作/角色/艺术家/团队/女性/男性/其他等）会索引到 `tg_link_tags`；详情页标签可点击进入 TG 标签搜索结果页；
 - TG 全局搜索会匹配标题、标签原名及其英文/日文/中文别名（别名表 `translate-helper/tag-aliases.json`，同时结合已有 nhentai 标签翻译缓存）；搜索任意一种已绑定写法都能找到对应 TG 本子；
 - 全局搜索的 nhentai 本子部分也会按同一套标签别名匹配（例如 big breasts / 大胸 / 巨乳 / ロリ 等），不再只匹配标题；
@@ -868,6 +868,7 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - 液态玻璃重构为 iOS 风格边缘折射：运行时按每个 `.liquid-glass` 实际宽高/圆角生成 SVG 位移贴图（边缘为梯度位移、中心中性透明），在 Chromium 用 `backdrop-filter` 的 `feImage` + `feDisplacementMap` 做真实透镜弯折，不再使用全屏噪声或高不透明度糊层；动态跟随尺寸变化与页面元素重绘；mini 播放器清除 `will-change:opacity` 让已播放进度条的 `backdrop-filter: blur(24px)` 真正生效，已播放填充恢复为明显模糊的蓝白毛玻璃（拖动小山峰同材质）；
 - nhentai 收藏同步状态条不再永久停留：done 提示 2.6 秒后自动消失、失败/取消 4 秒后消失；重新进入本子页只显示真正 running 的同步（后端保留的旧 done 快照不再重新显示）；
 - 录播与音声共用 mini 播放器：录播 `<video>/<audio>` 改为脱离路由 DOM 的持久播放会话，路由切换只是把它停放到隐藏容器，不重建不暂停；播放录播会暂停音声并把 mini 播放器换成录播标题/封面/进度/播放状态（带「录播」角标），点击 mini 可回到录播页继续播放，播放按钮可暂停/继续录播；开始播放音声会结束录播接管并恢复音声 mini；切回录播页时复用同一个媒体元素继续播放；Media Session 控制权随音声/录播切换重新绑定；
+- 新用户的本子/TG 空状态引导：nhentai 未配置账号时显示「填写 nhentai 账号」引导卡片，未同步时显示「同步收藏」按钮，未配置直接点同步会先打开 nhentai 设置；TG 本子页为每个账号提供网页版 Telegram 登录面板，可填 API ID / API Hash / 手机号、发送验证码、输入验证码和两步验证密码，登录成功后提示「扫描收藏」，不再需要命令行；Telegram API Hash/会话按 owner 仅保存在本机 helper 数据库；
 - 新增全屏连接状态页：前端轮询 `/api/health`、`/app-version.json`（及可选的 `/updating.json`），连续失败超过 4 秒才显示「服务器无响应」并自动重试/恢复后刷新；健康但发现服务端前端版本与当前页面不一致（或 updating 标记为 true）时显示「正在更新」，稳定后自动刷新到新版本；正常打开不会立即弹出，避免闪烁；离线状态页带「立即重试」，更新状态页带「刷新页面」；
 - 本子/TG 本子详情页封面宽度上限放大，横图自动使用更宽的 `cover-wide` 卡片样式（手机铺满内容宽度、桌面最高 620px），竖图使用更宽松的竖图宽度；标签胶囊左右内边距从 11px 减到 6px、文字居中，标签列宽从 4.8em 收到 3.6em、间距收紧，同一行能放更多标签、减少竖向占用；
 - 「我的收藏」「我的本子」「TG 本子」顶部统一成同宽同高的液态玻璃卡片（同一套页面内边距、字体、数量字号和卡片高度；本子的同步/设置按钮与数量并排放在卡片右侧）；我的收藏音声改成主页同款瀑布流 work-card，不再使用横排收藏卡片；
@@ -880,7 +881,7 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - 侧边菜单主入口保留在顶部，设置、管理后台、全面汉化、加载网速、主题和列数/标签数滑动条归到下方设置区（桌面端靠底部，小屏不溢出）；菜单项高度已压紧；「退出登录」移到了「设置」页面底部的「账号」分组；
 - 侧边菜单文字整体加大；列数/标签数不再单独占一行标题，平时在右侧显示「列数」「标签数」，拖动调节时才显示对应数字；松手/取消触摸/键盘结束/失焦后都会恢复文字，并带淡出淡入过渡；
 - 每个账号有独立的 nhentai API Key / User Token / autoDownload 设置；仓库目录、代理和 API 地址仍由管理员统一配置；
-- Telegram 登录仍是管理员单例：只有 `administrator` 可以导入/扫描 Telegram 本子；
+- 每个账号可以独立登录自己的 Telegram 账号、扫描收藏和导入帖子，TG 登录会话与书库均按 owner 隔离；旧版 admin 登录文件自动兼容；
 - 新账号默认书库为空，填写自己的 nhentai 凭据并点击「同步收藏」后才会出现自己的本子。
 - 需要在 `docker-compose.yml` 的 kikoeru 服务设置与 helper `config.json` 相同的 `HELPER_PROXY_SECRET` / `helperProxySecret`。
 - 本子 API 已拆分为独立的 `books-service.js`（默认 28902），watchdog 同时守护 `server.js`（28900）和 books-service；Kikoeru 的 `/api/helper-books` 通过 `HELPER_BOOKS_PORT` 指向 28902，因此书库更新或重启不会中断正在进行的 TG 扫描；
