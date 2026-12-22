@@ -413,6 +413,31 @@ function isTelegraphLink(raw) {
   } catch (e) { return false; }
 }
 
+function telegraphLinkKey(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (!/^(?:www\.)?telegra\.ph$/i.test(u.hostname)) return String(raw || '').trim();
+    let slug = u.pathname.split('/').filter(Boolean).pop() || '';
+    try { slug = decodeURIComponent(slug); } catch (e) {}
+    slug = slug.normalize('NFC').toLowerCase();
+    // Telegraph adds its own -MM-DD or -MM-DD-N suffix (sometimes after Page-1)
+    // to the same post title. Ignore it plus query/hash so reposts and
+    // different saved-message variants resolve to the same book key.
+    slug = slug.replace(/[-_ ]*(?:page[-_ ]?1[-_ ]*)?(?:\d{2}[-_]\d{2}(?:[-_]\d{1,3})?)$/i, '').replace(/[-_]+$/g, '');
+    return slug || u.pathname;
+  } catch (e) { return String(raw || '').trim(); }
+}
+
+function normalizedTelegramTitle(title) {
+  return String(title || '')
+    .normalize('NFC')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .replace(/\s*[-–—]\s*page\s*\d+\s*$/i, '')
+    .trim();
+}
+
 function extractTelegraphLinks(message) {
   const found = [];
   const seen = new Set();
@@ -491,9 +516,17 @@ async function downloadTelegraphBook(rawUrl, progress, meta) {
   let rowId = null;
   const owner = String((meta && meta.owner) || 'admin');
   try {
-    const existing = db.prepare('SELECT id, status, dir, cover_file FROM tg_books WHERE source_url = ? AND owner = ?').get(String(rawUrl).trim(), owner);
+    const rawTrim = String(rawUrl).trim();
+    const existing = db.prepare('SELECT id, status, dir, cover_file FROM tg_books WHERE source_url = ? AND owner = ?').get(rawTrim, owner);
     if (existing) {
       if (existing.status === 'done') throw jsonError('这个 Telegraph 链接已经下载过', 409, 'TG_DUPLICATE');
+    }
+    const linkKey = telegraphLinkKey(rawTrim);
+    const sameLinkDone = db.prepare("SELECT id, source_url FROM tg_books WHERE owner = ? AND status = 'done'").all(owner).some(function(row) {
+      return telegraphLinkKey(row.source_url) === linkKey;
+    });
+    if (sameLinkDone) throw jsonError('这个 Telegraph 链接已经下载过', 409, 'TG_DUPLICATE');
+    if (existing) {
       if (existing.dir) { try { fs.rmSync(existing.dir, { recursive: true, force: true }); } catch (e) {} }
       if (existing.cover_file) { try { fs.rmSync(existing.cover_file, { force: true }); } catch (e) {} }
       db.prepare('DELETE FROM tg_books WHERE id = ?').run(existing.id);
@@ -501,12 +534,19 @@ async function downloadTelegraphBook(rawUrl, progress, meta) {
     if (progress) progress({ message: '读取 Telegraph 预览…' });
     const data = await fetchTelegraphBook(rawUrl);
     const title = data.title.slice(0, 500);
+    const titleKey = normalizedTelegramTitle(title);
+    if (titleKey && title !== 'Telegraph 本子') {
+      const sameTitleDone = db.prepare("SELECT id, title FROM tg_books WHERE owner = ? AND status = 'done'").all(owner).some(function(row) {
+        return normalizedTelegramTitle(row.title) === titleKey;
+      });
+      if (sameTitleDone) throw jsonError('已存在同名 TG 本子，已跳过重复下载', 409, 'TG_DUPLICATE_TITLE');
+    }
     if (progress) progress({ title: title, pagesTotal: data.images.length, total: data.images.length });
     const now = Date.now();
     const sourceDate = Number(meta && meta.sourceDate) || 0;
     const sourceMessageId = Number(meta && meta.sourceMessageId) || 0;
     const info = db.prepare(`INSERT INTO tg_books (source_url, owner, username, chat_id, message_id, title, caption, page_count, dir, status, created_at, updated_at, source_date)
-      VALUES (?, ?, 'telegraph', '', ?, ?, '', 0, '', 'downloading', ?, ?, ?)`).run(String(rawUrl).trim(), owner, sourceMessageId, title, now, now, sourceDate);
+      VALUES (?, ?, 'telegraph', '', ?, ?, '', 0, '', 'downloading', ?, ?, ?)`).run(rawTrim, owner, sourceMessageId, title, now, now, sourceDate);
     rowId = Number(info.lastInsertRowid);
     const bookDir = path.join(root, String(rowId));
     fs.mkdirSync(bookDir, { recursive: true });
@@ -570,7 +610,11 @@ async function scanSavedLinks(onProgress, owner) {
   const tgClient = await getClient(owner);
   const entries = [];
   const seen = new Set();
-  const done = new Set(db.prepare("SELECT source_url FROM tg_books WHERE status = 'done' AND owner = ?").all(owner).map(function(r) { return String(r.source_url || ''); }));
+  const seenKeys = new Set();
+  const existingRows = db.prepare('SELECT source_url, status FROM tg_books WHERE owner = ?').all(owner);
+  const existingStatus = new Map(existingRows.map(function(r) { return [String(r.source_url || '').trim(), r.status]; }));
+  const done = new Set(existingRows.filter(function(r) { return r.status === 'done'; }).map(function(r) { return String(r.source_url || '').trim(); }));
+  const doneKeys = new Set(existingRows.filter(function(r) { return r.status === 'done'; }).map(function(r) { return telegraphLinkKey(r.source_url); }).filter(Boolean));
   let offsetId = 0;
   let read = 0;
   while (read < 5000) {
@@ -587,8 +631,11 @@ async function scanSavedLinks(onProgress, owner) {
       for (const link of extractTelegraphLinks(message)) {
         if (tagIndex) tagIndex.ensureIndexed(link, messageTags);
         if (done.has(link) || seen.has(link)) continue;
+        const linkKey = telegraphLinkKey(link);
+        if (seenKeys.has(linkKey) || doneKeys.has(linkKey)) continue;
         seen.add(link);
-        entries.push({ url: link, sourceDate: sourceDate, sourceMessageId: sourceMessageId, owner: owner });
+        if (linkKey) seenKeys.add(linkKey);
+        entries.push({ url: link, sourceDate: sourceDate, sourceMessageId: sourceMessageId, owner: owner, existingStatus: existingStatus.get(link) || '' });
       }
     }
     read += messages.length;
@@ -654,7 +701,7 @@ function isExpectedScanSkip(err) {
   if (!err) return false;
   const code = String(err.code || '');
   const message = String(err.message || '');
-  if (code === 'TG_DUPLICATE') return true;
+  if (code === 'TG_DUPLICATE' || code === 'TG_DUPLICATE_TITLE') return true;
   if (['TG_NO_IMAGES', 'TG_MESSAGE_NOT_FOUND', 'TG_BAD_LINK', 'TG_INVITE', 'TG_TELEGRAPH_NO_IMAGES'].includes(code)) return true;
   return /No user has|username is not valid|USERNAME_NOT_OCCUPIED|USERNAME_INVALID|CHANNEL_PRIVATE|CHAT_ADMIN_REQUIRED|PEER_ID_INVALID|message not found/i.test(message);
 }
@@ -675,9 +722,13 @@ function startBatch(urls, scanMode, owner) {
       });
       if (scanMode) {
         links = await scanSavedLinks(function(read, found) {
-          job.message = '扫描收藏：已读 ' + read + ' 条，发现 ' + found + ' 个 Telegraph 预览链接…';
+          job.message = '扫描收藏：已读 ' + read + ' 条，待处理 ' + found + ' 个链接…';
         }, owner);
         job.total = links.length;
+        const retryCount = links.filter(function(item) { return !!item.existingStatus; }).length;
+        if (links.length) {
+          job.message = '扫描完成：待处理 ' + links.length + ' 个（新链接 ' + (links.length - retryCount) + ' 个' + (retryCount ? '，上次失败/未完成 ' + retryCount + ' 个' : '') + '）';
+        }
       }
       if (!links.length) {
         job.state = 'done';
