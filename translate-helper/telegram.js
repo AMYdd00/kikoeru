@@ -7,6 +7,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
 const { DatabaseSync } = require('node:sqlite');
@@ -38,6 +39,7 @@ db.exec(`
     title TEXT,
     caption TEXT,
     page_count INTEGER DEFAULT 0,
+    content_hash TEXT DEFAULT '',
     cover_file TEXT,
     dir TEXT,
     status TEXT DEFAULT 'downloading',
@@ -63,6 +65,9 @@ db.exec(`
   }
   if (!columns.some(function(c) { return c.name === 'owner'; })) {
     db.exec("ALTER TABLE tg_books ADD COLUMN owner TEXT NOT NULL DEFAULT 'admin'");
+  }
+  if (!columns.some(function(c) { return c.name === 'content_hash'; })) {
+    db.exec("ALTER TABLE tg_books ADD COLUMN content_hash TEXT DEFAULT ''");
   }
 }
 
@@ -192,7 +197,7 @@ function telegramLoginError(err) {
 
 function telegramNetworkHint(raw) {
   const text = String(raw || '');
-  if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|network|timed? out|timeout/i.test(text)) {
+  if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|network|timed? out|timeout|curl: \((?:6|7)\)|Could not resolve host/i.test(text)) {
     return '网络连接失败：无法连接 Telegram，请检查服务器网络，或 translate-helper/config.json 中的代理设置';
   }
   if (/AUTH_KEY_UNREGISTERED|SESSION_REVOKED|AUTH_KEY_DUPLICATED|USER_DEACTIVATED/i.test(text)) {
@@ -216,6 +221,10 @@ function telegramNetworkHint(raw) {
 function telegramImportError(err) {
   if (err && err.code && String(err.code).indexOf('TG_') === 0) return err;
   const raw = String((err && (err.errorMessage || err.message)) || '未知错误');
+  const httpStatus = raw.match(/returned error:\s*(\d{3})/i) || raw.match(/\bHTTP\s+(\d{3})\b/i);
+  if (httpStatus) {
+    return jsonError('无法读取源链接（HTTP ' + httpStatus[1] + '），链接可能已失效；本地已下载的本子不会受影响', 400, 'TG_SOURCE_UNAVAILABLE');
+  }
   const hint = telegramNetworkHint(raw);
   if (hint) return jsonError(hint, 400, 'TG_FETCH_ERROR');
   const clean = raw.replace(/^.*?: /, '');
@@ -420,22 +429,48 @@ function telegraphLinkKey(raw) {
     let slug = u.pathname.split('/').filter(Boolean).pop() || '';
     try { slug = decodeURIComponent(slug); } catch (e) {}
     slug = slug.normalize('NFC').toLowerCase();
-    // Telegraph adds its own -MM-DD or -MM-DD-N suffix (sometimes after Page-1)
-    // to the same post title. Ignore it plus query/hash so reposts and
-    // different saved-message variants resolve to the same book key.
-    slug = slug.replace(/[-_ ]*(?:page[-_ ]?1[-_ ]*)?(?:\d{2}[-_]\d{2}(?:[-_]\d{1,3})?)$/i, '').replace(/[-_]+$/g, '');
+    // Only unify URL spelling variants of the same Telegraph page. Do not strip
+    // the date/Page suffix here: a later post with the same base title may be
+    // an author's updated artwork rather than a duplicate repost.
     return slug || u.pathname;
   } catch (e) { return String(raw || '').trim(); }
 }
 
-function normalizedTelegramTitle(title) {
-  return String(title || '')
-    .normalize('NFC')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase()
-    .replace(/\s*[-–—]\s*page\s*\d+\s*$/i, '')
-    .trim();
+function telegraphContentHash(dir) {
+  if (!dir || !fs.existsSync(dir)) return '';
+  const names = fs.readdirSync(dir).filter(function(name) {
+    return /^(\d+)\.(?:jpe?g|png|webp|gif)$/i.test(name);
+  }).sort();
+  if (!names.length) return '';
+  const hash = crypto.createHash('sha256');
+  try {
+    for (const name of names) {
+      const buf = fs.readFileSync(path.join(dir, name));
+      hash.update(name.slice(0, name.lastIndexOf('.')));
+      hash.update('\0');
+      hash.update(buf);
+      hash.update('\0');
+    }
+  } catch (e) { return ''; }
+  return hash.digest('hex');
+}
+
+function storedTelegramContentHash(row) {
+  if (!row) return '';
+  const saved = String(row.content_hash || '').trim();
+  if (saved) return saved;
+  const hash = telegraphContentHash(row.dir);
+  if (hash && row.id) {
+    try { db.prepare('UPDATE tg_books SET content_hash = ? WHERE id = ?').run(hash, row.id); } catch (e) {}
+  }
+  return hash;
+}
+
+function hasDuplicateTelegramContent(owner, pageCount, contentHash, excludeId) {
+  if (!contentHash) return false;
+  const peers = db.prepare("SELECT id, content_hash, dir FROM tg_books WHERE owner = ? AND status = 'done' AND page_count = ? AND id <> ?")
+    .all(owner, pageCount, Number(excludeId) || 0);
+  return peers.some(function(peer) { return storedTelegramContentHash(peer) === contentHash; });
 }
 
 function extractTelegraphLinks(message) {
@@ -534,13 +569,6 @@ async function downloadTelegraphBook(rawUrl, progress, meta) {
     if (progress) progress({ message: '读取 Telegraph 预览…' });
     const data = await fetchTelegraphBook(rawUrl);
     const title = data.title.slice(0, 500);
-    const titleKey = normalizedTelegramTitle(title);
-    if (titleKey && title !== 'Telegraph 本子') {
-      const sameTitleDone = db.prepare("SELECT id, title FROM tg_books WHERE owner = ? AND status = 'done'").all(owner).some(function(row) {
-        return normalizedTelegramTitle(row.title) === titleKey;
-      });
-      if (sameTitleDone) throw jsonError('已存在同名 TG 本子，已跳过重复下载', 409, 'TG_DUPLICATE_TITLE');
-    }
     if (progress) progress({ title: title, pagesTotal: data.images.length, total: data.images.length });
     const now = Date.now();
     const sourceDate = Number(meta && meta.sourceDate) || 0;
@@ -558,11 +586,19 @@ async function downloadTelegraphBook(rawUrl, progress, meta) {
     }
     const files = fs.readdirSync(bookDir).filter(function(n) { return /^(\d+)\.(?:jpe?g|png|webp|gif)$/i.test(n); }).sort();
     if (!files.length) throw jsonError('没有下载到图片', 500, 'TG_NO_IMAGES');
+    const contentHash = telegraphContentHash(bookDir);
+    if (hasDuplicateTelegramContent(owner, files.length, contentHash, rowId)) {
+      const discardedId = rowId;
+      rowId = null;
+      try { fs.rmSync(bookDir, { recursive: true, force: true }); } catch (e) {}
+      try { db.prepare('DELETE FROM tg_books WHERE id = ?').run(discardedId); } catch (e) {}
+      throw jsonError('图片内容与已有 TG 本子完全相同，已跳过转载重复', 409, 'TG_DUPLICATE_CONTENT');
+    }
     const coverSource = path.join(bookDir, files[0]);
     const coverTarget = path.join(coverRoot, String(rowId) + path.extname(coverSource).toLowerCase());
     fs.copyFileSync(coverSource, coverTarget);
-    db.prepare('UPDATE tg_books SET page_count = ?, cover_file = ?, status = ?, error = NULL, updated_at = ? WHERE id = ?')
-      .run(files.length, coverTarget, 'done', Date.now(), rowId);
+    db.prepare('UPDATE tg_books SET page_count = ?, cover_file = ?, status = ?, error = NULL, content_hash = ?, updated_at = ? WHERE id = ?')
+      .run(files.length, coverTarget, 'done', contentHash, Date.now(), rowId);
     return { id: rowId, title: title, count: files.length };
   } catch (err) {
     const friendly = telegramImportError(err);
@@ -683,11 +719,19 @@ async function downloadOneLink(rawUrl, progress, meta) {
     }
     const files = fs.readdirSync(bookDir).filter(function(n) { return /^(\d+)\.(?:jpe?g|png|webp|gif)$/i.test(n); }).sort();
     if (!files.length) throw jsonError('没有下载到图片', 500, 'TG_NO_IMAGES');
+    const contentHash = telegraphContentHash(bookDir);
+    if (hasDuplicateTelegramContent(owner, files.length, contentHash, rowId)) {
+      const discardedId = rowId;
+      rowId = null;
+      try { fs.rmSync(bookDir, { recursive: true, force: true }); } catch (e) {}
+      try { db.prepare('DELETE FROM tg_books WHERE id = ?').run(discardedId); } catch (e) {}
+      throw jsonError('图片内容与已有 TG 本子完全相同，已跳过转载重复', 409, 'TG_DUPLICATE_CONTENT');
+    }
     const coverSource = path.join(bookDir, files[0]);
     const coverTarget = path.join(coverRoot, String(rowId) + path.extname(coverSource).toLowerCase());
     fs.copyFileSync(coverSource, coverTarget);
-    db.prepare('UPDATE tg_books SET page_count = ?, cover_file = ?, status = ?, error = NULL, updated_at = ? WHERE id = ?')
-      .run(files.length, coverTarget, 'done', Date.now(), rowId);
+    db.prepare('UPDATE tg_books SET page_count = ?, cover_file = ?, status = ?, error = NULL, content_hash = ?, updated_at = ? WHERE id = ?')
+      .run(files.length, coverTarget, 'done', contentHash, Date.now(), rowId);
     return { id: rowId, title: title, count: files.length };
   } catch (err) {
     if (rowId) {
@@ -701,7 +745,7 @@ function isExpectedScanSkip(err) {
   if (!err) return false;
   const code = String(err.code || '');
   const message = String(err.message || '');
-  if (code === 'TG_DUPLICATE' || code === 'TG_DUPLICATE_TITLE') return true;
+  if (code === 'TG_DUPLICATE' || code === 'TG_DUPLICATE_CONTENT') return true;
   if (['TG_NO_IMAGES', 'TG_MESSAGE_NOT_FOUND', 'TG_BAD_LINK', 'TG_INVITE', 'TG_TELEGRAPH_NO_IMAGES'].includes(code)) return true;
   return /No user has|username is not valid|USERNAME_NOT_OCCUPIED|USERNAME_INVALID|CHANNEL_PRIVATE|CHAT_ADMIN_REQUIRED|PEER_ID_INVALID|message not found/i.test(message);
 }
