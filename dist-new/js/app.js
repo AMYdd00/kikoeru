@@ -4874,13 +4874,17 @@ var seekOpts = [5,10,15,30,60];
       if (pagesTotal > 0) overall += (overall ? ' · ' : '') + '当前 ' + currentPage + '/' + pagesTotal + ' 页';
       bar.textContent = (overall ? overall + ' · ' : '') + (job.message || '正在下载…');
     } else {
-      bar.textContent = '下载失败：' + (job.error || job.message || '未知错误');
+      bar.textContent = job.error ? '下载失败：' + job.error : (job.message || '同步失败：未知错误');
     }
   }
 
   function telegramUpdateImportVisibility(loggedIn) {
-    var row = document.getElementById('tgImportRow');
-    if (row) row.classList.toggle('hidden', !loggedIn);
+    var scanBtn = document.getElementById('tgScanBtn');
+    if (scanBtn) scanBtn.classList.toggle('hidden', !loggedIn);
+    var input = document.getElementById('tgLinkInput');
+    if (input) input.placeholder = loggedIn
+      ? '粘贴 t.me 频道帖子链接或 telegra.ph 链接'
+      : '先登录 Telegram，再粘贴 t.me / telegra.ph 链接';
   }
 
   function telegramReadLoginDraft() {
@@ -5074,22 +5078,42 @@ var seekOpts = [5,10,15,30,60];
         loadTelegramBooks();
         if (tgLastState === 'running') toast('Telegram 任务完成');
       }
+      else if (state === 'error' && tgLastState !== 'error') {
+        toast((status.job && (status.job.error || status.job.message)) || 'Telegram 任务失败', 'error');
+      }
       tgLastState = state;
     }).catch(function() { tgPollTimer = setTimeout(telegramPoll, 1500); });
   }
 
   self.telegramImport = function() {
+    if (!tgStatusData || !tgStatusData.loggedIn) {
+      tgLoginNotice = '请先登录 Telegram 账号，再粘贴链接添加本子';
+      renderTelegramOnboarding();
+      var loginHost = document.getElementById('tgOnboarding');
+      if (loginHost) { try { loginHost.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {} }
+      toast(tgLoginNotice, 'error');
+      return;
+    }
     var input = document.getElementById('tgLinkInput');
     var btn = document.getElementById('tgImportBtn');
     var link = input ? input.value.trim() : '';
     if (!link) { toast('请粘贴 Telegram 帖子链接', 'error'); return; }
-    if (btn) btn.disabled = true;
-    telegramApi('/import', { method: 'POST', body: { url: link } }).then(function() {
-      if (btn) btn.disabled = false;
+    if (btn) { btn.disabled = true; btn.textContent = '读取中…'; }
+    telegramApi('/import', { method: 'POST', body: { url: link } }).then(function(data) {
+      if (btn) { btn.disabled = false; btn.textContent = '添加本子'; }
+      if (input) input.value = '';
       tgLastState = 'running';
+      var job = data && data.job ? data.job : { state: 'running', message: '连接 Telegram…' };
+      renderTelegramStatus({ loggedIn: true, importing: true, job: job });
+      if (tgStatusData) {
+        tgStatusData.loggedIn = true;
+        tgStatusData.importing = true;
+        tgStatusData.job = job;
+      }
+      renderTelegramOnboarding();
       telegramPoll();
     }).catch(function(err) {
-      if (btn) btn.disabled = false;
+      if (btn) { btn.disabled = false; btn.textContent = '添加本子'; }
       toast(err.message || '下载失败', 'error');
     });
   };
@@ -5127,8 +5151,8 @@ var seekOpts = [5,10,15,30,60];
       '<div class="collection-total"><strong id="tgCount">—</strong><span>本子</span></div>' +
       '</section>' +
       '<div id="tgOnboarding" class="hidden"></div>' +
-      '<div id="tgImportRow" class="tg-import-row hidden"><input id="tgLinkInput" type="text" placeholder="粘贴 t.me 或 telegra.ph 链接"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">下载</button>' +
-      '<button id="tgScanBtn" class="tg-scan-btn" onclick="window.app.telegramScanSaved()">扫描收藏</button></div>' +
+      '<div id="tgImportRow" class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="先登录 Telegram，再粘贴 t.me / telegra.ph 链接"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">添加本子</button>' +
+      '<button id="tgScanBtn" class="tg-scan-btn hidden" onclick="window.app.telegramScanSaved()">扫描收藏</button></div>' +
       '<div id="tgHint" class="books-hint"></div>' +
       '<div id="tgStatus" class="books-sync-bar"></div>' +
       '<div id="tgProgress" class="tg-progress"><div id="tgProgressFill" class="tg-progress-fill"></div></div>' +

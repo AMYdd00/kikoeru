@@ -166,6 +166,8 @@ async function getClient(owner) {
 
 function telegramLoginError(err) {
   const raw = String((err && (err.errorMessage || err.message)) || 'Telegram 登录失败');
+  const networkHint = telegramNetworkHint(raw);
+  if (networkHint) return jsonError(networkHint, 400, 'TG_LOGIN_NETWORK');
   const map = [
     ['API_ID_INVALID', 'API ID 无效'],
     ['API_ID_PUBLISHED_FLOOD', '该 API ID 已被限制，请更换 API ID / API Hash'],
@@ -186,6 +188,38 @@ function telegramLoginError(err) {
   }
   if (raw.includes('FLOOD')) return jsonError('操作过于频繁，请稍后再试', 429, 'TG_FLOOD');
   return jsonError('Telegram 登录失败：' + raw.replace(/^.*?: /, ''), 400, 'TG_LOGIN_ERROR');
+}
+
+function telegramNetworkHint(raw) {
+  const text = String(raw || '');
+  if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|network|timed? out|timeout/i.test(text)) {
+    return '网络连接失败：无法连接 Telegram，请检查服务器网络，或 translate-helper/config.json 中的代理设置';
+  }
+  if (/AUTH_KEY_UNREGISTERED|SESSION_REVOKED|AUTH_KEY_DUPLICATED|USER_DEACTIVATED/i.test(text)) {
+    return 'Telegram 登录状态已失效，请重新登录当前账号';
+  }
+  if (/CHANNEL_PRIVATE|CHANNEL_INVALID|CHAT_WRITE_FORBIDDEN|CHAT_ADMIN_REQUIRED|USER_BANNED_IN_CHANNEL|CHANNEL_ADMIN_REQUIRED|USER_NOT_PARTICIPANT/i.test(text)) {
+    return '没有权限读取这个 Telegram 频道或帖子：请确认当前登录的账号已加入该频道，或链接是否有效';
+  }
+  if (/USERNAME_NOT_OCCUPIED|USERNAME_INVALID|No user has/i.test(text)) {
+    return '找不到这个 Telegram 频道或用户名，请检查链接';
+  }
+  if (/MESSAGE_ID_INVALID|MSG_ID_INVALID|MESSAGE_NOT_FOUND|message not found/i.test(text)) {
+    return 'Telegram 帖子编号无效，或这条消息已删除';
+  }
+  if (/FLOOD_WAIT|FLOOD_PREMIUM_WAIT|\bFLOOD\b/i.test(text)) {
+    return 'Telegram 操作过于频繁，请稍后再试';
+  }
+  return '';
+}
+
+function telegramImportError(err) {
+  if (err && err.code && String(err.code).indexOf('TG_') === 0) return err;
+  const raw = String((err && (err.errorMessage || err.message)) || '未知错误');
+  const hint = telegramNetworkHint(raw);
+  if (hint) return jsonError(hint, 400, 'TG_FETCH_ERROR');
+  const clean = raw.replace(/^.*?: /, '');
+  return jsonError('读取 Telegram 帖子失败：' + clean, 400, 'TG_FETCH_ERROR');
 }
 
 async function cancelTelegramLogin(owner) {
@@ -299,7 +333,7 @@ function parseTelegramLink(raw) {
   let u;
   try { u = new URL(String(raw || '').trim()); }
   catch (e) { throw jsonError('链接格式不正确', 400, 'TG_BAD_LINK'); }
-  if (!/^(?:t\.me|telegram\.me)$/i.test(u.hostname)) throw jsonError('只支持 t.me / telegram.me 链接', 400, 'TG_BAD_LINK');
+  if (!/^(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)$/i.test(u.hostname)) throw jsonError('只支持 t.me / telegram.me 链接', 400, 'TG_BAD_LINK');
   const parts = u.pathname.split('/').filter(Boolean);
   if (parts[0] === 's') parts.shift();
   if (parts[0] === 'c') {
@@ -491,8 +525,9 @@ async function downloadTelegraphBook(rawUrl, progress, meta) {
       .run(files.length, coverTarget, 'done', Date.now(), rowId);
     return { id: rowId, title: title, count: files.length };
   } catch (err) {
+    const friendly = telegramImportError(err);
     if (rowId) {
-      try { db.prepare('UPDATE tg_books SET status = ?, error = ?, updated_at = ? WHERE id = ?').run('error', String(err.message || err), Date.now(), rowId); } catch (e) {}
+      try { db.prepare('UPDATE tg_books SET status = ?, error = ?, updated_at = ? WHERE id = ?').run('error', String(friendly.message || err), Date.now(), rowId); } catch (e) {}
     }
     throw err;
   }
@@ -666,7 +701,7 @@ function startBatch(urls, scanMode, owner) {
           job.pagesTotal = result.count;
         } catch (err) {
           if (scanMode && isExpectedScanSkip(err)) job.skipped++;
-          else { job.failed++; job.error = String(err.message || err); }
+          else { job.failed++; job.error = telegramImportError(err).message; }
         }
         job.processed = i + 1;
       }
@@ -677,7 +712,7 @@ function startBatch(urls, scanMode, owner) {
       job.finishedAt = Date.now();
     } catch (err) {
       job.state = 'error';
-      job.error = String(err.message || err);
+      job.error = telegramImportError(err).message;
       job.message = job.error;
       job.finishedAt = Date.now();
     } finally {
