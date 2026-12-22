@@ -958,7 +958,7 @@ var allWorks = [];
     zhSubtitlePrefetchCursor = Math.max(zhSubtitlePrefetchCursor, to);
   }
 
-  var themeColorMap = { light: '#f5f5f5', dark: '#1e1e1e', oled: '#1e1e1e' };
+  var themeColorMap = { light: '#ffffff', dark: '#1e1e1e', oled: '#1e1e1e' };
   function updateThemeColor() {
     var t = document.documentElement.getAttribute('data-theme') || 'light';
     var meta = document.querySelector('meta[name="theme-color"]');
