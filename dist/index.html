@@ -21,15 +21,15 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/css/app.css?v=215">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20,100..700,0,0">
+  <link rel="stylesheet" href="/css/app.css?v=238">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,0">
 </head>
 <body>
   <svg class="liquid-glass-defs" width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;pointer-events:none">
     <defs id="liquidGlassFilterDefs"></defs>
   </svg>
   <div id="app">
-    <nav id="topbar" class="liquid-glass">
+    <nav id="topbar" class="liquid-glass" data-glass-variant="bar">
       <button id="homeBtn" class="icon-btn" onclick="window.app.navigate('/')"><span class="material-symbols-rounded">home</span></button>
       <button id="backBtn" class="icon-btn" onclick="history.back()"><span class="material-symbols-rounded">arrow_back</span></button>
       <span id="pageTitle">Kikoeru</span>
@@ -38,30 +38,60 @@
     </nav>
     <div id="searchOverlay" class="hidden">
       <div class="search-overlay-bg" onclick="window.app.toggleSearch()"></div>
-      <div class="search-overlay-bar"><span class="material-symbols-rounded">search</span><input id="globalSearchInput" placeholder="搜索..." onkeyup="if(event.key==='Enter'){window.app.toggleSearch();}"></div>
+      <div class="search-overlay-bar liquid-glass" data-glass-variant="pill"><span class="material-symbols-rounded">search</span><input id="globalSearchInput" placeholder="搜索..." onkeyup="if(event.key==='Enter'){window.app.toggleSearch();}"></div>
     </div>
     <main id="content"></main>
-    <div id="netSpeed" class="net-speed hidden" aria-live="polite">
+    <div id="netSpeed" class="net-speed hidden liquid-glass" data-glass-variant="pill" aria-live="polite">
       <span class="net-speed-spinner" aria-hidden="true"></span>
       <span id="netSpeedLabel">加载中</span>
       <span id="netSpeedValue"></span>
     </div>
-    <div id="miniPlayer" class="hidden liquid-glass" onpointerdown="window.app.miniSeekDown(event)">
-      <div id="miniProgressFill"></div>
-      <div id="miniBufferFill"></div>
-      <div id="miniBumpTime">0:00</div>
+    <div id="miniPlayer" class="hidden liquid-glass" data-glass-variant="bar" onpointerdown="window.app.miniSeekDown(event)">
+      <div id="miniBumpTime" class="mini-bump-time">0:00</div>
       <div id="miniSubtitle"></div>
       <div class="miniPlayerRow">
         <div id="miniPlayerInfo" onclick="window.app.expandPlayer()">
           <div id="miniCover"></div>
-           <div id="miniText"><span id="miniTitle" class="title-scroller"></span></div>
+          <div id="miniText"><span id="miniTitle" class="title-scroller"></span></div>
         </div>
-        <button id="miniPlay" class="icon-btn"><span class="material-symbols-rounded">play_arrow</span></button>
+        <div class="mini-controls">
+          <button id="miniPlay" class="icon-btn" aria-label="播放或暂停"><span class="material-symbols-rounded">play_arrow</span></button>
+          <button id="miniNext" class="icon-btn" onclick="event.stopPropagation();window.app.nextTrack()" aria-label="下一曲"><span class="material-symbols-rounded">fast_forward</span></button>
+        </div>
+      </div>
+      <div class="mini-progress-track" aria-hidden="true">
+        <div id="miniBufferFill"></div>
+        <div id="miniProgressFill"></div>
       </div>
     </div>
+    <nav id="bottomTabBar" class="hidden liquid-glass" data-glass-variant="bar" aria-label="主导航">
+      <div id="bottomTabPill" class="bottom-tab-pill" aria-hidden="true"></div>
+      <button type="button" class="bottom-tab" id="booksTabBtn" data-tab="books" onclick="window.app.switchBottomTab('books')">
+        <span class="material-symbols-rounded">auto_stories</span>
+        <span>本子</span>
+      </button>
+      <button type="button" class="bottom-tab" id="telegramTabBtn" data-tab="telegram" onclick="window.app.switchBottomTab('telegram')">
+        <span class="material-symbols-rounded">send</span>
+        <span>TG本子</span>
+      </button>
+      <button type="button" class="bottom-tab" id="audioTabBtn" data-tab="audio" onclick="window.app.switchBottomTab('audio')">
+        <span class="material-symbols-rounded">headphones</span>
+        <span>音声</span>
+      </button>
+      <button type="button" class="bottom-tab" id="collectionTabBtn" data-tab="collection" onclick="window.app.switchBottomTab('collection')">
+        <span class="material-symbols-rounded">bookmarks</span>
+        <span>我的收藏</span>
+      </button>
+      <button type="button" class="bottom-tab" id="recordingsTabBtn" data-tab="recordings" onclick="window.app.switchBottomTab('recordings')">
+        <span class="material-symbols-rounded">video_library</span>
+        <span>录播</span>
+      </button>
+    </nav>
+    <div id="playerBackdropScrim" aria-hidden="true"></div>
     <div id="fullPlayer" class="hidden" ontouchstart="window.app.playerViewportTouchStart(event)" ontouchmove="window.app.playerViewportTouchMove(event)" ontouchend="window.app.playerViewportTouchEnd(event)" ontouchcancel="window.app.playerViewportTouchCancel(event)" onpointerdown="window.app.playerViewportPointerDown(event)" onpointermove="window.app.playerViewportPointerMove(event)" onpointerup="window.app.playerViewportPointerUp(event)">
       <div id="playerBg"></div>
       <div id="playerBgOverlay"></div>
+      <div class="player-grabber" aria-hidden="true"></div>
       <div id="playerTopBar">
 <button id="playerCollapse" class="icon-btn" onclick="window.app.animateCollapse()"><span class="material-symbols-rounded">keyboard_arrow_down</span></button>
         <span id="playerTopTitle" class="title-scroller"></span>
@@ -98,15 +128,12 @@
     </div>
     <div id="sideMenu" class="closed">
       <div class="menu-overlay" onclick="window.app.closeMenuNow()"></div>
-      <div class="menu-panel" onmouseenter="window.app.stayMenu()">
-        <button id="collectionMenuBtn" onclick="window.app.navigate('/collection')"><span class="material-symbols-rounded">bookmarks</span> 我的收藏</button>
-        <button id="booksMenuBtn" onclick="window.app.navigate('/books')"><span class="material-symbols-rounded">auto_stories</span> 本子</button>
-        <button id="telegramMenuBtn" onclick="window.app.navigate('/telegram')"><span class="material-symbols-rounded">send</span> TG 本子</button>
-        <button id="recordingsMenuBtn" onclick="window.app.openRecordings()"><span class="material-symbols-rounded">video_library</span> 录播</button>
-        <div class="menu-spacer-bottom"></div>
-        <div class="menu-settings-group">
+      <div class="menu-panel liquid-glass" data-glass-variant="sheet" onmouseenter="window.app.stayMenu()">
+        <div class="menu-section-card">
           <button onclick="window.app.navigate('/settings')"><span class="material-symbols-rounded">tune</span> 设置</button>
           <button id="adminMenuBtn" onclick="window.app.navigate('/admin')"><span class="material-symbols-rounded">settings</span> 管理后台</button>
+        </div>
+        <div class="menu-section-card">
           <button id="fullZhMenuBtn" class="menu-feature-btn" onclick="window.app.toggleFullChinese()" aria-pressed="false">
             <span class="material-symbols-rounded">translate</span>
             <span class="menu-feature-copy"><strong>全面汉化</strong><small>实验性功能</small></span>
@@ -117,22 +144,24 @@
             <span class="menu-feature-copy"><strong>加载网速</strong><small>显示页面/本子/音频速度</small></span>
             <span class="menu-switch" aria-hidden="true"></span>
           </button>
+        </div>
+        <div class="menu-settings-group">
           <div class="theme-dock" id="themeDock"></div>
           <div id="menuColSliderWrap" class="menu-col-slider-wrap"></div>
           <div id="menuTagSliderWrap" class="menu-col-slider-wrap"></div>
         </div>
         <div id="menuAccount" class="menu-account">
           <button type="button" id="menuLogoutBtn" onclick="window.app.logout()" aria-label="退出登录" title="退出登录"><span class="material-symbols-rounded">logout</span><span class="menu-logout-text">退出登录</span></button>
-          <button type="button" id="menuUser" class="liquid-glass" aria-expanded="false" aria-label="当前账号" title="点击展开账号" onclick="window.app.toggleMenuAccount()"></button>
+          <button type="button" id="menuUser" class="liquid-glass" data-glass-variant="pill" aria-expanded="false" aria-label="当前账号" title="点击展开账号" onclick="window.app.toggleMenuAccount()"></button>
         </div>
       </div>
     </div>
-    <div id="zhLoading" class="zh-loading" role="status" aria-live="polite">
+    <div id="zhLoading" class="zh-loading liquid-glass" data-glass-variant="pill" role="status" aria-live="polite">
       <span class="zh-loading-spark" aria-hidden="true"></span>
       <span>正在汉化…</span>
     </div>
-    <div id="toast"></div>
-    <div id="translatePanel" class="translate-panel dock-bottom hidden" role="status" aria-live="polite">
+    <div id="toast" class="liquid-glass" data-glass-variant="pill"></div>
+    <div id="translatePanel" class="translate-panel dock-bottom hidden liquid-glass" data-glass-variant="sheet" role="status" aria-live="polite">
       <div class="translate-head" id="translateHead" title="按住标题栏可拖动">
         <div class="translate-title"><span class="material-symbols-rounded">translate</span><span>字幕翻译</span><span class="translate-hint">拖动</span></div>
         <div class="translate-actions">
@@ -143,7 +172,7 @@
       <div class="translate-progress"><div id="translateFill"></div></div>
       <div class="translate-meta"><span id="translatePercent">0%</span><span id="translateEta">预计剩余 --:--</span></div>
     </div>
-    <div id="translateBubble" class="translate-bubble bubble-bottom hidden" role="button" tabindex="0" title="拖动可移动位置；点击展开" aria-label="展开翻译进度">
+    <div id="translateBubble" class="translate-bubble bubble-bottom hidden liquid-glass" data-glass-variant="pill" role="button" tabindex="0" title="拖动可移动位置；点击展开" aria-label="展开翻译进度">
       <svg class="translate-ring" viewBox="0 0 48 48" aria-hidden="true">
         <circle class="translate-ring-track" cx="24" cy="24" r="20"></circle>
         <circle id="translateRingFill" class="translate-ring-fill" cx="24" cy="24" r="20"></circle>
@@ -152,7 +181,7 @@
     </div>
   </div>
   <div id="serverStatus" class="server-status" hidden role="alert" aria-live="assertive">
-    <div class="server-status-card liquid-glass">
+    <div class="server-status-card liquid-glass" data-glass-variant="sheet">
       <div class="server-status-spinner" aria-hidden="true"></div>
       <div class="server-status-kicker">KIKOERU</div>
       <h1 class="server-status-title" id="serverStatusTitle">服务器无响应</h1>
@@ -160,10 +189,10 @@
       <button type="button" class="server-status-action" id="serverStatusAction">立即重试</button>
     </div>
   </div>
-  <script src="/js/status.js?v=215"></script>
+  <script src="/js/status.js?v=238"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/2.5.0/socket.io.min.js"></script>
-  <script src="/js/api.js?v=215"></script>
-  <script src="/js/player.js?v=215"></script>
-  <script src="/js/app.js?v=215"></script>
+  <script src="/js/api.js?v=238"></script>
+  <script src="/js/player.js?v=238"></script>
+  <script src="/js/app.js?v=238"></script>
 </body>
 </html>

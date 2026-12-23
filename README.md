@@ -1,11 +1,11 @@
 # Kikoeru 自托管音声媒体库（定制版）
 
-> 一个面向 DLsite 同人音声收藏的 self-hosted 媒体库。基于 Kikoeru 后端，前端用原生 HTML/CSS/JS 重写，并加入本地模型全面汉化、Faster-Whisper 字幕翻译、任务队列、Windows 守护，以及 nhentai 收藏同步的本子图库。
+> 一个面向 DLsite 同人音声收藏的 self-hosted 媒体库。基于 Kikoeru 后端，前端用原生 HTML/CSS/JS 重写，并加入本地模型全面汉化、Faster-Whisper 字幕翻译、任务队列、Windows 守护、nhentai / Telegram 本子图库、本地录播库，以及 `asmr.one` 收藏夹同步。
 >
 > 所有翻译都在你自己的电脑上完成，不上传音声、字幕或文本到在线翻译服务。
 
 - 仓库：<https://github.com/AMYdd00/kikoeru>
-- 前端静态资源版本：`v215`（发布时同步更新 `dist-new/app-version.json` 的 `version`；需要提前显示更新中时把 `updating.json` 的 `updating` 设为 `true`，完成后设回 `false`）
+- 前端静态资源版本：`v238`（发布时同步更新 `dist/app-version.json` 与 `dist-new/app-version.json` 的 `version`；需要提前显示更新中时把 `updating.json` 的 `updating` 设为 `true`，完成后设回 `false`）
 - 许可证：GPL-3.0
 
 ---
@@ -893,6 +893,15 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - 需要在 `docker-compose.yml` 的 kikoeru 服务设置与 helper `config.json` 相同的 `HELPER_PROXY_SECRET` / `helperProxySecret`。
 - 本子 API 已拆分为独立的 `books-service.js`（默认 28902），watchdog 同时守护 `server.js`（28900）和 books-service；Kikoeru 的 `/api/helper-books` 通过 `HELPER_BOOKS_PORT` 指向 28902，因此书库更新或重启不会中断正在进行的 TG 扫描；
 - 全面汉化 API 由独立的 `zh-service.js`（默认 28904）提供，Kikoeru 的 `/api/helper/api/zh` 通过 `HELPER_ZH_PORT` 指向它；watchdog 会同时守护该进程；
+- **Apple Music 风格液态玻璃与底部导航（`v216`–`v238`）**：
+  - 升级为中性暗透色调的物理液态玻璃（单通道消色差 Snell 折射 + 菲涅耳镜面边缘 + 指针随动高光），全站圆角统一为 4 档规范（`--radius-xs/sm/md/lg/pill`）；
+  - 新增 Apple Music 风格底部液态玻璃导航 Dock（顺序：`本子 / TG本子 / 音声 / 我的收藏 / 录播`），全标签高亮、切换带 Q 弹横向滑动胶囊，并支持 iOS 26 风格向下滚动折叠为单行高度（播放时左圆球 + 右 mini 播放器，上滑或点击圆球错峰展开，展开期间高亮胶囊实时跟随且暂停折射贴图逐帧重建）；
+  - mini 播放器改为 Apple Music 胶囊内全高进度填充（拖动时胶囊平滑增粗、移除残影），全屏↔mini 播放器改为上升卡片 Sheet 过渡、1:1 跟手下滑收起，封面缩放按原图比例居中裁切不压扁；
+  - 各主页顶部统一为无边框 Apple Music 大标题排版与一致的右上角操作按钮位置；修复搜索浮层越界、返回恢复页面快照闪屏、`录播` / `我的收藏` / `TG 本子` 首次切换卡顿（非阻塞进页、单次批量瀑布流测量、TG 封面懒加载与占位快排），并让录播页和收藏页同样受侧边菜单「列数」滑块实时控制；
+- **`asmr.one` 账号登录与收藏夹同步（我的收藏页）**：
+  - 在「我的收藏」页右上角新增「登录 / 同步 asmr.one」与设置按钮，支持用户名+密码登录（仅换取 JWT Token，不保存明文密码）或直接粘贴 Bearer Token，并支持多镜像线路自动回退（`api.asmr-200.com` / `api.asmr-300.com` / `api.asmr-100.com` / `api.asmr.one`）与代理配置；
+  - 自动拉取 `asmr.one` 的进度/评分（想听 / 在听 / 已听 / 重听 / 搁置）与自定义/收藏播放列表，匹配本地 `t_work` 后自动合并写入当前账号的本地 `t_review` 收藏，并在收藏页展示 `asmr.one 收藏夹` 胶囊切换栏及「全部 / 本地已有 / 未入库」筛选；未入库作品通过本机缓存代理显示封面，点击可直达 `asmr.one` 原作品页；
+  - 后端模块位于 `translate-helper/asmrone.js`（挂载于 `/api/asmrone/*`，经 Kikoeru `/api/helper/api/asmrone/*` 同源鉴权代理访问），Token 与同步数据按账号隔离保存在 `sqlite/asmrone.sqlite3`。
 
 ---
 
@@ -972,7 +981,12 @@ kikoeru-source/
 ├── dist/                      # 运行时前端
 ├── translate-helper/          # 本地翻译 helper
 │   ├── server.js
+│   ├── asmrone.js
 │   ├── books.js
+│   ├── books-service.js
+│   ├── recordings.js
+│   ├── telegram.js
+│   ├── zh-service.js
 │   ├── config.example.json
 │   ├── install-autostart.js
 │   ├── watchdog.js
@@ -1129,13 +1143,14 @@ sqlite\zh-cache.sqlite3
 node --check dist/js/app.js
 node --check dist/js/player.js
 node --check translate-helper/server.js
+node --check translate-helper/asmrone.js
 node --check translate-helper/books.js
 ```
 
 资源版本：
 
 ```text
-dist/index.html 当前 ?v=98
+dist/index.html 当前 ?v=238
 ```
 
 修改前端后同时更新 `?v=`，避免浏览器继续使用旧缓存。
@@ -1156,6 +1171,7 @@ Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
 - `translate-helper/config.json` 不要提交，里面可能有本机路径；
 - `28900` 端口不要直接暴露到公网；
 - 本子同步需要 nhentai API Key/Token，只填写在本机设置页，不要提交到仓库或发到聊天；
+- `asmr.one` 同步仅保存换取到的 JWT Token 到本机 `sqlite/asmrone.sqlite3`（按 Kikoeru 账号隔离，不保存明文密码），同样不会提交到 GitHub；
 - 本子下载内容只保存在本机仓库目录；
 - 如果要在局域网以外访问，请使用反向代理、VPN 或认证；
 - `clientId` 只是浏览器会话隔离，不是强认证；

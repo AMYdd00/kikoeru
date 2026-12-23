@@ -352,6 +352,7 @@ const Player = (() => {
   return {
     setQueue, togglePlay, nextTrack, prevTrack, seek, seekToTime, restoreSession, clearSession, stop,
     get isPlaying() { return !audio.paused; },
+    get isSeeking() { return !!(audio.seeking || pendingUserSeek != null); },
     get currentTrack() { return currentTrack; },
     get currentTime() { return audio.currentTime || 0; },
     get duration() { return audio.duration || 0; },

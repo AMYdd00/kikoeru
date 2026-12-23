@@ -128,3 +128,29 @@ Kikoeru 本身也把 AI 歌词等派生数据放在 sqlite（lyricFolderDir）�
   如果机器会开机自动登录，效果等同于随系统启动。
 - 不要把 28900 端口暴露到公网。
 - 只允许翻译 config.json 中 libraryRoots 映射到的作品目录。
+
+asmr.one 收藏夹同步（asmrone.js）
+---------------------------------
+挂载在 server.js（28900）的 /api/asmrone/*，由 Kikoeru 容器经
+/api/helper/api/asmrone/* 鉴权转发，按 x-kikoeru-user 隔离各账号数据。
+
+数据位置：
+  D:\server\kikoeru\sqlite\asmrone.sqlite3
+封面缓存：
+  <coverRoot>\asmrone\<workId>.jpg
+
+接口：
+GET  /api/asmrone/status
+POST /api/asmrone/login          {"name": "...", "password": "...", "apiBase": "auto"}
+POST /api/asmrone/logout
+POST /api/asmrone/settings
+POST /api/asmrone/sync
+GET  /api/asmrone/sync/status
+GET  /api/asmrone/playlists
+GET  /api/asmrone/playlist-works?id=<playlistId>&scope=all|local|remote
+GET  /api/asmrone/cover/<workId>
+
+说明：
+- 登录只换取 JWT Token 存入本机 sqlite，不保存明文密码；
+- 同步时自动匹配本地 db.sqlite3 的 t_work，将进度/评分写入对应用户的 t_review；
+- 默认复用 config.json 中的 nhentaiProxy 作为出站代理。

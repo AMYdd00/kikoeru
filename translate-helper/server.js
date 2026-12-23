@@ -7,6 +7,7 @@ const { spawn, execFileSync } = require('child_process');
 const { DatabaseSync } = require('node:sqlite');
 const books = require('./books');
 const telegramBooks = require('./telegram');
+const asmrone = require('./asmrone');
 
 const BASE = __dirname;
 const config = JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8'));
@@ -1095,6 +1096,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/telegram' || url.pathname.startsWith('/api/telegram/')) {
       return await telegramBooks.handle(req, res, url);
+    }
+    if (url.pathname === '/api/asmrone' || url.pathname.startsWith('/api/asmrone/')) {
+      return await asmrone.handle(req, res, url);
     }
     if (req.method === 'GET' && url.pathname === '/health') {
       return sendJson(res, 200, { ok: true, service: 'kikoeru-translate-helper', version: '1.0' });
