@@ -1,6 +1,9 @@
 'use strict';
 
 const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
+const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
@@ -8,6 +11,7 @@ const { DatabaseSync } = require('node:sqlite');
 const books = require('./books');
 const telegramBooks = require('./telegram');
 const asmrone = require('./asmrone');
+const userStorage = require('./user-storage');
 
 const BASE = __dirname;
 const config = JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8'));
@@ -1103,6 +1107,83 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/health') {
       return sendJson(res, 200, { ok: true, service: 'kikoeru-translate-helper', version: '1.0' });
     }
+    if (req.method === 'GET' && url.pathname === '/api/admin/user-storage') {
+      if (!verifyAdminProxy(req)) return sendJson(res, 403, { error: 'Forbidden' });
+      return sendJson(res, 200, userStorage.getStorageReport({ force: false }));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/admin/user-storage/refresh') {
+      if (!verifyAdminProxy(req)) return sendJson(res, 403, { error: 'Forbidden' });
+      return sendJson(res, 200, userStorage.getStorageReport({ force: true }));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/net-check') {
+      if (!verifyAdminProxy(req)) return sendJson(res, 403, { error: 'Forbidden' });
+      const body = await readJson(req).catch(() => ({}));
+      maybeLearnWanOrigin(req);
+      if (body && body.mode === 'lan-standby') {
+        const keyBuf = decodeB64uStrict(body.key, 32);
+        const ivBuf = decodeB64uStrict(body.iv, 16);
+        if (!keyBuf || !ivBuf) return sendJson(res, 400, { error: 'Bad request' });
+        const wanOrigin = getConfiguredWanOrigin();
+        if (!wanOrigin) return sendJson(res, 200, { ok: true, m: 0 });
+        const cipher = crypto.createCipheriv('chacha20', keyBuf, ivBuf);
+        const ct = Buffer.concat([cipher.update(Buffer.from(JSON.stringify({ wanOrigin }), 'utf8')), cipher.final()]);
+        return sendJson(res, 200, { ok: true, m: 1, ct: ct.toString('base64url') });
+      }
+      const clientPub = decodeB64uStrict(body && body.pub, 65);
+      if (!clientPub || clientPub[0] !== 0x04) return sendJson(res, 200, { ok: true, m: 0 });
+      const candidates = [
+        req.headers['cf-connecting-ip'],
+        req.headers['x-real-ip'],
+        String(req.headers['x-forwarded-for'] || '').split(',')[0].trim(),
+      ];
+      if (Array.isArray(body && body.probes)) {
+        for (const p of body.probes.slice(0, 4)) candidates.push(p);
+      }
+      let matched = false;
+      for (const c of candidates) {
+        if (matchesHomeWanIp(c)) { matched = true; break; }
+      }
+      const lanOrigin = netState.lanOrigin;
+      if (!matched || !lanOrigin) return sendJson(res, 200, { ok: true, m: 0 });
+      const ticket = mintHandoffTicket(body && body.handoff);
+      const ecdh = crypto.createECDH('prime256v1');
+      ecdh.generateKeys();
+      const shared = ecdh.computeSecret(clientPub);
+      const salt = crypto.randomBytes(16);
+      const iv = crypto.randomBytes(12);
+      const aesKey = Buffer.from(crypto.hkdfSync('sha256', shared, salt, Buffer.from('kikoeru-net-e2ee-v1'), 32));
+      const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, iv);
+      const plaintext = Buffer.from(JSON.stringify({ lanOrigin, ticket }), 'utf8');
+      const ct = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+      return sendJson(res, 200, {
+        ok: true,
+        m: 1,
+        spub: ecdh.getPublicKey().toString('base64url'),
+        salt: salt.toString('base64url'),
+        iv: iv.toString('base64url'),
+        ct: ct.toString('base64url'),
+      });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/net-redeem') {
+      if (!verifyProxySecret(req)) return sendJson(res, 403, { error: 'Forbidden' });
+      if (isRedeemRateLimited()) return sendJson(res, 429, { error: 'Too many attempts' });
+      const body = await readJson(req).catch(() => ({}));
+      const ticket = String((body && body.ticket) || '');
+      const keyBuf = decodeB64uStrict(body && body.key, 32);
+      const ivBuf = decodeB64uStrict(body && body.iv, 16);
+      if (ticket.length < 40 || ticket.length > 64 || !keyBuf || !ivBuf) {
+        recordRedeemFailure();
+        return sendJson(res, 404, { error: 'Not found' });
+      }
+      const handoff = consumeHandoffTicket(ticket);
+      if (!handoff) {
+        recordRedeemFailure();
+        return sendJson(res, 404, { error: 'Not found' });
+      }
+      const cipher = crypto.createCipheriv('chacha20', keyBuf, ivBuf);
+      const ct = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(handoff), 'utf8')), cipher.final()]);
+      return sendJson(res, 200, { ok: true, ct: ct.toString('base64url') });
+    }
     if (req.method === 'GET' && url.pathname === '/api/translate/status') {
       const clientId = String(url.searchParams.get('clientId') || '');
       if (!clientId) return sendJson(res, 200, { state: 'idle' });
@@ -1196,9 +1277,345 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+function normalizeIp(raw) {
+  let ip = String(raw || '').trim().toLowerCase();
+  if (ip.startsWith('[') && ip.includes(']')) ip = ip.slice(1, ip.indexOf(']'));
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx >= 0) ip = ip.slice(0, zoneIdx);
+  if (ip.startsWith('::ffff:') && /^\d+\.\d+\.\d+\.\d+$/.test(ip.slice(7))) {
+    ip = ip.slice(7);
+  }
+  return ip;
+}
+
+function isPrivateOrLoopbackIp(raw) {
+  const ip = normalizeIp(raw);
+  if (!ip) return false;
+  if (ip === '127.0.0.1' || ip === '::1') return true;
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(ip)) return true;
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(ip)) return true;
+  if (ip.includes(':') && /^(fc|fd|fe80:)/i.test(ip)) return true;
+  return false;
+}
+
+function ipv6Prefix64(raw) {
+  const ip = normalizeIp(raw);
+  if (!ip || !ip.includes(':') || ip.includes('.')) return '';
+  if (!/^[0-9a-f:]+$/.test(ip)) return '';
+  const parts = ip.split('::');
+  if (parts.length > 2) return '';
+  const left = parts[0] ? parts[0].split(':') : [];
+  const right = parts.length === 2 && parts[1] ? parts[1].split(':') : [];
+  let groups;
+  if (parts.length === 2) {
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return '';
+    groups = left.concat(Array(missing).fill('0'), right);
+  } else {
+    if (left.length !== 8) return '';
+    groups = left;
+  }
+  const expanded = groups.map(g => {
+    if (!g || g.length > 4) return '';
+    return g.padStart(4, '0');
+  });
+  if (expanded.some(g => g.length !== 4)) return '';
+  // Global unicast IPv6 only (2000::/3)
+  const firstNibble = expanded[0][0];
+  if (firstNibble !== '2' && firstNibble !== '3') return '';
+  return expanded.slice(0, 4).join(':');
+}
+
+function isRfc1918Ipv4(ip) {
+  return /^(192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})$/.test(ip);
+}
+
+function detectLocalNet() {
+  const ifaces = os.networkInterfaces();
+  const skipNameRe = /\b(Default Switch|WSL|Docker|Tailscale|Loopback)\b/i;
+  const prefixes = new Set();
+  const ipv4Candidates = [];
+
+  for (const [name, list] of Object.entries(ifaces)) {
+    if (!Array.isArray(list) || skipNameRe.test(name)) continue;
+    let ifaceHasGlobalV6 = false;
+    const ifaceV4 = [];
+    for (const item of list) {
+      if (!item || item.internal) continue;
+      if (item.family === 'IPv6' || item.family === 6) {
+        const p64 = ipv6Prefix64(item.address);
+        if (p64) {
+          prefixes.add(p64);
+          ifaceHasGlobalV6 = true;
+        }
+      } else if (item.family === 'IPv4' || item.family === 4) {
+        const addr = normalizeIp(item.address);
+        if (isRfc1918Ipv4(addr)) ifaceV4.push(addr);
+      }
+    }
+    for (const addr of ifaceV4) {
+      ipv4Candidates.push({
+        addr,
+        hasV6: ifaceHasGlobalV6,
+        endsIn1: addr.endsWith('.1'),
+      });
+    }
+  }
+
+  let lanOrigin = String(config.lanOrigin || '').trim().replace(/\/+$/, '');
+  if (!lanOrigin && ipv4Candidates.length) {
+    ipv4Candidates.sort((a, b) => {
+      if (a.hasV6 !== b.hasV6) return a.hasV6 ? -1 : 1;
+      if (a.endsIn1 !== b.endsIn1) return a.endsIn1 ? 1 : -1;
+      return 0;
+    });
+    const port = Number(config.lanPort) || 28888;
+    lanOrigin = `http://${ipv4Candidates[0].addr}:${port}`;
+  }
+
+  return {
+    lanOrigin,
+    wanIpv6Prefixes: Array.from(prefixes),
+  };
+}
+
+function fetchHttpsTextDirect(targetUrl, family, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (err, data) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(data);
+    };
+    const req = https.get(targetUrl, { family, timeout: timeoutMs || 4000, agent: false }, res => {
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        res.resume();
+        return done(new Error(`HTTP ${res.statusCode}`));
+      }
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => {
+        body += chunk;
+        if (body.length > 8192) req.destroy(new Error('response too large'));
+      });
+      res.on('end', () => done(null, body));
+      res.on('error', err => done(err));
+    });
+    req.on('timeout', () => {
+      req.destroy(new Error('timeout'));
+    });
+    req.on('error', err => done(err));
+  });
+}
+
+async function probeDirectWan(family) {
+  const traceUrl = 'https://www.cloudflare.com/cdn-cgi/trace';
+  try {
+    const text = await fetchHttpsTextDirect(traceUrl, family, 4000);
+    const m = text.match(/(?:^|\n)ip=([^\r\n]+)/i);
+    if (m && m[1]) {
+      const ip = normalizeIp(m[1]);
+      if (family === 4 && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) return ip;
+      if (family === 6 && ip.includes(':')) return ip;
+    }
+  } catch (e) {}
+
+  if (family === 4) {
+    try {
+      const text = await fetchHttpsTextDirect('https://myip.ipip.net', 4, 4000);
+      const m = text.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/);
+      if (m && m[0]) return normalizeIp(m[0]);
+    } catch (e) {}
+  }
+  return '';
+}
+
+// Ephemeral in-memory secrets: WAN IPs/prefixes are held strictly as HMAC-SHA256
+// digests and never written to disk, logged, or returned to any client.
+const NET_HMAC_KEY = crypto.randomBytes(32);
+const TICKET_RAM_KEY = crypto.randomBytes(32);
+const handoffTickets = new Map();
+const redeemFailTimes = [];
+const netState = {
+  lanOrigin: '',
+  learnedWanOrigin: '',
+  v4Tag: null,
+  v6Tags: [],
+  lastDigestHex: '',
+  refreshing: false,
+};
+
+function netHmac(str) {
+  return crypto.createHmac('sha256', NET_HMAC_KEY).update(String(str)).digest();
+}
+
+function safeEq(a, b) {
+  if (!Buffer.isBuffer(a) || !Buffer.isBuffer(b) || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function decodeB64uStrict(str, expectedLen) {
+  if (typeof str !== 'string' || !str || !/^[A-Za-z0-9_-]+$/.test(str)) return null;
+  const buf = Buffer.from(str, 'base64url');
+  if (expectedLen && buf.length !== expectedLen) return null;
+  return buf;
+}
+
+function verifyProxySecret(req) {
+  const expected = String(config.helperProxySecret || '');
+  if (!expected) return false;
+  const got = String(req.headers['x-kikoeru-proxy-secret'] || '');
+  return safeEq(Buffer.from(got, 'utf8'), Buffer.from(expected, 'utf8'));
+}
+
+function verifyAdminProxy(req) {
+  if (!verifyProxySecret(req)) return false;
+  try {
+    return decodeURIComponent(String(req.headers['x-kikoeru-group'] || '')) === 'administrator';
+  } catch (e) {
+    return false;
+  }
+}
+
+function isRedeemRateLimited() {
+  const cutoff = Date.now() - 60000;
+  while (redeemFailTimes.length && redeemFailTimes[0] < cutoff) redeemFailTimes.shift();
+  return redeemFailTimes.length >= 15;
+}
+
+function recordRedeemFailure() {
+  redeemFailTimes.push(Date.now());
+  if (redeemFailTimes.length > 64) redeemFailTimes.splice(0, redeemFailTimes.length - 64);
+}
+
+function getConfiguredWanOrigin() {
+  const cfg = String(config.wanOrigin || '').trim().replace(/\/+$/, '');
+  if (cfg) return cfg;
+  return netState.learnedWanOrigin || '';
+}
+
+function maybeLearnWanOrigin(req) {
+  if (String(config.wanOrigin || '').trim()) return;
+  const rawOrigin = String(req.headers.origin || '').trim();
+  if (!rawOrigin || !rawOrigin.startsWith('https://')) return;
+  try {
+    const u = new URL(rawOrigin);
+    if (u.protocol !== 'https:') return;
+    const h = u.hostname.toLowerCase();
+    if (!h || h === 'localhost' || isRfc1918Ipv4(h) || h.endsWith('.local')) return;
+    netState.learnedWanOrigin = u.origin;
+  } catch (e) {}
+}
+
+function matchesHomeWanIp(rawIp) {
+  const ip = normalizeIp(rawIp);
+  if (!ip || isPrivateOrLoopbackIp(ip)) return false;
+  if (netState.v4Tag && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
+    if (safeEq(netHmac('v4:' + ip), netState.v4Tag)) return true;
+  }
+  const p64 = ipv6Prefix64(ip);
+  if (p64 && netState.v6Tags.length) {
+    const tag = netHmac('v6:' + p64);
+    for (const stored of netState.v6Tags) {
+      if (safeEq(tag, stored)) return true;
+    }
+  }
+  return false;
+}
+
+function pruneHandoffTickets() {
+  const now = Date.now();
+  for (const [k, v] of handoffTickets.entries()) {
+    if (!v || now > v.exp) handoffTickets.delete(k);
+  }
+  while (handoffTickets.size > 32) {
+    handoffTickets.delete(handoffTickets.keys().next().value);
+  }
+}
+
+function mintHandoffTicket(handoffObj) {
+  pruneHandoffTickets();
+  const safeHandoff = {};
+  if (handoffObj && typeof handoffObj === 'object') {
+    if (handoffObj.ls && typeof handoffObj.ls === 'object') {
+      const cleanLs = {};
+      for (const [k, v] of Object.entries(handoffObj.ls)) {
+        if (typeof k === 'string' && k.length <= 64 && typeof v === 'string' && v.length <= 4096) {
+          cleanLs[k] = v;
+        }
+      }
+      safeHandoff.ls = cleanLs;
+    }
+    if (typeof handoffObj.ps === 'string' && handoffObj.ps.length <= 65536) {
+      safeHandoff.ps = handoffObj.ps;
+    }
+  }
+  const ticket = crypto.randomBytes(32).toString('base64url');
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', TICKET_RAM_KEY, iv);
+  const ct = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(safeHandoff), 'utf8')), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  handoffTickets.set(ticket, { exp: Date.now() + 30000, iv, authTag, ct });
+  return ticket;
+}
+
+function consumeHandoffTicket(ticket) {
+  pruneHandoffTickets();
+  const entry = handoffTickets.get(ticket);
+  if (!entry) return null;
+  handoffTickets.delete(ticket);
+  if (Date.now() > entry.exp) return null;
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', TICKET_RAM_KEY, entry.iv);
+    decipher.setAuthTag(entry.authTag);
+    const plain = Buffer.concat([decipher.update(entry.ct), decipher.final()]);
+    return JSON.parse(plain.toString('utf8'));
+  } catch (e) {
+    return null;
+  }
+}
+
+async function refreshNetInfo() {
+  if (netState.refreshing) return;
+  netState.refreshing = true;
+  try {
+    const local = detectLocalNet();
+    const [probedV4, probedV6] = await Promise.all([probeDirectWan(4), probeDirectWan(6)]);
+    const v6Set = new Set(local.wanIpv6Prefixes);
+    if (probedV6) {
+      const p64 = ipv6Prefix64(probedV6);
+      if (p64) v6Set.add(p64);
+    }
+    if (probedV4) netState.v4Tag = netHmac('v4:' + probedV4);
+    if (v6Set.size) netState.v6Tags = Array.from(v6Set).sort().map(p => netHmac('v6:' + p));
+    if (local.lanOrigin) netState.lanOrigin = local.lanOrigin;
+
+    const digestHex = crypto.createHash('sha256')
+      .update(netState.v4Tag || Buffer.alloc(0))
+      .update(Buffer.concat(netState.v6Tags))
+      .digest('hex');
+    if (digestHex !== netState.lastDigestHex) {
+      netState.lastDigestHex = digestHex;
+      console.log('[translate-helper] network routing digests refreshed');
+    }
+  } catch (e) {
+    console.error('[translate-helper] refreshNetInfo failed:', e.message);
+  } finally {
+    netState.refreshing = false;
+  }
+}
+
 if (require.main === module) {
   server.listen(config.port, '0.0.0.0', () => {
     console.log(`[translate-helper] listening on http://0.0.0.0:${config.port}`);
+    refreshNetInfo();
+    const netTimer = setInterval(refreshNetInfo, 120000);
+    if (typeof netTimer.unref === 'function') netTimer.unref();
+    const warmTimer = setTimeout(() => userStorage.warmStorageCache(), 1500);
+    if (typeof warmTimer.unref === 'function') warmTimer.unref();
   });
 }
 

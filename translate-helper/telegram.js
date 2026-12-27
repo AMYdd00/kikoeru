@@ -58,6 +58,19 @@ db.exec(`
     updated_at INTEGER NOT NULL DEFAULT 0
   );
 `);
+db.exec(`
+  CREATE TABLE IF NOT EXISTS tg_skipped_links (
+    owner TEXT NOT NULL,
+    link_key TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT 'invalid',
+    error TEXT NOT NULL DEFAULT '',
+    fail_count INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (owner, link_key)
+  );
+`);
 {
   const columns = db.prepare('PRAGMA table_info(tg_books)').all();
   if (!columns.some(function(c) { return c.name === 'source_date'; })) {
@@ -70,6 +83,72 @@ db.exec(`
     db.exec("ALTER TABLE tg_books ADD COLUMN content_hash TEXT DEFAULT ''");
   }
 }
+
+function skipLinkKey(rawUrl) {
+  const raw = String(rawUrl || '').trim();
+  if (!raw) return '';
+  if (isTelegraphLink(raw)) return 'telegraph:' + telegraphLinkKey(raw);
+  if (isTelegramPostLink(raw)) {
+    try {
+      const u = new URL(raw);
+      let p = u.pathname.replace(/^\/s\//i, '/').replace(/\/+$/, '').toLowerCase();
+      return 'tg:' + p;
+    } catch (e) {}
+  }
+  return 'raw:' + raw;
+}
+
+function markSkippedLink(owner, rawUrl, reason, errorMsg) {
+  owner = String(owner || 'admin');
+  const sourceUrl = String(rawUrl || '').trim();
+  if (!sourceUrl) return;
+  const linkKey = skipLinkKey(sourceUrl);
+  const now = Date.now();
+  const cleanReason = String(reason || 'dead_source').slice(0, 64);
+  const cleanError = String(errorMsg || '').slice(0, 1000);
+  try {
+    db.prepare(`INSERT INTO tg_skipped_links (owner, link_key, source_url, reason, error, fail_count, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+      ON CONFLICT(owner, link_key) DO UPDATE SET
+        source_url = excluded.source_url,
+        reason = excluded.reason,
+        error = excluded.error,
+        fail_count = tg_skipped_links.fail_count + 1,
+        updated_at = excluded.updated_at`)
+      .run(owner, linkKey, sourceUrl, cleanReason, cleanError, now, now);
+  } catch (e) {}
+  try {
+    const existing = db.prepare('SELECT id, status, dir, cover_file FROM tg_books WHERE owner = ? AND source_url = ?').get(owner, sourceUrl);
+    if (existing && existing.status !== 'done') {
+      if (existing.dir) { try { fs.rmSync(existing.dir, { recursive: true, force: true }); } catch (e) {} }
+      if (existing.cover_file) { try { fs.rmSync(existing.cover_file, { force: true }); } catch (e) {} }
+      db.prepare("UPDATE tg_books SET status = 'invalid', page_count = 0, cover_file = NULL, dir = '', error = ?, updated_at = ? WHERE id = ? AND status <> 'done'")
+        .run(cleanError, now, existing.id);
+    }
+  } catch (e) {}
+}
+
+function unmarkSkippedLink(owner, rawUrl) {
+  owner = String(owner || 'admin');
+  const linkKey = skipLinkKey(rawUrl);
+  if (!linkKey) return;
+  try {
+    db.prepare('DELETE FROM tg_skipped_links WHERE owner = ? AND link_key = ?').run(owner, linkKey);
+  } catch (e) {}
+}
+
+const DEAD_MIGRATION_RE = /(?:returned error:\s*(?:400|401|403|404|405|410|451|500|502|503|504|52\d|530)\b|HTTP\s+(?:400|401|403|404|405|410|451|500|502|503|504|52\d|530)\b|无法读取源链接|没有找到图片|没有可下载的图片|找不到这条 Telegram 消息|消息已删除|找不到这个 Telegram 频道|img\.102300\.xyz|pic\.850123\.xyz)/i;
+(function migrateDeadTelegramRows() {
+  try {
+    const rows = db.prepare("SELECT id, owner, source_url, dir, cover_file, error FROM tg_books WHERE status = 'error'").all();
+    for (const row of rows) {
+      if (!row || !row.source_url) continue;
+      if (DEAD_MIGRATION_RE.test(String(row.error || ''))) {
+        markSkippedLink(row.owner || 'admin', row.source_url, 'dead_source', String(row.error || ''));
+      }
+    }
+  } catch (e) {}
+})();
 
 const proxySecret = String(appConfig.helperProxySecret || '');
 function requestContext(req) {
@@ -87,7 +166,7 @@ function requestContext(req) {
 const telegramClients = new Map();
 const telegramLoginPending = new Map();
 let importing = false;
-let job = { state: 'idle', mode: '', url: '', title: '', page: 0, total: 0, pagesTotal: 0, processed: 0, downloaded: 0, skipped: 0, failed: 0, message: '', error: '', startedAt: 0, finishedAt: 0 };
+let job = { state: 'idle', mode: '', url: '', title: '', page: 0, total: 0, pagesTotal: 0, processed: 0, downloaded: 0, skipped: 0, failed: 0, invalidMarked: 0, ignoredInvalid: 0, message: '', error: '', startedAt: 0, finishedAt: 0 };
 
 function jsonError(message, status = 400, code = 'TG_ERROR') {
   const err = new Error(message);
@@ -403,7 +482,7 @@ function listBooks(owner) {
       message_id: row.message_id, title: row.title || ('Telegram #' + row.id),
       page_count: row.page_count || 0, pages: row.page_count || 0,
       readable: row.status === 'done' && (row.page_count || 0) > 0,
-      status: row.status, error: row.error || '', created_at: row.created_at,
+      status: row.status, error: row.error || '', source_date: row.source_date || 0, created_at: row.created_at,
     };
   });
 }
@@ -499,7 +578,7 @@ function decodeHtml(value) {
 }
 
 async function fetchUrlText(url) {
-  const args = ['-sS', '-L', '--fail', '--max-time', '60'];
+  const args = ['-sS', '-L', '--fail', '--connect-timeout', '15', '--max-time', '45', '--retry', '2', '--retry-delay', '1'];
   const proxy = String(appConfig.nhentaiProxy || '').trim();
   if (proxy) args.push('--proxy', proxy);
   args.push(url);
@@ -508,12 +587,19 @@ async function fetchUrlText(url) {
 }
 
 async function downloadUrlToFile(url, file) {
-  const args = ['-sS', '-L', '--fail', '--max-time', '120', '-o', file];
+  const tmpFile = file + '.part';
+  const args = ['-sS', '-L', '--fail', '--connect-timeout', '15', '--max-time', '60', '--retry', '2', '--retry-delay', '1', '-o', tmpFile];
   const proxy = String(appConfig.nhentaiProxy || '').trim();
   if (proxy) args.push('--proxy', proxy);
   args.push(url);
-  await execFileAsync('curl.exe', args, { maxBuffer: 16 * 1024 * 1024, windowsHide: true });
-  if (!fs.existsSync(file) || fs.statSync(file).size === 0) throw jsonError('图片下载失败', 500, 'TG_DOWNLOAD');
+  try {
+    await execFileAsync('curl.exe', args, { maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+    if (!fs.existsSync(tmpFile) || fs.statSync(tmpFile).size === 0) throw jsonError('图片下载失败', 500, 'TG_DOWNLOAD');
+    fs.renameSync(tmpFile, file);
+  } catch (err) {
+    try { if (fs.existsSync(tmpFile)) fs.rmSync(tmpFile, { force: true }); } catch (e) {}
+    throw err;
+  }
 }
 
 function imageExtFromUrl(url, fallback) {
@@ -561,27 +647,40 @@ async function downloadTelegraphBook(rawUrl, progress, meta) {
       return telegraphLinkKey(row.source_url) === linkKey;
     });
     if (sameLinkDone) throw jsonError('这个 Telegraph 链接已经下载过', 409, 'TG_DUPLICATE');
-    if (existing) {
+    const canResume = !!(existing && existing.status !== 'invalid' && existing.dir && fs.existsSync(existing.dir));
+    if (existing && !canResume) {
       if (existing.dir) { try { fs.rmSync(existing.dir, { recursive: true, force: true }); } catch (e) {} }
       if (existing.cover_file) { try { fs.rmSync(existing.cover_file, { force: true }); } catch (e) {} }
       db.prepare('DELETE FROM tg_books WHERE id = ?').run(existing.id);
     }
-    if (progress) progress({ message: '读取 Telegraph 预览…' });
+    if (progress) progress({ message: canResume ? '读取 Telegraph 预览（断点续传）…' : '读取 Telegraph 预览…' });
     const data = await fetchTelegraphBook(rawUrl);
     const title = data.title.slice(0, 500);
     if (progress) progress({ title: title, pagesTotal: data.images.length, total: data.images.length });
     const now = Date.now();
     const sourceDate = Number(meta && meta.sourceDate) || 0;
     const sourceMessageId = Number(meta && meta.sourceMessageId) || 0;
-    const info = db.prepare(`INSERT INTO tg_books (source_url, owner, username, chat_id, message_id, title, caption, page_count, dir, status, created_at, updated_at, source_date)
-      VALUES (?, ?, 'telegraph', '', ?, ?, '', 0, '', 'downloading', ?, ?, ?)`).run(rawTrim, owner, sourceMessageId, title, now, now, sourceDate);
-    rowId = Number(info.lastInsertRowid);
-    const bookDir = path.join(root, String(rowId));
-    fs.mkdirSync(bookDir, { recursive: true });
-    db.prepare('UPDATE tg_books SET dir = ?, updated_at = ? WHERE id = ?').run(bookDir, Date.now(), rowId);
+    let bookDir;
+    if (canResume) {
+      rowId = Number(existing.id);
+      bookDir = existing.dir;
+      db.prepare("UPDATE tg_books SET title = ?, status = 'downloading', error = NULL, updated_at = ? WHERE id = ?")
+        .run(title, now, rowId);
+    } else {
+      const info = db.prepare(`INSERT INTO tg_books (source_url, owner, username, chat_id, message_id, title, caption, page_count, dir, status, created_at, updated_at, source_date)
+        VALUES (?, ?, 'telegraph', '', ?, ?, '', 0, '', 'downloading', ?, ?, ?)`).run(rawTrim, owner, sourceMessageId, title, now, now, sourceDate);
+      rowId = Number(info.lastInsertRowid);
+      bookDir = path.join(root, String(rowId));
+      fs.mkdirSync(bookDir, { recursive: true });
+      db.prepare('UPDATE tg_books SET dir = ?, updated_at = ? WHERE id = ?').run(bookDir, Date.now(), rowId);
+    }
     for (let i = 0; i < data.images.length; i++) {
-      if (progress) progress({ page: i + 1, message: '下载预览图片 ' + (i + 1) + ' / ' + data.images.length });
       const file = path.join(bookDir, String(i + 1).padStart(4, '0') + imageExtFromUrl(data.images[i], '.jpg'));
+      if (canResume && fs.existsSync(file) && fs.statSync(file).size > 0) {
+        if (progress) progress({ page: i + 1, message: '跳过已下载 ' + (i + 1) + ' / ' + data.images.length });
+        continue;
+      }
+      if (progress) progress({ page: i + 1, message: '下载预览图片 ' + (i + 1) + ' / ' + data.images.length });
       await downloadUrlToFile(data.images[i], file);
     }
     const files = fs.readdirSync(bookDir).filter(function(n) { return /^(\d+)\.(?:jpe?g|png|webp|gif)$/i.test(n); }).sort();
@@ -649,8 +748,29 @@ async function scanSavedLinks(onProgress, owner) {
   const seenKeys = new Set();
   const existingRows = db.prepare('SELECT source_url, status FROM tg_books WHERE owner = ?').all(owner);
   const existingStatus = new Map(existingRows.map(function(r) { return [String(r.source_url || '').trim(), r.status]; }));
-  const done = new Set(existingRows.filter(function(r) { return r.status === 'done'; }).map(function(r) { return String(r.source_url || '').trim(); }));
-  const doneKeys = new Set(existingRows.filter(function(r) { return r.status === 'done'; }).map(function(r) { return telegraphLinkKey(r.source_url); }).filter(Boolean));
+  const doneUrls = new Set();
+  const doneKeys = new Set();
+  const invalidUrls = new Set();
+  const invalidKeys = new Set();
+  for (const r of existingRows) {
+    const u = String(r.source_url || '').trim();
+    const k = skipLinkKey(u);
+    if (r.status === 'done') {
+      if (u) doneUrls.add(u);
+      if (k) doneKeys.add(k);
+    } else if (r.status === 'invalid') {
+      if (u) invalidUrls.add(u);
+      if (k) invalidKeys.add(k);
+    }
+  }
+  const skippedRows = db.prepare('SELECT link_key, source_url FROM tg_skipped_links WHERE owner = ?').all(owner);
+  for (const r of skippedRows) {
+    const u = String(r.source_url || '').trim();
+    const k = String(r.link_key || '').trim() || skipLinkKey(u);
+    if (u) invalidUrls.add(u);
+    if (k) invalidKeys.add(k);
+  }
+  let ignoredInvalid = 0;
   let offsetId = 0;
   let read = 0;
   while (read < 5000) {
@@ -666,11 +786,15 @@ async function scanSavedLinks(onProgress, owner) {
         ? tagIndex.parseTagsFromText(String(message.message || '')) : [];
       for (const link of extractTelegraphLinks(message)) {
         if (tagIndex) tagIndex.ensureIndexed(link, messageTags);
-        if (done.has(link) || seen.has(link)) continue;
-        const linkKey = telegraphLinkKey(link);
-        if (seenKeys.has(linkKey) || doneKeys.has(linkKey)) continue;
+        const linkKey = skipLinkKey(link);
+        if (seen.has(link) || (linkKey && seenKeys.has(linkKey))) continue;
         seen.add(link);
         if (linkKey) seenKeys.add(linkKey);
+        if (doneUrls.has(link) || (linkKey && doneKeys.has(linkKey))) continue;
+        if (invalidUrls.has(link) || (linkKey && invalidKeys.has(linkKey))) {
+          ignoredInvalid++;
+          continue;
+        }
         entries.push({ url: link, sourceDate: sourceDate, sourceMessageId: sourceMessageId, owner: owner, existingStatus: existingStatus.get(link) || '' });
       }
     }
@@ -680,6 +804,7 @@ async function scanSavedLinks(onProgress, owner) {
     offsetId = messages[messages.length - 1].id;
     if (!offsetId) break;
   }
+  entries.ignoredInvalid = ignoredInvalid;
   return entries;
 }
 
@@ -741,13 +866,43 @@ async function downloadOneLink(rawUrl, progress, meta) {
   }
 }
 
-function isExpectedScanSkip(err) {
-  if (!err) return false;
+function classifyScanFailure(err, rawUrl, hadPriorError) {
+  if (!err) return { localAbort: false, markInvalid: false, reason: '' };
   const code = String(err.code || '');
-  const message = String(err.message || '');
-  if (code === 'TG_DUPLICATE' || code === 'TG_DUPLICATE_CONTENT') return true;
-  if (['TG_NO_IMAGES', 'TG_MESSAGE_NOT_FOUND', 'TG_BAD_LINK', 'TG_INVITE', 'TG_TELEGRAPH_NO_IMAGES'].includes(code)) return true;
-  return /No user has|username is not valid|USERNAME_NOT_OCCUPIED|USERNAME_INVALID|CHANNEL_PRIVATE|CHAT_ADMIN_REQUIRED|PEER_ID_INVALID|message not found/i.test(message);
+  const raw = String((err && (err.errorMessage || err.message)) || '');
+  if (
+    code === 'TG_NOT_LOGGED_IN' ||
+    code === 'TG_FLOOD' ||
+    /FLOOD_WAIT|AUTH_KEY_UNREGISTERED|SESSION_REVOKED|AUTH_KEY_DUPLICATED|USER_DEACTIVATED/i.test(raw) ||
+    /Failed to connect to (?:127\.0\.0\.1|localhost)\b|Could not resolve proxy/i.test(raw)
+  ) {
+    return { localAbort: true, markInvalid: false, reason: 'local_abort' };
+  }
+  if (code === 'TG_DUPLICATE' || code === 'TG_DUPLICATE_CONTENT') {
+    return { localAbort: false, markInvalid: true, reason: 'duplicate' };
+  }
+  if (['TG_TELEGRAPH_NO_IMAGES', 'TG_NO_IMAGES', 'TG_MESSAGE_NOT_FOUND', 'TG_BAD_LINK', 'TG_INVITE', 'TG_SOURCE_UNAVAILABLE'].includes(code)) {
+    return { localAbort: false, markInvalid: true, reason: 'dead_source' };
+  }
+  if (/USERNAME_NOT_OCCUPIED|USERNAME_INVALID|No user has|CHANNEL_PRIVATE|CHANNEL_INVALID|CHAT_ADMIN_REQUIRED|USER_BANNED_IN_CHANNEL|PEER_ID_INVALID|MESSAGE_ID_INVALID|MSG_ID_INVALID|message not found/i.test(raw)) {
+    return { localAbort: false, markInvalid: true, reason: 'dead_source' };
+  }
+  const httpMatch = raw.match(/returned error:\s*(\d{3})/i) || raw.match(/\bHTTP\s+(\d{3})\b/i);
+  if (httpMatch) {
+    const status = Number(httpMatch[1]);
+    if (status >= 400 && status !== 429) {
+      return { localAbort: false, markInvalid: true, reason: 'dead_source' };
+    }
+  }
+  const urlMatches = raw.match(/https?:\/\/[^\s'"]+/gi) || [];
+  const lastUrl = urlMatches.length ? urlMatches[urlMatches.length - 1] : '';
+  if (lastUrl && !isTelegraphLink(lastUrl) && /curl:\s*\((?:6|7|22|28|35|52|56)\)|timed? out|SSL\/TLS|Could not resolve host|Empty reply/i.test(raw)) {
+    return { localAbort: false, markInvalid: true, reason: 'dead_source' };
+  }
+  if (hadPriorError) {
+    return { localAbort: false, markInvalid: true, reason: 'dead_source' };
+  }
+  return { localAbort: false, markInvalid: false, reason: 'transient' };
 }
 
 function startBatch(urls, scanMode, owner) {
@@ -755,7 +910,7 @@ function startBatch(urls, scanMode, owner) {
   job = {
     state: 'running', mode: scanMode ? 'scan' : 'import', url: '', title: '',
     page: 0, total: urls.length, pagesTotal: 0, processed: 0, downloaded: 0,
-    skipped: 0, failed: 0,
+    skipped: 0, failed: 0, invalidMarked: 0, ignoredInvalid: 0,
     message: scanMode ? '扫描已保存的消息…' : '连接 Telegram…',
     error: '', startedAt: Date.now(), finishedAt: 0, owner: owner,
   };
@@ -768,15 +923,18 @@ function startBatch(urls, scanMode, owner) {
         links = await scanSavedLinks(function(read, found) {
           job.message = '扫描收藏：已读 ' + read + ' 条，待处理 ' + found + ' 个链接…';
         }, owner);
+        job.ignoredInvalid = Number(links.ignoredInvalid) || 0;
         job.total = links.length;
         const retryCount = links.filter(function(item) { return !!item.existingStatus; }).length;
         if (links.length) {
-          job.message = '扫描完成：待处理 ' + links.length + ' 个（新链接 ' + (links.length - retryCount) + ' 个' + (retryCount ? '，上次失败/未完成 ' + retryCount + ' 个' : '') + '）';
+          job.message = '扫描完成：待处理 ' + links.length + ' 个（新链接 ' + (links.length - retryCount) + ' 个' + (retryCount ? '，上次失败/未完成 ' + retryCount + ' 个' : '') + (job.ignoredInvalid ? '，已忽略失效 ' + job.ignoredInvalid + ' 个' : '') + '）';
         }
       }
       if (!links.length) {
         job.state = 'done';
-        job.message = scanMode ? '收藏里没有新的 Telegram 链接' : '没有可下载的链接';
+        job.message = scanMode
+          ? ('收藏里没有新的 Telegram 链接' + (job.ignoredInvalid ? '（已自动跳过 ' + job.ignoredInvalid + ' 个已标记失效/重复链接）' : ''))
+          : '没有可下载的链接';
         job.finishedAt = Date.now();
         return;
       }
@@ -795,15 +953,39 @@ function startBatch(urls, scanMode, owner) {
           job.title = result.title;
           job.pagesTotal = result.count;
         } catch (err) {
-          if (scanMode && isExpectedScanSkip(err)) job.skipped++;
-          else { job.failed++; job.error = telegramImportError(err).message; }
+          const friendlyMsg = telegramImportError(err).message;
+          const cls = classifyScanFailure(err, entry.url, entry.existingStatus === 'error');
+          if (cls.localAbort) {
+            job.failed++;
+            job.error = friendlyMsg;
+            break;
+          } else if (cls.markInvalid) {
+            markSkippedLink(owner, entry.url, cls.reason, friendlyMsg);
+            if (scanMode) {
+              job.skipped++;
+              if (cls.reason !== 'duplicate') job.invalidMarked++;
+            } else {
+              job.failed++;
+              job.error = friendlyMsg + (cls.reason !== 'duplicate' ? '（已标记失效，后续扫描将自动跳过）' : '');
+            }
+          } else {
+            job.failed++;
+            job.error = friendlyMsg;
+          }
         }
         job.processed = i + 1;
       }
-      job.state = job.downloaded ? 'done' : (job.skipped && !job.failed ? 'done' : 'error');
-      job.message = job.state === 'done'
-        ? '完成：下载 ' + job.downloaded + ' 个，跳过 ' + job.skipped + ' 个' + (job.failed ? '，失败 ' + job.failed + ' 个' : '')
-        : '下载失败：' + (job.error || '没有可用链接');
+      if (scanMode) {
+        job.state = job.failed === 0 ? 'done' : 'error';
+        job.message = job.state === 'done'
+          ? ('扫描完成：新增 ' + job.downloaded + ' 本' + (job.invalidMarked ? '，标记失效 ' + job.invalidMarked + ' 个（后续自动跳过）' : '') + (job.ignoredInvalid ? '，已忽略历史失效 ' + job.ignoredInvalid + ' 个' : ''))
+          : ('下载失败：' + (job.error || '部分链接失败') + (job.downloaded ? '（已完成 ' + job.downloaded + ' 本）' : ''));
+      } else {
+        job.state = job.downloaded ? 'done' : (job.skipped && !job.failed ? 'done' : 'error');
+        job.message = job.state === 'done'
+          ? '完成：下载 ' + job.downloaded + ' 个，跳过 ' + job.skipped + ' 个' + (job.failed ? '，失败 ' + job.failed + ' 个' : '')
+          : '下载失败：' + (job.error || '没有可用链接');
+      }
       job.finishedAt = Date.now();
     } catch (err) {
       job.state = 'error';
@@ -818,11 +1000,12 @@ function startBatch(urls, scanMode, owner) {
 }
 
 function runImport(rawUrl, owner) {
+  unmarkSkippedLink(owner, rawUrl);
   return startBatch([rawUrl], false, owner);
 }
 
 function idleTelegramJob() {
-  return { state: 'idle', mode: '', url: '', title: '', page: 0, total: 0, pagesTotal: 0, processed: 0, downloaded: 0, skipped: 0, failed: 0, message: '', error: '', startedAt: 0, finishedAt: 0 };
+  return { state: 'idle', mode: '', url: '', title: '', page: 0, total: 0, pagesTotal: 0, processed: 0, downloaded: 0, skipped: 0, failed: 0, invalidMarked: 0, ignoredInvalid: 0, message: '', error: '', startedAt: 0, finishedAt: 0 };
 }
 function telegramJobFor(owner) {
   if (!job || !job.owner || job.owner === owner) return job;
@@ -860,7 +1043,7 @@ function sendFile(res, file, cache) {
   res.writeHead(200, {
     'Content-Type': type,
     'Content-Length': fs.statSync(file).size,
-    'Cache-Control': cache || 'private, max-age=86400',
+    'Cache-Control': cache || 'private, max-age=604800',
     'Access-Control-Allow-Origin': '*',
   });
   fs.createReadStream(file).pipe(res);
@@ -939,4 +1122,4 @@ async function handle(req, res, url) {
   }
 }
 
-module.exports = { handle };
+module.exports = { handle, classifyScanFailure, skipLinkKey };

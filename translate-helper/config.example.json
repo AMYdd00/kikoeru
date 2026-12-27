@@ -1,59 +1,37 @@
 {
   "port": 28900,
-  "dbPath": "C:\\path\\to\\kikoeru\\sqlite\\db.sqlite3",
+  "dbPath": "C:\\kikoeru\\sqlite\\db.sqlite3",
   "libraryRoots": {
-    "DLsite": "C:\\path\\to\\media"
+    "DLsite": "C:\\media"
   },
-  "whisperDir": "C:\\path\\to\\Faster-Whisper",
+  "whisperDir": "C:\\Faster-Whisper",
   "batFile": "运行(翻译)(GPU).bat",
-  "bookRoot": "C:\\path\\to\\kikoeru\\books",
-  "coverRoot": "C:\\path\\to\\kikoeru\\books\\covers",
+  "bookRoot": "C:\\kikoeru\\books",
+  "coverRoot": "C:\\kikoeru\\books\\covers",
   "nhentaiProxy": "",
   "nhentaiApiKey": "",
   "nhentaiApiIntervalMs": 2000,
-  "telegramRoot": "C:\\path\\to\\telegram-books",
-  "telegramCoverRoot": "C:\\path\\to\\kikoeru\\books\\covers\\telegram",
-  "helperProxySecret": "replace-with-the-same-random-secret-used-by-kikoeru",
+  "telegramRoot": "C:\\kikoeru\\telegram-books",
+  "telegramCoverRoot": "C:\\kikoeru\\books\\covers\\telegram",
+  "helperProxySecret": "replace-with-random-secret",
   "booksServicePort": 28902,
   "logFile": "latest.log",
-  "ffprobe": "C:\\path\\to\\ffmpeg\\bin\\ffprobe.exe",
+  "ffprobe": "C:\\ffmpeg\\bin\\ffprobe.exe",
   "llmBaseUrl": "http://127.0.0.1:31234/v1",
   "llmModel": "hy-mt3-1.8b",
   "llmTimeoutMs": 120000,
   "llmConcurrency": 4,
-  "zhCachePath": "C:\\path\\to\\kikoeru\\sqlite\\zh-cache.sqlite3",
+  "zhCachePath": "C:\\kikoeru\\sqlite\\zh-cache.sqlite3",
   "audioExtensions": [
-    "mp3",
-    "wav",
-    "flac",
-    "m4a",
-    "aac",
-    "ogg",
-    "wma",
-    "mp4",
-    "mkv",
-    "avi",
-    "mov",
-    "webm",
-    "flv",
-    "wmv"
+    "mp3", "wav", "flac", "m4a", "aac", "ogg", "wma",
+    "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv"
   ],
-  "subtitleExtensions": [
-    "srt",
-    "lrc",
-    "vtt",
-    "ass",
-    "ssa"
-  ],
+  "subtitleExtensions": ["srt", "lrc", "vtt", "ass", "ssa"],
   "recordingRoots": [
-    {
-      "name": "录播",
-      "path": "C:\\path\\to\\recordings"
-    },
-    {
-      "name": "另一个录播目录",
-      "path": "D:\\path\\to\\more-recordings"
-    }
+    { "name": "录播", "path": "C:\\recordings" }
   ],
-  "recordingCoverRoot": "C:\\path\\to\\kikoeru\\books\\covers\\recordings"
+  "recordingCoverRoot": "C:\\kikoeru\\books\\covers\\recordings",
+  "lanOrigin": "",
+  "lanPort": 28888,
+  "wanOrigin": ""
 }

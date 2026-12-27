@@ -5,7 +5,7 @@
 > 所有翻译都在你自己的电脑上完成，不上传音声、字幕或文本到在线翻译服务。
 
 - 仓库：<https://github.com/AMYdd00/kikoeru>
-- 前端静态资源版本：`v238`（发布时同步更新 `dist/app-version.json` 与 `dist-new/app-version.json` 的 `version`；需要提前显示更新中时把 `updating.json` 的 `updating` 设为 `true`，完成后设回 `false`）
+- 前端静态资源版本：`v249`（发布时同步更新 `dist/app-version.json` 与 `dist-new/app-version.json` 的 `version`；需要提前显示更新中时把 `updating.json` 的 `updating` 设为 `true`，完成后设回 `false`）
 - 许可证：GPL-3.0
 
 ---
@@ -229,7 +229,7 @@ services:
 
 > 路径按自己的实际情况修改。  
 > 如果你不改端口，浏览器访问 `http://localhost:8888`。  
-> 如果使用 28888 之类的端口，把 `"8888:8888"` 改成 `"28888:8888"`。
+> 如需改用高位端口（如 28888），把 `"8888:8888"` 改成 `"28888:8888"`。
 
 #### 5.5 启动
 
@@ -316,9 +316,9 @@ Copy-Item config.example.json config.json
   "port": 28900,
   "dbPath": "D:\\Kikoeru\\sqlite\\db.sqlite3",
   "libraryRoots": {
-    "DLsite": "E:\\Media\\DLsite"
+    "DLsite": "D:\\Media"
   },
-  "whisperDir": "D:\\Faster-Whisper-v1.10",
+  "whisperDir": "D:\\Faster-Whisper",
   "batFile": "运行(翻译)(GPU).bat",
   "bookRoot": "D:\\Kikoeru\\books",
   "coverRoot": "D:\\Kikoeru\\books\\covers",
@@ -331,8 +331,7 @@ Copy-Item config.example.json config.json
   "llmConcurrency": 4,
   "zhCachePath": "D:\\Kikoeru\\sqlite\\zh-cache.sqlite3",
   "recordingRoots": [
-    { "name": "录播", "path": "E:\\Media\\Recordings" },
-    { "name": "其他录播", "path": "E:\\Media\\MoreRecordings" }
+    { "name": "录播", "path": "D:\\Recordings" }
   ],
   "recordingCoverRoot": "D:\\Kikoeru\\books\\covers\\recordings"
 }
@@ -354,8 +353,9 @@ Copy-Item config.example.json config.json
 | `zhCachePath` | 全面汉化缓存数据库 |
 | `bookRoot` | nhentai 本子仓库目录（下载的 zip / 解压页保存位置） |
 | `coverRoot` | 本子封面目录 |
-| `recordingRoots` | 录播根目录数组，可写字符串路径，或 `{ "name": "显示名称", "path": "目录" }`；路径为宿主机绝对路径 |
+| `recordingRoots` | 录播根目录数组，可写字符串路径，或 `{ "name": "显示名称", "path": "目录" }`；支持可选分类/别名/去重配置（`recordingAliases` 等） |
 | `recordingCoverRoot` | 录播视频缩略图缓存目录（可选，默认在 sqlite 目录下的 `recordings-covers`） |
+| `lanOrigin` / `wanOrigin` | 可选，默认留空；仅用于管理员在同一局域网下自动直连内网并无感回退 |
 
 > `dbPath` 和 `zhCachePath` 必须是 Windows 宿主机路径，不是 Docker 容器内路径。
 
@@ -423,20 +423,18 @@ cd D:\Kikoeru\translate-helper
 | nhentai 本子 | helper 的 `config.json`，或在「我的本子 → 设置」里由管理员修改 | `bookRoot`（zip/解压页仓库）、`coverRoot`（封面）、可选 `telegramRoot` / `telegramCoverRoot` |
 | 录播 | helper 的 `config.json` | `recordingRoots`、`recordingCoverRoot` |
 
-**音声例子**（Docker）：宿主机有两个音声目录，分别挂载成两个容器目录，然后在 Kikoeru 的 `config.json` 里添加同名根目录：
+**音声例子**（Docker）：将宿主机媒体目录挂载进容器，然后在 Kikoeru 的 `config.json` 里添加同名根目录：
 
 ```yaml
 # docker-compose.yml 的 kikoeru.volumes
 volumes:
-  - E:/Audio/DLsite:/usr/src/kikoeru/VoiceWork/DLsite
-  - E:/Audio/Other:/usr/src/kikoeru/VoiceWork/Other
+  - D:/Media:/usr/src/kikoeru/VoiceWork
 ```
 
 ```json
 // Kikoeru config.json
 "rootFolders": [
-  { "name": "DLsite", "path": "/usr/src/kikoeru/VoiceWork/DLsite" },
-  { "name": "Other", "path": "/usr/src/kikoeru/VoiceWork/Other" }
+  { "name": "DLsite", "path": "/usr/src/kikoeru/VoiceWork" }
 ]
 ```
 
@@ -444,8 +442,7 @@ helper 的 `config.json` 同步配置宿主机映射（key 与 `name` 一致）�
 
 ```json
 "libraryRoots": {
-  "DLsite": "E:\\Audio\\DLsite",
-  "Other": "E:\\Audio\\Other"
+  "DLsite": "D:\\Media"
 }
 ```
 
@@ -453,12 +450,11 @@ helper 的 `config.json` 同步配置宿主机映射（key 与 `name` 一致）�
 
 **本子例子**：把 `bookRoot` 指向放 nhentai zip / 解压页的目录，`coverRoot` 指向封面目录；如果由管理员在「我的本子 → 设置」里保存，会写入本子数据库的全局设置。
 
-**录播例子**：在 helper 的 `config.json` 里把任意多个目录加入 `recordingRoots`：
+**录播例子**：在 helper 的 `config.json` 里配置 `recordingRoots`：
 
 ```json
 "recordingRoots": [
-  { "name": "录播", "path": "E:\\Media\\Recordings" },
-  { "name": "其他录播", "path": "E:\\Media\\MoreRecordings" }
+  { "name": "录播", "path": "D:\\Recordings" }
 ]
 ```
 
@@ -746,7 +742,7 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - 目前 TG 扫描任务在 helper 进程中运行，helper 重启或崩溃会中断当前任务；每个账号登录自己的 Telegram 并扫描自己的收藏，书库按账号隔离，同一时间只运行一个 TG 下载任务；
 - TG 收藏消息里的原始标签（语言/原作/角色/艺术家/团队/女性/男性/其他等）会索引到 `tg_link_tags`；详情页标签可点击进入 TG 标签搜索结果页；
 - TG 全局搜索会匹配标题、标签原名及其英文/日文/中文别名（别名表 `translate-helper/tag-aliases.json`，同时结合已有 nhentai 标签翻译缓存）；搜索任意一种已绑定写法都能找到对应 TG 本子；
-- 全局搜索的 nhentai 本子部分也会按同一套标签别名匹配（例如 big breasts / 大胸 / 巨乳 / ロリ 等），不再只匹配标题；
+- 全局搜索的 nhentai 本子部分也会按同一套标签别名匹配（例如 full color / 全彩 / フルカラー），不再只匹配标题；
 - 标签索引由 `backfill-telegram-tags.js` 从 Telegram 收藏消息生成；不会下载或修改本子文件；
 - TG 本子列表只显示下载完成且确有页数的本子；失败/失效/仅下载中的记录只保留为扫描状态或错误记录，不再显示成没有封面、点进去没图片的空卡片；新版本后端列表接口也直接过滤掉这些记录；
 - 「扫描收藏」会扫描 Telegram 的已保存消息，最多检查最近 5000 条，提取其中的 `telegra.ph` 本子预览链接并依次下载；
@@ -754,6 +750,8 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - 只有 `t.me` 链接、没有 `telegra.ph` 预览的已保存消息不会被扫描自动下载，避免误把视频预览封面当成漫画；
 - 也可以把 `t.me` 帖子链接或 `telegra.ph` 链接直接粘贴到输入框手动下载；
 - 已下载的链接会跳过，扫描只读消息，不会删除收藏内容；
+- 扫描时若源链接已删除、返回 HTTP 404/410、无权限或确认无图片，会自动写入 `tg_skipped_links` 表（按 `owner + link_key` 隔离），后续扫描自动跳过不再重复下载报错；临时网络故障仍保留重试机会，手动粘贴单链导入成功后会自动解除跳过标记；
+- 图片下载使用 `.part` 临时文件原子落盘，支持单页断点续传；
 - TG 本子按原始收藏消息的转发时间倒序排列，最近转发的在最上面；
 - 下载时会显示整体进度条、已处理本子数和当前本子页数。
 
@@ -884,7 +882,7 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - TG 本子主页会记住离开时的滚动位置和当前可见卡片；从 TG 本子详情返回（按钮或浏览器返回）会恢复到原来的位置，不会跳回顶部；
 - 本子追加页面不再等待所有封面图片加载完才显示卡片；先按封面占位比例立即插入，下一批封面使用懒加载，加载更多时只等待分页 API 返回；
 - 本子主页第一页和追加页的封面都是懒加载，首屏不再一次请求 100 张 3:4 占位封面；返回列表时按滚动位置恢复；
-- 侧边菜单新增「加载网速」开关：可隐藏页面/本子/音频的加载速度提示（默认开启，localStorage 记住选择）；
+- 侧边菜单新增「加载网速」开关：可隐藏页面/本子/音频的加载速度提示（默认关闭，开启后 localStorage 记住选择）；
 - 侧边菜单主入口保留在顶部，设置、管理后台、全面汉化、加载网速、主题和列数/标签数滑动条归到下方设置区（桌面端靠底部，小屏不溢出）；菜单项高度已压紧；「退出登录」移到了「设置」页面底部的「账号」分组；
 - 侧边菜单文字整体加大；列数/标签数不再单独占一行标题，平时在右侧显示「列数」「标签数」，拖动调节时才显示对应数字；松手/取消触摸/键盘结束/失焦后都会恢复文字，并带淡出淡入过渡；
 - 每个账号有独立的 nhentai API Key / User Token / autoDownload 设置；仓库目录、代理和 API 地址仍由管理员统一配置；
@@ -902,6 +900,11 @@ https://t.me/c/<内部频道ID>/<消息ID>
   - 在「我的收藏」页右上角新增「登录 / 同步 asmr.one」与设置按钮，支持用户名+密码登录（仅换取 JWT Token，不保存明文密码）或直接粘贴 Bearer Token，并支持多镜像线路自动回退（`api.asmr-200.com` / `api.asmr-300.com` / `api.asmr-100.com` / `api.asmr.one`）与代理配置；
   - 自动拉取 `asmr.one` 的进度/评分（想听 / 在听 / 已听 / 重听 / 搁置）与自定义/收藏播放列表，匹配本地 `t_work` 后自动合并写入当前账号的本地 `t_review` 收藏，并在收藏页展示 `asmr.one 收藏夹` 胶囊切换栏及「全部 / 本地已有 / 未入库」筛选；未入库作品通过本机缓存代理显示封面，点击可直达 `asmr.one` 原作品页；
   - 后端模块位于 `translate-helper/asmrone.js`（挂载于 `/api/asmrone/*`，经 Kikoeru `/api/helper/api/asmrone/*` 同源鉴权代理访问），Token 与同步数据按账号隔离保存在 `sqlite/asmrone.sqlite3`。
+- **近期优化与新增功能（`v239`–`v249`）**：
+  - **TG 本子 / 录播 / 阅读器体验**：补齐 TG 本子与录播页的排序与回顶悬浮按钮；录播支持分类筛选与来源别名配置；漫画阅读器修复双向横竖屏旋转时的页码锁定；
+  - **管理员局域网自动直连**：支持管理员在同一局域网下自动加密切换至内网连接并在断开时无感回退，前端与公开接口不暴露任何服务器地址；
+  - **公网与缓存性能优化**：连接状态改为单请求自适应低频心跳与非打断式更新提示；自托管图标字体与 `socket.io`；封面启用无 Token URL、响应式缩略图与 7 天缓存；顶栏保持左右对称；「加载网速」默认关闭；
+  - **管理后台成员数据大小统计**：「成员」页新增总磁盘占用概览卡片与各账号「数据大小」列（`translate-helper/user-storage.js`，增量缓存于 `sqlite/storage-cache.sqlite3`）。
 
 ---
 
@@ -986,6 +989,7 @@ kikoeru-source/
 │   ├── books-service.js
 │   ├── recordings.js
 │   ├── telegram.js
+│   ├── user-storage.js
 │   ├── zh-service.js
 │   ├── config.example.json
 │   ├── install-autostart.js
@@ -1145,12 +1149,13 @@ node --check dist/js/player.js
 node --check translate-helper/server.js
 node --check translate-helper/asmrone.js
 node --check translate-helper/books.js
+node --check translate-helper/user-storage.js
 ```
 
 资源版本：
 
 ```text
-dist/index.html 当前 ?v=238
+dist/index.html 当前 ?v=249
 ```
 
 修改前端后同时更新 `?v=`，避免浏览器继续使用旧缓存。

@@ -55,11 +55,17 @@ const API = (() => {
       return request('/api/tracks/' + id);
     },
 
-    // Cover images
+    // Cover images (public route, no JWT in URL so browser/CDN cache stays valid across logins)
     getCoverUrl(workId, type = 'main') {
-      const token = getToken();
-      const tokenParam = token ? ('&token=' + token.replace('Bearer ', '')) : '';
-      return BASE + '/api/cover/' + workId + '?type=' + type + tokenParam;
+      return BASE + '/api/cover/' + workId + '?type=' + type;
+    },
+    getCoverSrcset(workId) {
+      return BASE + '/api/cover/' + workId + '?type=240x240 240w, ' + BASE + '/api/cover/' + workId + '?type=main 560w';
+    },
+    getCoverSizes(cols) {
+      var c = Math.max(1, Number(cols) || 6);
+      var mc = Math.min(c, 3);
+      return '(max-width: 768px) ' + Math.round(100 / mc) + 'vw, ' + Math.round(100 / c) + 'vw';
     },
 
     // Media

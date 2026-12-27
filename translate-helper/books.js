@@ -762,7 +762,7 @@ function sendFile(res, file) {
   res.writeHead(200, {
     'Content-Type': type,
     'Content-Length': fs.statSync(file).size,
-    'Cache-Control': 'private, max-age=86400',
+    'Cache-Control': 'private, max-age=604800',
     'Access-Control-Allow-Origin': '*',
   });
   fs.createReadStream(file).pipe(res);

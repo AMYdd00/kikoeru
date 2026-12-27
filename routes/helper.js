@@ -6,10 +6,11 @@ const http = require('http');
 
 const router = express.Router();
 
-function proxyToHelper(helperBasePath, helperPort) {
+function proxyToHelper(helperBasePath, helperPort, opts) {
   helperPort = Number(helperPort) || 28900;
+  const allowAnon = !!(opts && opts.allowAnon);
   return function(req, res) {
-    if (!req.user || !req.user.name) {
+    if (!allowAnon && (!req.user || !req.user.name)) {
       return res.status(401).json({ error: '需要登录' });
     }
     const secret = String(process.env.HELPER_PROXY_SECRET || '');
@@ -27,8 +28,8 @@ function proxyToHelper(helperBasePath, helperPort) {
     delete headers.host;
     delete headers['content-length'];
     headers.host = 'host.docker.internal:' + helperPort;
-    headers['x-kikoeru-user'] = encodeURIComponent(String(req.user.name));
-    headers['x-kikoeru-group'] = encodeURIComponent(String(req.user.group || ''));
+    headers['x-kikoeru-user'] = req.user && req.user.name ? encodeURIComponent(String(req.user.name)) : '';
+    headers['x-kikoeru-group'] = req.user && req.user.group ? encodeURIComponent(String(req.user.group || '')) : '';
     headers['x-kikoeru-proxy-secret'] = secret;
 
     let payload = null;
@@ -64,6 +65,7 @@ router.use('/helper-recordings', proxyToHelper('/api/recordings', process.env.HE
 router.use('/helper/api/zh', proxyToHelper('/api/zh', process.env.HELPER_ZH_PORT || 28904));
 // Translation / zh-cache helper APIs also need the same-origin authenticated path
 // when Kikoeru is accessed through a reverse proxy or Tailscale Funnel.
+router.post('/helper/api/net-redeem', proxyToHelper('/api/net-redeem', 28900, { allowAnon: true }));
 router.use('/helper', proxyToHelper(''));
 
 module.exports = router;

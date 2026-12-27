@@ -20,7 +20,7 @@ router.get('/cover/:id',
 
     const rjcode = idNumberToCode(work_id);
     const type = req.query.type || 'main'; // 'main', 'sam', '240x240', '360x360'
-    res.sendFile(path.join(config.coverFolderDir, `${rjcode}_img_${type}.jpg`), (err) => {
+    res.sendFile(path.join(config.coverFolderDir, `${rjcode}_img_${type}.jpg`), { maxAge: 7 * 24 * 3600 * 1000 }, (err) => {
       if (err) {
         res.sendFile(path.join(__dirname, '../static/no-image.jpg'), (err2) => {
           if (err2) {

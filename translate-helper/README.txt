@@ -41,7 +41,7 @@ Windows 计划任务：
 页面会自动请求：
 http://<当前页面主机名>:28900
 
-如果 Kikoeru 是通过局域网 IP 打开的（例如 http://<你的局域网IP>:28888），
+如果 Kikoeru 是通过局域网 IP 打开的（例如 http://192.168.1.10:28888），
 手机会请求 http://<你的局域网IP>:28900，需要在 Windows 防火墙放行 28900 端口。
 
 如果 helper 不在同一台机器，可在浏览器控制台设置：
@@ -135,7 +135,7 @@ asmr.one 收藏夹同步（asmrone.js）
 /api/helper/api/asmrone/* 鉴权转发，按 x-kikoeru-user 隔离各账号数据。
 
 数据位置：
-  D:\server\kikoeru\sqlite\asmrone.sqlite3
+  ./sqlite/asmrone.sqlite3
 封面缓存：
   <coverRoot>\asmrone\<workId>.jpg
 
@@ -154,3 +154,24 @@ GET  /api/asmrone/cover/<workId>
 - 登录只换取 JWT Token 存入本机 sqlite，不保存明文密码；
 - 同步时自动匹配本地 db.sqlite3 的 t_work，将进度/评分写入对应用户的 t_review；
 - 默认复用 config.json 中的 nhentaiProxy 作为出站代理。
+
+TG 失效链接自动跳过（telegram.js）
+---------------------------------
+- 新增 tg_skipped_links 表，按 (owner, link_key) 记录确认失效/已删除/404/410/无权限/无图的源链接；
+- 后续「扫描收藏」会自动跳过已标记链接，不再重复下载报错；临时网络故障仍保留重试机会；
+- 手动单链导入仍会尝试抓取，成功后自动解除跳过标记；
+- 图片下载支持 .part 原子写入与单页断点续传。
+
+管理后台成员数据大小统计（user-storage.js）
+-------------------------------------------
+接口（仅 administrator 可访问）：
+GET  /api/admin/user-storage
+POST /api/admin/user-storage/refresh
+
+- 只读读取数据库，异步增量扫描音声、本子、TG 本子与录播磁盘占用；
+- 缓存写入 ./sqlite/storage-cache.sqlite3，启动后自动预热；
+- books / tg_books 按 owner 统计，共享音声库与录播目录归属主管理员。
+
+管理员局域网自动直连（可选）
+----------------------------
+在 config.json 可选配置 lanOrigin / wanOrigin 后，管理员在同一局域网访问时会自动切换为局域网连接，离开局域网后自动回退公网连接；不向前端或普通账号暴露服务器地址。
