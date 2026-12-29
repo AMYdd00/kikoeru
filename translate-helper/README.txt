@@ -12,7 +12,7 @@ Kikoeru 字幕翻译 helper
   copy config.example.json config.json
 
 手动启动（调试用）：双击 start-helper.bat，保持窗口打开。
-默认监听 0.0.0.0:28900，端口可在 config.json 修改。
+默认三个子服务全部仅监听本机回环地址（127.0.0.1:28900 / 28902 / 28904），不向局域网或公网暴露端口，统一由 Kikoeru 容器经 /api/helper* 同源代理并校验 helperProxySecret。
 
 自动启动（已安装）
 ------------------
@@ -36,16 +36,12 @@ Windows 计划任务：
   schtasks /Run   /TN "Kikoeru Translate Helper"
   schtasks /End   /TN "Kikoeru Translate Helper"
 
-浏览器访问
-----------
-页面会自动请求：
-http://<当前页面主机名>:28900
-
-如果 Kikoeru 是通过局域网 IP 打开的（例如 http://192.168.1.10:28888），
-手机会请求 http://<你的局域网IP>:28900，需要在 Windows 防火墙放行 28900 端口。
-
-如果 helper 不在同一台机器，可在浏览器控制台设置：
-localStorage.setItem('kikoeru-translate-endpoint', 'http://机器IP:28900')
+浏览器与网关访问
+----------------
+浏览器永远不会直连 28900 / 28902 / 28904 端口；所有请求统一通过 Kikoeru Web 端口下的
+/api/helper、/api/helper-books、/api/helper-telegram、/api/helper-recordings 同源转发。
+helper 除 /health 外的所有路由均强制校验 x-kikoeru-proxy-secret（与 Kikoeru 容器的 HELPER_PROXY_SECRET 一致）。
+watchdog 运行日志保存在 translate-helper/logs/*.log（单文件超过 5MB 自动轮转）。
 
 接口
 ----
@@ -172,6 +168,7 @@ POST /api/admin/user-storage/refresh
 - 缓存写入 ./sqlite/storage-cache.sqlite3，启动后自动预热；
 - books / tg_books 按 owner 统计，共享音声库与录播目录归属主管理员。
 
-管理员局域网自动直连（可选）
-----------------------------
-在 config.json 可选配置 lanOrigin / wanOrigin 后，管理员在同一局域网访问时会自动切换为局域网连接，离开局域网后自动回退公网连接；不向前端或普通账号暴露服务器地址。
+凭据静态加密与多线路自动无感切换
+--------------------------------
+- 凭据静态加密（http-common.js）：首次启动自动在本机生成 .credentials.key（不入库），对 SQLite 中保存的 nhentai API Key/Token、Telegram Session/API Hash、asmr.one JWT Token 自动进行 AES-256-GCM 静态加密（enc:v1:...）；
+- 多线路自动无感切换（可选）：在 config.json 可选配置 lanOrigin / wanOrigin（以及可选 lanHttpsOrigin）后，前端结合离线缓存外壳（sw.js + 本地磁盘缓存）自动识别家庭网络切换内网直连；处于内网时 0 定时轮询，按请求/流媒体超时（2.2s~2.5s）页内秒切公网并自动重试续播；处于公网前台时通过操作顺带+低频扫描自动回切内网，并对 iOS 桌面独立 WebApp（standalone）提供防越域弹窗保护，前端与公开接口零服务器地址暴露。

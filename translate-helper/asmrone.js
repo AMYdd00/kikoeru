@@ -7,7 +7,17 @@ const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
-const { DatabaseSync } = require('node:sqlite');
+const {
+  encryptSecret,
+  decryptSecret,
+  httpError,
+  verifyRequestContext,
+  readJsonBody,
+  sendJson: sendJsonCommon,
+  safeSendFile,
+  safeCurlDownload,
+  openSqlite,
+} = require('./http-common');
 
 const execFileAsync = promisify(execFile);
 const BASE = __dirname;
@@ -20,9 +30,7 @@ const coverDir = appConfig.asmroneCoverRoot || path.join(appConfig.coverRoot || 
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 fs.mkdirSync(coverDir, { recursive: true });
 
-const db = new DatabaseSync(dbPath);
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA busy_timeout = 5000;');
+const db = openSqlite(dbPath);
 db.exec(`
   CREATE TABLE IF NOT EXISTS asmrone_accounts (
     owner TEXT PRIMARY KEY,
@@ -90,14 +98,20 @@ db.exec(`
     synced_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (owner, work_id)
   );
+  CREATE INDEX IF NOT EXISTS idx_asmrone_pl_works_owner_work ON asmrone_playlist_works(owner, work_id);
 `);
 
-const MIRRORS = [
+const EXTRA_MIRRORS = Array.isArray(appConfig.asmroneMirrors)
+  ? appConfig.asmroneMirrors.map(s => String(s || '').trim().replace(/\/+$/, '')).filter(s => /^https:\/\/[a-z0-9.-]+$/i.test(s))
+  : [];
+const MIRRORS = Array.from(new Set([
   'https://api.asmr-200.com',
   'https://api.asmr-300.com',
   'https://api.asmr-100.com',
   'https://api.asmr.one',
-];
+  ...EXTRA_MIRRORS,
+]));
+const ALLOWED_MIRROR_SET = new Set(MIRRORS.map(m => m.toLowerCase()));
 const VALID_PROGRESS = new Set(['marked', 'listening', 'listened', 'replay', 'postponed']);
 const proxySecret = String(appConfig.helperProxySecret || '');
 
@@ -106,56 +120,31 @@ const proxySecret = String(appConfig.helperProxySecret || '');
   if (!row) {
     db.prepare('INSERT INTO asmrone_global_settings (key, value) VALUES (?, ?)').run('proxy', String(appConfig.nhentaiProxy || ''));
   }
+  const accs = db.prepare('SELECT owner, token, api_base FROM asmrone_accounts').all();
+  for (const a of accs) {
+    const cleanBase = a.api_base && a.api_base !== 'auto' && ALLOWED_MIRROR_SET.has(String(a.api_base).toLowerCase()) ? a.api_base : 'auto';
+    const needsEnc = a.token && !String(a.token).startsWith('enc:v1:');
+    if (needsEnc || cleanBase !== a.api_base) {
+      db.prepare('UPDATE asmrone_accounts SET token = ?, api_base = ? WHERE owner = ?')
+        .run(encryptSecret(a.token), cleanBase, a.owner);
+    }
+  }
 }
 
 function jsonError(message, status = 400, code = 'ASMRONE_ERROR') {
-  const err = new Error(message);
-  err.status = status;
-  err.code = code;
-  return err;
+  return httpError(status, code, message);
 }
 
 function sendJson(res, status, body) {
-  if (res.headersSent) return;
-  const data = JSON.stringify(body);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(data),
-    'Cache-Control': 'no-store',
-    'Access-Control-Allow-Origin': '*',
-  });
-  res.end(data);
+  return sendJsonCommon(res.req, res, status, body);
 }
 
 function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let raw = '';
-    req.on('data', chunk => {
-      raw += chunk;
-      if (raw.length > 2 * 1024 * 1024) {
-        reject(jsonError('请求体过大', 413, 'BODY_TOO_LARGE'));
-        req.destroy();
-      }
-    });
-    req.on('end', () => {
-      if (!raw.trim()) return resolve({});
-      try { resolve(JSON.parse(raw)); }
-      catch (e) { reject(jsonError('无效的 JSON 请求体', 400, 'BAD_JSON')); }
-    });
-    req.on('error', err => reject(jsonError(err.message || '读取请求失败', 400, 'READ_ERROR')));
-  });
+  return readJsonBody(req, 2 * 1024 * 1024);
 }
 
 function requestContext(req) {
-  if (!proxySecret || String(req.headers['x-kikoeru-proxy-secret'] || '') !== proxySecret) {
-    throw jsonError('未授权的 asmr.one 接口请求', 401, 'ASMRONE_UNAUTHORIZED');
-  }
-  let owner = String(req.headers['x-kikoeru-user'] || '');
-  try { owner = decodeURIComponent(owner); } catch (e) {}
-  owner = owner.trim();
-  if (!owner) throw jsonError('缺少用户身份', 401, 'ASMRONE_NO_USER');
-  const group = String(req.headers['x-kikoeru-group'] || '').trim();
-  return { owner, admin: group === 'administrator' };
+  return verifyRequestContext(req, proxySecret, { unauthCode: 'ASMRONE_UNAUTHORIZED', noUserCode: 'ASMRONE_NO_USER' });
 }
 
 function getProxy() {
@@ -164,13 +153,26 @@ function getProxy() {
 }
 
 function setProxy(value) {
-  db.prepare('INSERT INTO asmrone_global_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run('proxy', String(value || '').trim());
+  const s = String(value || '').trim();
+  if (s) {
+    let u;
+    try { u = new URL(s); } catch (e) { throw jsonError('代理地址格式无效', 400, 'BAD_PROXY'); }
+    if (!['http:', 'https:', 'socks5:', 'socks5h:', 'socks4:'].includes(u.protocol)) {
+      throw jsonError('不支持的代理协议: ' + u.protocol, 400, 'BAD_PROXY');
+    }
+  }
+  db.prepare('INSERT INTO asmrone_global_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run('proxy', s);
 }
 
 function normalizeApiBase(raw) {
   const s = String(raw || '').trim();
   if (!s || s === 'auto') return 'auto';
-  return s.replace(/\/+$/, '').replace(/\/api$/i, '');
+  const cleaned = s.replace(/\/+$/, '').replace(/\/api$/i, '').toLowerCase();
+  const matched = MIRRORS.find(m => m.toLowerCase() === cleaned);
+  if (!matched) {
+    throw jsonError('不支持自定义非官方 asmr.one 镜像地址', 400, 'ASMRONE_INVALID_MIRROR');
+  }
+  return matched;
 }
 
 function candidateBases(apiBase) {
@@ -194,16 +196,19 @@ function getAccount(owner) {
       last_sync_at: 0,
       last_sync_summary_json: '{}',
     };
+  } else {
+    row = Object.assign({}, row, { token: decryptSecret(row.token) });
   }
   return row;
 }
 
 function saveAccount(owner, patch) {
   const cur = getAccount(owner);
+  const plainToken = patch.token !== undefined ? String(patch.token || '').trim() : cur.token;
   const next = {
     owner,
     username: patch.username !== undefined ? String(patch.username || '').trim() : cur.username,
-    token: patch.token !== undefined ? String(patch.token || '').trim() : cur.token,
+    token: encryptSecret(plainToken),
     api_base: patch.api_base !== undefined ? normalizeApiBase(patch.api_base) : cur.api_base,
     sync_reviews: patch.sync_reviews !== undefined ? (patch.sync_reviews ? 1 : 0) : cur.sync_reviews,
     sync_playlists: patch.sync_playlists !== undefined ? (patch.sync_playlists ? 1 : 0) : cur.sync_playlists,
@@ -232,7 +237,7 @@ function saveAccount(owner, patch) {
     next.sync_reviews, next.sync_playlists, next.mark_playlist_works,
     next.include_liked_playlists, next.last_sync_at, next.last_sync_summary_json
   );
-  return next;
+  return Object.assign({}, next, { token: plainToken });
 }
 
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
@@ -252,7 +257,7 @@ function extractRemoteError(body, status) {
 async function curlJsonSingle(base, apiPath, options = {}) {
   const proxy = getProxy();
   for (let attempt = 0; attempt < 3; attempt++) {
-    const args = ['-sS', '-w', '\n__KIKOERU_HTTP__%{http_code}', '--max-time', String(options.timeout || 25)];
+    const args = ['-sS', '--proto', '=https', '--proto-redir', '=https', '-w', '\n__KIKOERU_HTTP__%{http_code}', '--max-time', String(options.timeout || 25)];
     if (proxy) args.push('--proxy', proxy);
     args.push('-H', 'Accept: application/json', '-H', 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) KikoeruSync/1.0');
     if (options.token) args.push('-H', 'Authorization: Bearer ' + options.token);
@@ -260,7 +265,7 @@ async function curlJsonSingle(base, apiPath, options = {}) {
     if (method !== 'GET') {
       args.push('-X', method, '-H', 'Content-Type: application/json', '--data-binary', JSON.stringify(options.body || {}));
     }
-    args.push(base + apiPath);
+    args.push('--', base + apiPath);
     let output;
     try {
       output = (await execFileAsync('curl.exe', args, { maxBuffer: 32 * 1024 * 1024, windowsHide: true })).stdout;
@@ -317,17 +322,23 @@ async function asmrRequest(apiBase, apiPath, options = {}) {
 }
 
 function openKikoeruDb(readOnly) {
-  const kdb = new DatabaseSync(kikoeruDbPath, readOnly ? { open: true, readOnly: true } : { open: true });
-  try { kdb.exec('PRAGMA busy_timeout = 5000;'); } catch (e) {}
-  return kdb;
+  return openSqlite(kikoeruDbPath, { readOnly: !!readOnly });
 }
 
-function getLocalWorkIdSet() {
+let cachedLocalIds = null;
+let cachedLocalIdsAt = 0;
+function getLocalWorkIdSet(forceRefresh) {
+  const now = Date.now();
+  if (!forceRefresh && cachedLocalIds && now - cachedLocalIdsAt < 8000) {
+    return cachedLocalIds;
+  }
   const kdb = openKikoeruDb(true);
   try {
     const rows = kdb.prepare('SELECT id FROM t_work').all();
     const set = new Set();
     for (const r of rows) set.add(Number(r.id));
+    cachedLocalIds = set;
+    cachedLocalIdsAt = now;
     return set;
   } finally {
     kdb.close();
@@ -819,9 +830,41 @@ function startSyncJob(owner) {
 }
 
 function buildWorksPayload(owner, rows, scope) {
-  const workIds = rows.map(r => Number(r.work_id));
-  const localMap = getLocalWorksMap(workIds);
-  const localReviews = getLocalReviewsMap(owner, workIds);
+  const localIdSet = getLocalWorkIdSet();
+  if (scope === 'remote') {
+    let localCount = 0;
+    let remoteOnlyCount = 0;
+    const out = [];
+    for (const r of rows) {
+      const id = Number(r.work_id);
+      if (localIdSet.has(id)) {
+        localCount++;
+        continue;
+      }
+      remoteOnlyCount++;
+      out.push({
+        id,
+        title: r.title || ('RJ' + id),
+        release: r.release || '',
+        dl_count: Number(r.dl_count) || 0,
+        duration: Number(r.duration) || 0,
+        circle: { id: 0, name: r.circle_name || '' },
+        vas: safeJson(r.vas_json, []),
+        tags: safeJson(r.tags_json, []),
+        inLocal: false,
+        progress: r.progress || '',
+        userRating: r.rating != null ? r.rating : null,
+        asmroneProgress: r.progress || '',
+        asmroneRating: r.rating != null ? r.rating : null,
+        remoteCoverUrl: r.cover_url || '',
+      });
+    }
+    return { works: out, totalCount: rows.length, localCount, remoteOnlyCount };
+  }
+
+  const localCandidateIds = rows.map(r => Number(r.work_id)).filter(id => localIdSet.has(id));
+  const localMap = getLocalWorksMap(localCandidateIds);
+  const localReviews = getLocalReviewsMap(owner, localCandidateIds);
   const out = [];
   let localCount = 0;
   let remoteOnlyCount = 0;
@@ -869,11 +912,17 @@ function coverFileFor(workId) {
 }
 
 const coverInFlight = new Map();
+const failedCovers = new Map();
+const COVER_FAIL_TTL_MS = 30 * 60 * 1000;
+
 async function ensureCoverFile(owner, workId) {
   const id = Number(workId);
   if (!Number.isFinite(id) || id <= 0) throw jsonError('无效的作品 ID', 400, 'BAD_WORK_ID');
   const dest = coverFileFor(id);
   if (fs.existsSync(dest) && fs.statSync(dest).size > 200) return dest;
+  const failUntil = failedCovers.get(id) || 0;
+  if (failUntil > Date.now()) throw jsonError('封面暂不可用', 404, 'COVER_NOT_FOUND');
+  if (failUntil) failedCovers.delete(id);
   if (coverInFlight.has(id)) return coverInFlight.get(id);
 
   const task = (async () => {
@@ -881,26 +930,29 @@ async function ensureCoverFile(owner, workId) {
     const row = db.prepare('SELECT cover_url FROM asmrone_playlist_works WHERE owner = ? AND work_id = ? LIMIT 1').get(owner, id)
       || db.prepare('SELECT cover_url FROM asmrone_reviews WHERE owner = ? AND work_id = ? LIMIT 1').get(owner, id);
     const urls = [];
-    if (row && row.cover_url) urls.push(String(row.cover_url));
+    if (row && row.cover_url && /^https:\/\//i.test(String(row.cover_url))) {
+      urls.push(String(row.cover_url));
+    }
     for (const base of candidateBases(account.api_base)) {
       const u = base + '/api/cover/' + id + '.jpg?type=main';
       if (!urls.includes(u)) urls.push(u);
     }
     const proxy = getProxy();
-    const tmp = dest + '.tmp.' + process.pid + '.' + Date.now();
     for (const url of urls) {
-      const args = ['-sS', '-L', '--fail', '--max-time', '20', '-o', tmp];
-      if (proxy) args.push('--proxy', proxy);
-      args.push('-H', 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) KikoeruSync/1.0', url);
       try {
-        await execFileAsync('curl.exe', args, { maxBuffer: 4 * 1024 * 1024, windowsHide: true });
-        if (fs.existsSync(tmp) && fs.statSync(tmp).size > 200) {
-          fs.renameSync(tmp, dest);
-          return dest;
-        }
+        await safeCurlDownload(url, dest, {
+          allowHttp: false,
+          proxy,
+          timeoutSec: 20,
+          minBytes: 200,
+          expectImage: true,
+          userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) KikoeruSync/1.0',
+        });
+        return dest;
       } catch (e) {}
-      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e) {}
     }
+    failedCovers.set(id, Date.now() + COVER_FAIL_TTL_MS);
+    if (failedCovers.size > 2000) failedCovers.delete(failedCovers.keys().next().value);
     throw jsonError('封面下载失败', 404, 'COVER_NOT_FOUND');
   })();
   coverInFlight.set(id, task);
@@ -908,15 +960,11 @@ async function ensureCoverFile(owner, workId) {
   finally { coverInFlight.delete(id); }
 }
 
-function sendCoverFile(res, file) {
-  if (!file || !fs.existsSync(file)) throw jsonError('封面不存在', 404, 'COVER_NOT_FOUND');
-  res.writeHead(200, {
-    'Content-Type': 'image/jpeg',
-    'Content-Length': fs.statSync(file).size,
-    'Cache-Control': 'private, max-age=86400',
-    'Access-Control-Allow-Origin': '*',
+function sendCoverFile(req, res, file) {
+  return safeSendFile(req, res, file, [coverDir], {
+    contentType: 'image/jpeg',
+    cacheControl: 'private, max-age=86400',
   });
-  fs.createReadStream(file).pipe(res);
 }
 
 async function handle(req, res, url) {
@@ -1085,9 +1133,9 @@ async function handle(req, res, url) {
     }
 
     const coverMatch = p.match(/^\/api\/asmrone\/cover\/(\d+)$/);
-    if (req.method === 'GET' && coverMatch) {
+    if ((req.method === 'GET' || req.method === 'HEAD') && coverMatch) {
       const file = await ensureCoverFile(ctx.owner, Number(coverMatch[1]));
-      return sendCoverFile(res, file);
+      return sendCoverFile(req, res, file);
     }
 
     return sendJson(res, 404, { error: 'Not found' });

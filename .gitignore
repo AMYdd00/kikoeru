@@ -149,6 +149,8 @@ translate-helper/package-lock.json
 !.env.example
 *.sqlite
 *.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
 *.db
 *.db-shm
 *.db-wal
@@ -156,6 +158,11 @@ translate-helper/package-lock.json
 *.key
 *.p12
 *.pfx
+*.bak
+.credentials.key
+backups/
+translate-helper/.credentials.key
+translate-helper/logs/
 translate-helper/*.log
 translate-helper/latest.log
 translate-helper/*.session

@@ -27,7 +27,7 @@ const voiceWorkDefaultPath = () => {
 const defaultConfig = {
   version: pjson.version,
   production: process.env.NODE_ENV === 'production' ? true : false,
-  dbBusyTimeout: 1000,
+  dbBusyTimeout: 5000,
   checkUpdate: true,
   checkBetaUpdate: false,
   maxParallelism: 16,

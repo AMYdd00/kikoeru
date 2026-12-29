@@ -5,7 +5,7 @@
 > 所有翻译都在你自己的电脑上完成，不上传音声、字幕或文本到在线翻译服务。
 
 - 仓库：<https://github.com/AMYdd00/kikoeru>
-- 前端静态资源版本：`v249`（发布时同步更新 `dist/app-version.json` 与 `dist-new/app-version.json` 的 `version`；需要提前显示更新中时把 `updating.json` 的 `updating` 设为 `true`，完成后设回 `false`）
+- 前端静态资源版本：`v260`（发布时同步更新 `dist/app-version.json` 与 `dist-new/app-version.json` 的 `version`；需要提前显示更新中时把 `updating.json` 的 `updating` 设为 `true`，完成后设回 `false`）
 - 许可证：GPL-3.0
 
 ---
@@ -216,6 +216,10 @@ services:
   kikoeru:
     image: kikoeru-custom:latest
     container_name: kikoeru
+    environment:
+      HELPER_PROXY_SECRET: "replace-with-random-secret"
+      HELPER_BOOKS_PORT: "28902"
+      HELPER_ZH_PORT: "28904"
     ports:
       - "8888:8888"
     volumes:
@@ -355,7 +359,7 @@ Copy-Item config.example.json config.json
 | `coverRoot` | 本子封面目录 |
 | `recordingRoots` | 录播根目录数组，可写字符串路径，或 `{ "name": "显示名称", "path": "目录" }`；支持可选分类/别名/去重配置（`recordingAliases` 等） |
 | `recordingCoverRoot` | 录播视频缩略图缓存目录（可选，默认在 sqlite 目录下的 `recordings-covers`） |
-| `lanOrigin` / `wanOrigin` | 可选，默认留空；仅用于管理员在同一局域网下自动直连内网并无感回退 |
+| `lanOrigin` / `wanOrigin` / `lanHttpsOrigin` | 可选，默认留空；配置后支持全自动识别家庭网络切换内网直连、出门请求/流媒体超时秒切公网及 iOS 桌面 WebApp 无刷新热切换 |
 
 > `dbPath` 和 `zhCachePath` 必须是 Windows 宿主机路径，不是 Docker 容器内路径。
 
@@ -497,20 +501,18 @@ Invoke-RestMethod http://127.0.0.1:31234/v1/models
 
 能看到 `hy-mt3-1.8b` 即可。
 
-### 8.4 验证 helper 能连上模型
+### 8.4 验证 helper 汉化子服务运行正常
+
+`zh-service.js` 默认仅监听本机回环 `127.0.0.1:28904`（接口由 Kikoeru 容器经 `/api/helper/api/zh/*` 携带代理密钥转发）：
 
 ```powershell
-Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
+Invoke-WebRequest http://127.0.0.1:28904/health
 ```
 
 返回：
 
 ```json
-{
-  "ready": true,
-  "model": "hy-mt3-1.8b",
-  "cacheCount": 0
-}
+{"ok":true,"service":"kikoeru-zh-helper","port":28904}
 ```
 
 ### 8.5 使用全面汉化
@@ -827,7 +829,7 @@ https://t.me/c/<内部频道ID>/<消息ID>
 ### 10.8 本子按账号隔离
 
 - 本子 / TG 本子按当前登录的 Kikoeru 用户名隔离，其他账号看不到，也无法通过本子 ID 访问封面或页面；
-- 启用 `auth` 后，浏览器通过 Kikoeru 后端的 `/api/helper-books`、`/api/helper-telegram` 代理访问 helper，不再直接访问宿主机的 `28900`，因此通过 Tailscale Funnel 或反向代理访问也能正常加载；
+- 启用 `auth` 后，浏览器通过 Kikoeru 后端的 `/api/helper-books`、`/api/helper-telegram`、`/api/helper-recordings`、`/api/helper` 同源代理访问 helper，helper 三个子进程全部仅监听 `127.0.0.1`，因此通过公网反向代理或内网访问都能安全加载；
 - 翻译 / 中文缓存等 helper 接口也统一走 `/api/helper` 同源代理，不再要求访问者直连 `28900`；
 - 页面加载、音声缓冲和本子图片加载时，右上角会显示实时加载速度；页面切换、音频缓冲和本子预览/阅读共用同一套测速显示。
 - 代理会校验登录 JWT，并把用户名和用户组传给 helper；helper 使用 `helperProxySecret` 校验请求确实来自 Kikoeru 后端；
@@ -905,6 +907,12 @@ https://t.me/c/<内部频道ID>/<消息ID>
   - **管理员局域网自动直连**：支持管理员在同一局域网下自动加密切换至内网连接并在断开时无感回退，前端与公开接口不暴露任何服务器地址；
   - **公网与缓存性能优化**：连接状态改为单请求自适应低频心跳与非打断式更新提示；自托管图标字体与 `socket.io`；封面启用无 Token URL、响应式缩略图与 7 天缓存；顶栏保持左右对称；「加载网速」默认关闭；
   - **管理后台成员数据大小统计**：「成员」页新增总磁盘占用概览卡片与各账号「数据大小」列（`translate-helper/user-storage.js`，增量缓存于 `sqlite/storage-cache.sqlite3`）。
+- **全栈安全加固、录播瀑布流与多线路无感切换（`v250`–`v260`）**：
+  - **录播页瀑布流自适应高度**：录播列表由等高行 CSS Grid 改为与音声、本子、收藏一致的多列瀑布流布局，卡片高度按实际标题/来源内容自适应，不再强制同排等高，并实时响应列数滑块与窗口宽度变化；
+  - **多线路全自动无感切换与离线外壳缓存（`sw.js` + `net-switch.js`）**：移除独立手动切换开关；通过本地浏览器离线外壳缓存与 HTTPS Service Worker，解决内网标签页在离家后无法启动的问题；采用单向智能策略——处于内网时 **0 定时扫描**，出门断网靠 API/流媒体超时（`2.2s~2.5s`）页内无刷新秒切公网并自动透明重试续播；处于公网前台时通过操作顺带检测（15s 节流）与低频扫描（25s）自动回切内网；针对 iOS「添加到主屏幕」独立 WebApp 提供防越域弹窗保护与 `<head>` 首屏预渲染主题同步，前端与公开接口零服务器地址暴露；
+  - **账号密码长度规则统一**：注册与后台新增用户统一为用户名 `2~32` 位、密码 `3~64` 位，登录兼容已有短用户名账号，完整透传 `422` 校验提示；
+  - **辅助服务隔离与凭据静态加密**：`server.js`（`28900`）、`books-service.js`（`28902`）、`zh-service.js`（`28904`）彻底解耦为独立进程（新增 `http-common.js` 与 `zh.js`），全部仅绑定 `127.0.0.1` 并强制校验 `x-kikoeru-proxy-secret`；`watchdog.js` 增加 `translate-helper/logs/` 5MB 日志自动轮转；SQLite 中保存的 nhentai API Key/Token、Telegram Session/API Hash、`asmr.one` Token 基于本机 `.credentials.key` 自动进行 AES-256-GCM 静态加密；
+  - **数据库与前端稳定性修复**：自动迁移 `tg_books` 多用户 `UNIQUE(owner, source_url)` 与 `tg_link_tags` 账号隔离主键，补齐复合索引与 `PRAGMA busy_timeout = 5000`；修复封面 `type` 参数路径限制、SSRF 协议限制、压缩包软链接清理、前端 DOM XSS 转义、播放列表跨曲目同名字幕错配、「关闭字幕」设置生效以及本子详情百页预览懒加载。
 
 ---
 
@@ -913,7 +921,7 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - 侧边菜单「录播」是管理员页面，读取 helper `config.json` 的 `recordingRoots`；
 - 支持 mp4 / mkv / webm / mov 视频和 m4a / mp3 / aac / wav / flac 等音频；同一个文件名（去掉扩展名）的多种格式会合并成一张卡片，在播放页可切换 MP4 / M4A 等版本；
 - 录播目录按日期倒序显示，可按来源筛选和搜索标题；视频缩略图由 ffmpeg 从视频中截取并缓存到 `recordingCoverRoot`，音频或取帧失败时显示占位图；
-- 录播卡片只保留封面和标题：封面左上角显示「有音频 / 无音频」，右上角显示总时长；日期、来源、格式等文字不再占用卡片正文高度。时长/音轨信息由后台 ffprobe 探测并缓存到 Kikoeru 数据目录的 `recordings-meta-cache.json`，首次加载后自动刷新补齐；
+- 录播列表采用与音声、本子一致的多列瀑布流布局（按最短列排布，不强制同排卡片等高，实时响应列数滑块与窗口宽度变化）；封面显示「无音频」提示、素/荤分类角标与总时长，正文显示清洗日期前缀后的标题以及来源与日期；时长/音轨/视频编码由后台异步 ffprobe 探测并缓存到 Kikoeru 数据目录的 `recordings-meta-cache.json`，首次加载后自动刷新补齐；
 - 播放页使用浏览器原生视频/音频播放器，支持拖动进度（管理员通过同源代理流式播放，支持 Range 请求）；文件缺失或损坏时会提示无法播放；
 - 视频播放页提供「仅播放音频」按钮：切换到 `<audio>` 播放（优先使用同名 M4A 等音频版本，没有音频版本时直接从 MP4 播放音轨），用于手机锁屏后继续播放；切换时保留当前播放时间和播放/暂停状态，音频模式中也可点「显示视频」切回；
 - 视频播放/切音频/切换格式/返回录播时都会保留当前播放时间和播放状态；播放器显示「正在加载」「缓冲中」「网络较慢」等状态，不再无提示卡住；
@@ -980,17 +988,20 @@ kikoeru-source/
 ├── filesystem/                # 扫描 / 目录 / 字幕关联
 ├── routes/                    # API 路由
 ├── scraper/                   # 元数据抓取
-├── dist-new/                  # 原生前端源文件
+├── dist-new/                  # 原生前端源文件（含 sw.js 离线外壳）
 ├── dist/                      # 运行时前端
-├── translate-helper/          # 本地翻译 helper
-│   ├── server.js
+├── translate-helper/          # 本地辅助服务（仅监听 127.0.0.1）
+│   ├── http-common.js         # 代理鉴权 / AES-256-GCM 凭据加密 / SSRF 防护
+│   ├── server.js              # Whisper 翻译 / TG 导入 / asmr.one / 路由辅助 (28900)
 │   ├── asmrone.js
 │   ├── books.js
-│   ├── books-service.js
+│   ├── books-service.js       # 本子图库 / TG 标签 / 录播只读服务 (28902)
 │   ├── recordings.js
 │   ├── telegram.js
+│   ├── telegram-tags.js
 │   ├── user-storage.js
-│   ├── zh-service.js
+│   ├── zh.js                  # 本地 LLM 全面汉化核心与缓存队列
+│   ├── zh-service.js          # 独立全面汉化服务 (28904)
 │   ├── config.example.json
 │   ├── install-autostart.js
 │   ├── watchdog.js
@@ -1041,7 +1052,7 @@ kikoeru-source/
 
 1. LM Studio 是否加载了模型；
 2. Local Server 是否是 `31234`；
-3. `http://127.0.0.1:28900/api/zh/status` 是否 `ready:true`；
+3. `http://127.0.0.1:28904/health` 是否正常返回，网页登录管理员后访问 `/api/helper/api/zh/status` 是否 `ready:true`；
 4. `config.json` 的 `llmModel` 是否与 LM Studio 模型名一致；
 5. 浏览器是否硬刷新过。
 
@@ -1145,8 +1156,13 @@ sqlite\zh-cache.sqlite3
 
 ```powershell
 node --check dist/js/app.js
+node --check dist/js/net-switch.js
 node --check dist/js/player.js
+node --check translate-helper/http-common.js
 node --check translate-helper/server.js
+node --check translate-helper/zh.js
+node --check translate-helper/zh-service.js
+node --check translate-helper/books-service.js
 node --check translate-helper/asmrone.js
 node --check translate-helper/books.js
 node --check translate-helper/user-storage.js
@@ -1155,17 +1171,18 @@ node --check translate-helper/user-storage.js
 资源版本：
 
 ```text
-dist/index.html 当前 ?v=249
+dist/index.html 当前 ?v=260
 ```
 
-修改前端后同时更新 `?v=`，避免浏览器继续使用旧缓存。
+修改前端后同时更新 `?v=` 与 `app-version.json`，避免浏览器继续使用旧缓存。
 
 检查服务：
 
 ```powershell
 Invoke-WebRequest http://127.0.0.1:8888/
 Invoke-WebRequest http://127.0.0.1:28900/health
-Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
+Invoke-WebRequest http://127.0.0.1:28902/health
+Invoke-WebRequest http://127.0.0.1:28904/health
 ```
 
 ---
@@ -1173,10 +1190,9 @@ Invoke-WebRequest http://127.0.0.1:28900/api/zh/status
 ## 16. 安全与隐私
 
 - 音声、字幕、封面和数据库不要提交到 GitHub；
-- `translate-helper/config.json` 不要提交，里面可能有本机路径；
-- `28900` 端口不要直接暴露到公网；
-- 本子同步需要 nhentai API Key/Token，只填写在本机设置页，不要提交到仓库或发到聊天；
-- `asmr.one` 同步仅保存换取到的 JWT Token 到本机 `sqlite/asmrone.sqlite3`（按 Kikoeru 账号隔离，不保存明文密码），同样不会提交到 GitHub；
+- `translate-helper/config.json` 与 `translate-helper/.credentials.key` 不要提交，里面包含本机路径与本地静态加密密钥；
+- `28900` / `28902` / `28904` 端口默认仅监听 `127.0.0.1`，不要直接暴露到局域网或公网；
+- 本子同步需要 nhentai API Key/Token，Telegram 与 `asmr.one` 仅保存登录态凭据，这些凭据在本机 SQLite 中均已通过 `.credentials.key` 进行 AES-256-GCM 静态加密，不要提交到仓库或发到聊天；
 - 本子下载内容只保存在本机仓库目录；
 - 如果要在局域网以外访问，请使用反向代理、VPN 或认证；
 - `clientId` 只是浏览器会话隔离，不是强认证；

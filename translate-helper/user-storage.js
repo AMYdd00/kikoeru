@@ -37,7 +37,8 @@ function ensureCacheDb() {
   if (cacheDb) return cacheDb;
   fs.mkdirSync(path.dirname(CACHE_DB_PATH), { recursive: true });
   cacheDb = new DatabaseSync(CACHE_DB_PATH);
-  cacheDb.exec('PRAGMA journal_mode = WAL;');
+  cacheDb.exec('PRAGMA busy_timeout = 5000;');
+  cacheDb.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
   cacheDb.exec(`
     CREATE TABLE IF NOT EXISTS item_sizes (
       kind TEXT NOT NULL,
@@ -90,6 +91,7 @@ function withReadOnlyDb(dbPath, fn, fallback) {
   let db;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
+    try { db.exec('PRAGMA busy_timeout = 5000;'); } catch (_) {}
     return fn(db);
   } catch (e) {
     console.error('[user-storage] read error for', dbPath, e.message);
@@ -640,23 +642,40 @@ function runBackgroundScan(force) {
       }
       await Promise.all(workers);
       try { ensureCacheDb().exec('PRAGMA wal_checkpoint(PASSIVE);'); } catch (e) {}
+      cachedReport = null;
     } catch (e) {
       scanState.lastError = e.message || String(e);
       console.error('[user-storage] background scan failed:', e.message);
     } finally {
       scanState.running = false;
       scanState.lastFinishedAt = Date.now();
+      cachedReport = null;
     }
   })();
 
   return true;
 }
 
+let cachedReport = null;
+let cachedReportAt = 0;
+const REPORT_CACHE_TTL_MS = 15000;
+
 function getStorageReport(opts) {
   const force = !!(opts && opts.force);
+  const now = Date.now();
+
+  if (!force && cachedReport && now - cachedReportAt < REPORT_CACHE_TTL_MS) {
+    return Object.assign({}, cachedReport, {
+      scanning: scanState.running,
+      progress: {
+        done: scanState.done,
+        total: scanState.total,
+      },
+    });
+  }
+
   const snapshot = loadSnapshot();
   const cacheMap = readCacheMap();
-  const now = Date.now();
 
   if (force && !scanState.running) {
     runBackgroundScan(true);
@@ -667,7 +686,7 @@ function getStorageReport(opts) {
   }
 
   const agg = aggregateReport(snapshot, cacheMap);
-  return {
+  const result = {
     ok: true,
     scanning: scanState.running,
     progress: {
@@ -678,6 +697,9 @@ function getStorageReport(opts) {
     totals: agg.totals,
     users: agg.users,
   };
+  cachedReport = result;
+  cachedReportAt = now;
+  return result;
 }
 
 function warmStorageCache() {

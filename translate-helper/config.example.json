@@ -1,5 +1,7 @@
 {
   "port": 28900,
+  "booksServicePort": 28902,
+  "zhServicePort": 28904,
   "dbPath": "C:\\kikoeru\\sqlite\\db.sqlite3",
   "libraryRoots": {
     "DLsite": "C:\\media"
@@ -14,7 +16,6 @@
   "telegramRoot": "C:\\kikoeru\\telegram-books",
   "telegramCoverRoot": "C:\\kikoeru\\books\\covers\\telegram",
   "helperProxySecret": "replace-with-random-secret",
-  "booksServicePort": 28902,
   "logFile": "latest.log",
   "ffprobe": "C:\\ffmpeg\\bin\\ffprobe.exe",
   "llmBaseUrl": "http://127.0.0.1:31234/v1",
@@ -32,6 +33,7 @@
   ],
   "recordingCoverRoot": "C:\\kikoeru\\books\\covers\\recordings",
   "lanOrigin": "",
+  "lanHttpsOrigin": "",
   "lanPort": 28888,
   "wanOrigin": ""
 }

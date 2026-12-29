@@ -188,13 +188,16 @@ var allWorks = [];
     wrapped.__netSpeedWrapped = true;
     window.fetch = wrapped;
   }
-  function netInstallSpeedObservers() {
-    if (window.__netSpeedObserversReady) return;
-    window.__netSpeedObserversReady = true;
-    netInstallFetchMeter();
-    try {
-      if ('PerformanceObserver' in window) {
-        var perfObserver = new PerformanceObserver(function(list) {
+  var netSpeedPerfObserver = null;
+  var netSpeedImageObserver = null;
+  var netSpeedIntervalTimer = 0;
+
+  function netEnableHeavySpeedTrackers() {
+    if (!netSpeedEnabled) return;
+    if (!netSpeedPerfObserver && 'PerformanceObserver' in window) {
+      try {
+        netSpeedPerfObserver = new PerformanceObserver(function(list) {
+          if (!netSpeedEnabled) return;
           list.getEntries().forEach(function(entry) {
             if (entry.entryType !== 'resource' || entry.initiatorType !== 'img') return;
             var bytes = Number(entry.transferSize || entry.encodedBodySize || 0);
@@ -204,23 +207,42 @@ var allWorks = [];
           });
           if (netSpeedState.imageSamples.length > 400) netSpeedState.imageSamples.splice(0, netSpeedState.imageSamples.length - 400);
         });
-        perfObserver.observe({ type: 'resource', buffered: true });
-      }
-    } catch (e) {}
-    try {
-      var imageObserver = new MutationObserver(function(mutations) {
-        mutations.forEach(function(mutation) {
-          if (mutation.type === 'attributes' && mutation.target && mutation.target.tagName === 'IMG') netTrackImage(mutation.target);
-          if (mutation.type === 'childList') {
-            mutation.addedNodes.forEach(function(node) { if (node.nodeType === 1) netScanImages(node); });
-          }
+        netSpeedPerfObserver.observe({ type: 'resource', buffered: true });
+      } catch (e) { netSpeedPerfObserver = null; }
+    }
+    if (!netSpeedImageObserver && 'MutationObserver' in window && document.body) {
+      try {
+        netSpeedImageObserver = new MutationObserver(function(mutations) {
+          if (!netSpeedEnabled) return;
+          mutations.forEach(function(mutation) {
+            if (mutation.type === 'attributes' && mutation.target && mutation.target.tagName === 'IMG') netTrackImage(mutation.target);
+            if (mutation.type === 'childList') {
+              mutation.addedNodes.forEach(function(node) { if (node.nodeType === 1) netScanImages(node); });
+            }
+          });
         });
-      });
-      imageObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
-    } catch (e) {}
+        netSpeedImageObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+      } catch (e) { netSpeedImageObserver = null; }
+    }
     document.querySelectorAll('img').forEach(netTrackImage);
-    setInterval(netUpdateSpeedUI, 250);
-    netUpdateSpeedUI();
+    if (!netSpeedIntervalTimer) netSpeedIntervalTimer = setInterval(netUpdateSpeedUI, 250);
+  }
+
+  function netDisableHeavySpeedTrackers() {
+    if (netSpeedIntervalTimer) { clearInterval(netSpeedIntervalTimer); netSpeedIntervalTimer = 0; }
+    if (netSpeedImageObserver) { try { netSpeedImageObserver.disconnect(); } catch (e) {} netSpeedImageObserver = null; }
+    if (netSpeedPerfObserver) { try { netSpeedPerfObserver.disconnect(); } catch (e) {} netSpeedPerfObserver = null; }
+    netSpeedState.activeImages.clear();
+  }
+
+  function netInstallSpeedObservers() {
+    if (window.__netSpeedObserversReady) return;
+    window.__netSpeedObserversReady = true;
+    netInstallFetchMeter();
+    if (netSpeedEnabled) {
+      netEnableHeavySpeedTrackers();
+      netUpdateSpeedUI();
+    }
   }
   function netUpdateSpeedUI() {
     var el = document.getElementById('netSpeed');
@@ -288,12 +310,43 @@ var allWorks = [];
     localStorage.setItem(NET_SPEED_KEY, netSpeedEnabled ? '1' : '0');
     renderNetSpeedToggle();
     if (netSpeedEnabled) {
+      netEnableHeavySpeedTrackers();
       netUpdateSpeedUI();
     } else {
+      netDisableHeavySpeedTrackers();
       var el = document.getElementById('netSpeed');
       if (el) el.classList.add('hidden');
     }
     toast(netSpeedEnabled ? '已开启加载网速' : '已关闭加载网速');
+  };
+
+  function getMediaArtworkMode() {
+    if (window.Player && Player.getArtworkMode) return Player.getArtworkMode();
+    try { return localStorage.getItem('kikoeru-media-artwork-mode') === 'icon' ? 'icon' : 'cover'; } catch (e) { return 'cover'; }
+  }
+  function renderMediaArtworkToggle() {
+    var btn = document.getElementById('mediaArtworkMenuBtn');
+    if (!btn) return;
+    var showCover = getMediaArtworkMode() !== 'icon';
+    btn.classList.toggle('on', showCover);
+    btn.setAttribute('aria-pressed', showCover ? 'true' : 'false');
+    var desc = document.getElementById('mediaArtworkMenuDesc');
+    if (desc) desc.textContent = showCover ? '后台显示音声封面' : '后台显示网站图标';
+  }
+  self.toggleMediaArtwork = function() {
+    var next = getMediaArtworkMode() === 'icon' ? 'cover' : 'icon';
+    if (window.Player && Player.setArtworkMode) {
+      Player.setArtworkMode(next);
+    } else {
+      try { localStorage.setItem('kikoeru-media-artwork-mode', next); } catch (e) {}
+    }
+    renderMediaArtworkToggle();
+    if (recordingUiActive()) {
+      recordingApplyMediaSession(recordingSession);
+    } else if (window.Player && Player.refreshMediaSession) {
+      Player.refreshMediaSession();
+    }
+    toast(next === 'cover' ? '锁屏与后台将显示音声封面' : '锁屏与后台将显示网站图标');
   };
 
   function netAudioStreamUrl(track) {
@@ -414,7 +467,8 @@ var allWorks = [];
   var zhPriority = new Map();     // base text -> priority
   var zhInFlight = new Set();
   var zhTextCache = new Map();
-  var zhOriginalNodes = new Map();
+  var zhOriginalNodes = new WeakMap();
+  var zhApplyingDom = false;
   var zhFailedTexts = new Set();
   var zhRetryCounts = new Map();
   var zhSubtitlePending = new Set();
@@ -428,26 +482,41 @@ var allWorks = [];
   var zhLoadingHoldUntil = 0;
   var zhServiceWarned = false;
   var zhLoadingHideTimer = 0;
-  var ZH_FLASH_SELECTOR = '.work-title, .work-detail-info h1, .track-title, .file-name, .folder-name, .collection-title, #pageTitle, .title-seg, #playerSubtitle, #miniSubtitle, .book-card-title, .book-detail-title, .book-tag-name, .book-reader-title';
+  var ZH_FLASH_SELECTOR = '.work-title, .work-detail-info h1, .track-title, .file-name, .folder-name, .collection-title, #pageTitle, .title-seg, #playerSubtitle, #miniSubtitle, .book-card-title, .book-detail-title, .book-tag-name, .book-reader-title, .recording-card-title, .recording-player-title';
   var ZH_SELECTOR = [
     '.work-title',
     '.work-detail-info h1',
     '.track-title', '.file-name', '.folder-name', '.path-crumb',
     '.collection-title',
     '#pageTitle', '#playerTopTitle', '#playerTrackTitle', '#miniTitle', '.title-seg',
-    '.book-card-title', '.book-detail-title', '.book-tag-name', '.book-reader-title'
+    '.book-card-title', '.book-detail-title', '.book-tag-name', '.book-reader-title',
+    '.recording-card-title', '.recording-player-title'
   ].join(',');
+
+  function helperAuthHeaders(extra) {
+    var h = Object.assign({}, extra || {});
+    var token = API.getToken();
+    if (token) h['Authorization'] = 'Bearer ' + token.replace(/^Bearer\s+/i, '');
+    return h;
+  }
+
+  function helperFetchWithRetry(buildUrl, init, timeoutMs) {
+    if (window.NetSwitch && window.NetSwitch.fetchWithFailover) {
+      return window.NetSwitch.fetchWithFailover(buildUrl, init, { timeoutMs: timeoutMs });
+    }
+    return fetch(buildUrl(), init);
+  }
 
   function zhEndpoint() {
     return translateEndpoint() + '/api/zh/translate';
   }
 
   function zhRequest(texts) {
-    return fetch(withHelperToken(zhEndpoint()), {
+    return helperFetchWithRetry(zhEndpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: helperAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ texts: texts })
-    }).then(function(res) {
+    }, 60000).then(function(res) {
       if (!res.ok) throw new Error('HTTP ' + res.status);
       return res.json();
     }).then(function(data) {
@@ -487,9 +556,9 @@ var allWorks = [];
       bases.push(base);
     });
     for (var i = 0; i < bases.length; i += 80) {
-      fetch(withHelperToken(translateEndpoint() + '/api/zh/prefetch'), {
+      fetch(translateEndpoint() + '/api/zh/prefetch', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: helperAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ texts: bases.slice(i, i + 80) })
       }).catch(function() {});
     }
@@ -509,9 +578,9 @@ var allWorks = [];
     texts.sort(function(a, b) { return (zhPriority.get(b) || 0) - (zhPriority.get(a) || 0); });
     for (var i = 0; i < texts.length; i += 80) {
       var chunk = texts.slice(i, i + 80);
-      fetch(withHelperToken(translateEndpoint() + '/api/zh/prefetch'), {
+      fetch(translateEndpoint() + '/api/zh/prefetch', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: helperAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ texts: chunk }),
         keepalive: true
       }).catch(function() {});
@@ -551,7 +620,12 @@ var allWorks = [];
 
     function commit() {
       if (!node.isConnected || !fullChinese) return;
-      node.nodeValue = full;
+      zhApplyingDom = true;
+      try {
+        node.nodeValue = full;
+      } finally {
+        zhApplyingDom = false;
+      }
       node.__zhTranslated = full;
       node._zhApplyPending = '';
       if (node.__zhBase) zhRenderedTexts.add(node.__zhBase);
@@ -587,7 +661,7 @@ var allWorks = [];
     if (!el || el.id !== 'pageTitle') return false;
     var value = String(text || '').trim();
     if (/^Kikoeru$/i.test(value)) return true;
-    return /^(我的收藏|搜索结果|管理后台|设置|登录|注册|首页|收藏|本子|阅读|TG本子)$/.test(value);
+    return /^(我的收藏|搜索结果|管理后台|设置|登录|注册|首页|收藏|本子|阅读|TG本子|录播)$/.test(value);
   }
 
   function zhEnqueueTextNode(node) {
@@ -626,8 +700,8 @@ var allWorks = [];
     var priority = 20;
     if (host && host.closest) {
       if (host.closest('.track-title')) priority = 100;
-      else if (host.closest('.work-detail-info h1, #pageTitle, #playerTopTitle, #playerTrackTitle, #miniTitle, .title-seg, #playerSubtitle, #miniSubtitle')) priority = 90;
-      else if (host.closest('.work-title, .collection-title, .folder-name, .file-name')) priority = 70;
+      else if (host.closest('.work-detail-info h1, .recording-player-title, #pageTitle, #playerTopTitle, #playerTrackTitle, #miniTitle, .title-seg, #playerSubtitle, #miniSubtitle')) priority = 90;
+      else if (host.closest('.work-title, .collection-title, .recording-card-title, .book-card-title, .folder-name, .file-name')) priority = 70;
     }
     zhPriority.set(prepared.base, Math.max(priority, zhPriority.get(prepared.base) || 0));
     updateZhLoading();
@@ -792,9 +866,10 @@ var allWorks = [];
   function startFullChinese() {
     if (zhObserver) return;
     zhObserver = new MutationObserver(function(mutations) {
-      if (!fullChinese) return;
+      if (!fullChinese || zhApplyingDom) return;
       mutations.forEach(function(m) {
         if (m.type === 'characterData') {
+          if (m.target && m.target.__zhTranslated && m.target.nodeValue === m.target.__zhTranslated) return;
           if (m.target.parentElement) translateZhElement(m.target.parentElement);
         } else {
           for (var i = 0; i < m.addedNodes.length; i++) {
@@ -819,13 +894,21 @@ var allWorks = [];
     zhSubtitlePrefetchCursor = 0;
     zhPrefetchQueue.clear();
     if (zhPrefetchTimer) { clearTimeout(zhPrefetchTimer); zhPrefetchTimer = 0; }
-    zhOriginalNodes.forEach(function(original, node) {
-      if (node._zhApplyTimer) { clearTimeout(node._zhApplyTimer); node._zhApplyTimer = 0; }
-      node._zhApplyPending = '';
-      if (node.isConnected) node.nodeValue = original;
-      node.__zhTranslated = '';
-    });
-    zhOriginalNodes.clear();
+    var appRoot = document.getElementById('app');
+    if (appRoot && document.createTreeWalker) {
+      var walker = document.createTreeWalker(appRoot, NodeFilter.SHOW_TEXT, null);
+      var curNode;
+      while ((curNode = walker.nextNode())) {
+        if (curNode._zhApplyTimer) { clearTimeout(curNode._zhApplyTimer); curNode._zhApplyTimer = 0; }
+        curNode._zhApplyPending = '';
+        var orig = curNode.__zhOriginal || zhOriginalNodes.get(curNode);
+        if (orig !== undefined) {
+          curNode.nodeValue = orig;
+          curNode.__zhTranslated = '';
+        }
+      }
+    }
+    zhOriginalNodes = new WeakMap();
     zhRenderedTexts.clear();
     document.querySelectorAll('.zh-pending').forEach(function(el) { el.classList.remove('zh-pending'); });
     document.querySelectorAll('.zh-rainbow, .zh-rainbow-fast').forEach(function(el) {
@@ -922,7 +1005,7 @@ var allWorks = [];
         zhSubtitlePrefetchCursor = Math.max(0, lyricActiveIndex);
         prefetchSubtitleWindow(zhSubtitlePrefetchCursor);
       }
-      fetch(withHelperToken(translateEndpoint() + '/api/zh/status')).then(function(r) { return r.json(); }).then(function(s) {
+      fetch(translateEndpoint() + '/api/zh/status', { headers: helperAuthHeaders() }).then(function(r) { return r.json(); }).then(function(s) {
         if (!s.ready) toast('LM Studio 的 Gemma 模型尚未就绪', 'error');
       }).catch(function() {});
       toast('已开启全面汉化');
@@ -993,7 +1076,7 @@ var allWorks = [];
     zhSubtitlePrefetchCursor = Math.max(zhSubtitlePrefetchCursor, to);
   }
 
-  var themeColorMap = { light: '#ffffff', dark: '#1e1e1e', oled: '#1e1e1e' };
+  var themeColorMap = { light: '#ffffff', dark: '#1e1e1e', oled: '#000000' };
   function updateThemeColor() {
     var t = document.documentElement.getAttribute('data-theme') || 'light';
     var meta = document.querySelector('meta[name="theme-color"]');
@@ -1063,7 +1146,13 @@ var allWorks = [];
   async function navigate(path, opts) {
     opts = opts || {};
     if (window.__kikoeruPendingVersionReload && !(window.Player && window.Player.isPlaying) && !recordingUiActive()) {
-      try { location.assign(path); return; } catch (e) {}
+      try {
+        if (window.NetSwitch && window.NetSwitch.refreshHtmlCache) {
+          await window.NetSwitch.refreshHtmlCache();
+        }
+        location.assign(path);
+        return;
+      } catch (e) {}
     }
     if (fullChinese) flushZhPrefetch();
     if (menuOpen) closeMenuNow();
@@ -1169,7 +1258,16 @@ var allWorks = [];
     var preserveScroll = !!opts.preserveScroll;
     var pathOnly = String(path || '').split('?')[0];
     var targetRoute = String(path || '');
-    setBookReaderZoomViewport(false);
+    cancelBackToTopAnim();
+    closeSearchOverlayNow();
+    var isReaderRoute = /^\/(?:books|telegram)\/\d+\/read$/.test(pathOnly);
+    if (!isReaderRoute) {
+      bookReaderState = null;
+    }
+    setBookReaderZoomViewport(isReaderRoute);
+    if (pathOnly !== '/admin') {
+      stopAdminStoragePoll();
+    }
     if ('mediaSession' in navigator) {
       try { navigator.mediaSession.metadata = null; } catch (e) {}
     }
@@ -1202,20 +1300,58 @@ var allWorks = [];
           updateSideMenu();
         } catch (e) {
           if (renderSeq !== activeRenderSeq) return;
-          authCheckedAt = 0;
-          currentUser = {};
-          navigate('/login');
-          return;
+          // On network failure (!e.status), trigger in-place line switch and retry getMe() once
+          // instead of wiping the user's route to /login!
+          if (!e || !e.status) {
+            if (window.NetSwitch && window.NetSwitch.failoverOnRequestError) {
+              var switchedLine = await window.NetSwitch.failoverOnRequestError();
+              if (switchedLine) {
+                try {
+                  var meRetry = await API.getMe();
+                  if (renderSeq !== activeRenderSeq) return;
+                  if (meRetry && meRetry.user && meRetry.user.name) {
+                    currentUser = meRetry.user;
+                    authCheckedAt = Date.now();
+                    updateSideMenu();
+                  }
+                } catch (e2) {
+                  if (renderSeq !== activeRenderSeq) return;
+                  if (e2 && (e2.status === 401 || e2.status === 403)) {
+                    authCheckedAt = 0; currentUser = {}; navigate('/login'); return;
+                  }
+                }
+              }
+            }
+            if (!currentUser || !currentUser.name) {
+              if (API.getToken()) {
+                var contentErr = document.getElementById('content');
+                if (contentErr) contentErr.innerHTML = '<div class="books-empty">网络连接中断，正在自动重连切换线路…</div>';
+                return;
+              }
+              authCheckedAt = 0;
+              currentUser = {};
+              navigate('/login');
+              return;
+            }
+          } else {
+            authCheckedAt = 0;
+            currentUser = {};
+            navigate('/login');
+            return;
+          }
         }
       }
     }
-    if (path === '/admin' && currentUser.group !== 'administrator') {
+    if (pathOnly === '/admin' && currentUser.group !== 'administrator') {
       navigate('/'); toast('仅管理员可访问', 'error'); return;
     }
     var content = $('#content');
     parkRecordingMedia();
     resetTopbarDock();
     updateBottomTabBar(pathOnly);
+    if (window.NetSwitch && window.NetSwitch.warmRouteHtmlCache) {
+      window.NetSwitch.warmRouteHtmlCache(targetRoute);
+    }
     var outgoingSnapshot = null;
     if (currentViewRoute && currentViewRoute !== targetRoute && isCachedViewRoute(currentViewRoute)) {
       outgoingSnapshot = captureViewSnapshot(currentViewRoute, content);
@@ -1564,12 +1700,11 @@ var allWorks = [];
     return true;
   }
 
-  // DOM snapshots for content pages that can be restored instantly when the
-  // user comes back (browser back, top-bar back, reader back button).
+  // Only snapshot list/gallery views; never cache 100+ page book/TG detail DOM trees in RAM.
   function isCachedViewRoute(route) {
     var p = String(route || '').split('?')[0];
-    if (p === '/books' || /^\/books\/\d+$/.test(p) || /^\/books\/tag\//.test(p)) return true;
-    if (p === '/telegram' || /^\/telegram\/\d+$/.test(p) || /^\/telegram\/tag\//.test(p)) return true;
+    if (p === '/books' || /^\/books\/tag\//.test(p)) return true;
+    if (p === '/telegram' || /^\/telegram\/tag\//.test(p)) return true;
     if (p === '/recordings' || p === '/settings' || p === '/search' || p === '/collection') return true;
     return false;
   }
@@ -1678,13 +1813,13 @@ var allWorks = [];
   async function showLoginPage() {
     setPageTitle('登录');
     $('#content').innerHTML = '<div class="auth-card fade-in"><h2>Kikoeru</h2><form id="authForm">' +
-      '<input id="authName" placeholder="用户名" required minlength="3">' +
-      '<input id="authPass" type="password" placeholder="密码" required minlength="3">' +
+      '<input id="authName" placeholder="用户名" required minlength="1" maxlength="64">' +
+      '<input id="authPass" type="password" placeholder="密码" required minlength="1" maxlength="128">' +
       '<button type="submit" class="btn-primary">登录</button></form>' +
       '<p class="auth-link">没有账号？<a href="#" onclick="window.app.navigate(\'/register\');return false">注册</a></p></div>';
     document.getElementById('authForm').addEventListener('submit', async function(e) {
       e.preventDefault();
-      try { var r = await API.login($('#authName').value.trim(), $('#authPass').value.trim()); API.setToken(r.token); if (window.NetSwitch && window.NetSwitch.onAuthSuccess) window.NetSwitch.onAuthSuccess(); toast('登录成功'); navigate('/'); }
+      try { var r = await API.login($('#authName').value.trim(), $('#authPass').value); API.setToken(r.token); if (window.NetSwitch && window.NetSwitch.onAuthSuccess) window.NetSwitch.onAuthSuccess(); toast('登录成功'); navigate('/'); }
       catch(err) { toast(err.message || '登录失败', 'error'); }
     });
   }
@@ -1693,13 +1828,13 @@ var allWorks = [];
   async function showRegisterPage() {
     setPageTitle('注册');
     $('#content').innerHTML = '<div class="auth-card fade-in"><h2>注册账号</h2><form id="regForm">' +
-      '<input id="regName" placeholder="用户名（至少3位）" required minlength="3">' +
-      '<input id="regPass" type="password" placeholder="密码（至少3位）" required minlength="3">' +
+      '<input id="regName" placeholder="用户名（2~32位）" required minlength="2" maxlength="32">' +
+      '<input id="regPass" type="password" placeholder="密码（至少3位）" required minlength="3" maxlength="64">' +
       '<button type="submit" class="btn-primary">注册</button></form>' +
       '<p class="auth-link">已有账号？<a href="#" onclick="window.app.navigate(\'/login\');return false">登录</a></p></div>';
     document.getElementById('regForm').addEventListener('submit', async function(e) {
       e.preventDefault();
-      try { var r = await API.register($('#regName').value.trim(), $('#regPass').value.trim()); API.setToken(r.token); toast('注册成功'); navigate('/'); }
+      try { var r = await API.register($('#regName').value.trim(), $('#regPass').value); API.setToken(r.token); toast('注册成功'); navigate('/'); }
       catch(err) { toast(err.message || '注册失败', 'error'); }
     });
   }
@@ -1794,7 +1929,7 @@ var allWorks = [];
       c.onscroll = function() {
         var el = document.getElementById('content');
         var backFab = document.getElementById('backToTopFab');
-        if (backFab) {
+        if (backFab && !backToTopActive) {
           if (el.scrollTop > 500) backFab.classList.remove('hidden-fab');
           else backFab.classList.add('hidden-fab');
         }
@@ -1906,14 +2041,63 @@ var allWorks = [];
     }
   };
 
+  var backToTopAnimRaf = 0;
+  var backToTopActive = false;
+  function cancelBackToTopAnim() {
+    if (backToTopAnimRaf) {
+      cancelAnimationFrame(backToTopAnimRaf);
+      backToTopAnimRaf = 0;
+    }
+    backToTopActive = false;
+  }
+
   self.pageBackToTop = function() {
     var content = document.getElementById('content');
-    if (content) {
-      if (content.scrollTo) content.scrollTo({ top: 0, behavior: 'smooth' });
-      else content.scrollTop = 0;
-    }
     var fab = document.getElementById('backToTopFab');
     if (fab) fab.classList.add('hidden-fab');
+    var popup = document.getElementById('sortPopup');
+    if (popup && popup.classList.contains('show')) {
+      popup.classList.remove('show');
+      document.removeEventListener('click', self.closeSortPopup);
+    }
+    if (!content) return;
+    cancelBackToTopAnim();
+    var startTop = content.scrollTop || 0;
+    if (startTop <= 2) {
+      content.scrollTop = 0;
+      resetTopbarDock();
+      return;
+    }
+    backToTopActive = true;
+    topbarScrollDir = 0;
+    topbarScrollDistance = 0;
+    setTopbarDockHidden(false);
+    setBottomDockCompact(false);
+    var maxTravel = Math.max(1400, (content.clientHeight || 800) * 2.4);
+    if (startTop > maxTravel) {
+      content.scrollTop = maxTravel;
+      startTop = maxTravel;
+    }
+    var dur = 340;
+    var t0 = (window.performance && performance.now) ? performance.now() : Date.now();
+    var step = function(now) {
+      if (!backToTopActive) { backToTopAnimRaf = 0; return; }
+      var curNow = typeof now === 'number' ? now : ((window.performance && performance.now) ? performance.now() : Date.now());
+      var u = Math.min(1, Math.max(0, (curNow - t0) / dur));
+      var eased = u >= 1 ? 1 : evalCubicBezier(0.22, 1, 0.36, 1, u);
+      var nextTop = Math.round(startTop * (1 - eased));
+      content.scrollTop = nextTop;
+      topbarScrollLast = nextTop;
+      if (u < 1 && nextTop > 0) {
+        backToTopAnimRaf = requestAnimationFrame(step);
+      } else {
+        content.scrollTop = 0;
+        topbarScrollLast = 0;
+        backToTopAnimRaf = 0;
+        backToTopActive = false;
+      }
+    };
+    backToTopAnimRaf = requestAnimationFrame(step);
   };
 
   self.changeSortFromFab = function(sort) { self.changePageSort('home', sort); };
@@ -2014,6 +2198,8 @@ self.setCols = function(n) {
     if (location.pathname === '/' && homeViewMode === 'feed') renderMasonry(allWorks);
     else homeSnapshot = null;
     applyBooksColumns();
+    applyRecordingsColumns();
+    applyCollectionColumns();
   };
 
   self.setTagLimit = function(n) {
@@ -2028,56 +2214,79 @@ self.setCols = function(n) {
 
   function buildWorkCard(w, i) {
     var isRemoteOnly = w.inLocal === false;
-    var cover = isRemoteOnly ? withHelperToken(asmroneEndpoint('/cover/' + w.id)) : API.getCoverUrl(w.id, '240x240');
+    var safeWorkId = Number(w.id) || 0;
+    var cover = isRemoteOnly ? withHelperToken(asmroneEndpoint('/cover/' + safeWorkId)) : API.getCoverUrl(safeWorkId, '240x240');
     var coverAttrs = isRemoteOnly
-      ? ('src="' + cover + '"')
-      : ('src="' + cover + '" srcset="' + API.getCoverSrcset(w.id) + '" sizes="' + API.getCoverSizes(currentCols) + '"');
+      ? ('src="' + esc(cover) + '"')
+      : ('src="' + esc(cover) + '" srcset="' + esc(API.getCoverSrcset(safeWorkId)) + '" sizes="' + esc(API.getCoverSizes(currentCols)) + '"');
     var circle = (w.circle || {}).name || '';
     var limit = parseInt(currentTagLimit);
     var tags = (w.tags || []);
     tags = limit > 0 ? tags.slice(0, limit) : tags;
     var vas = (w.vas || []);
     var rate = w.rate_average_2dp != null ? parseFloat(w.rate_average_2dp).toFixed(1) : (w.userRating != null && Number(w.userRating) > 0 ? Number(w.userRating).toFixed(1) : '');
-    var rjcode = esc(String(w.id ? idNumberToCode(w.id) : ''));
+    var rjcode = esc(String(safeWorkId ? idNumberToCode(safeWorkId) : ''));
     var release = w.release || '';
     var totalDur = w.memo && w.memo.totalDuration ? w.memo.totalDuration : (w.duration || 0);
     var durText = formatHours(totalDur);
     var dlText = w.dl_count ? '销量:' + (w.dl_count > 9999 ? (w.dl_count/10000).toFixed(1)+'万' : w.dl_count.toLocaleString()) : '';
-    var cardClick = isRemoteOnly ? ('window.app.openAsmroneWork(' + Number(w.id) + ')') : ('window.app.navigate(\'/work/' + w.id + '\')');
+    var cardClick = isRemoteOnly ? ('window.app.openAsmroneWork(' + safeWorkId + ')') : ('window.app.navigate(\'/work/' + safeWorkId + '\')');
     var html = '<div class="work-card' + (isRemoteOnly ? ' work-card-remote' : '') + '" onclick="' + cardClick + '">' +
       '<div class="work-cover-wrap">' +
       '<img class="work-cover" ' + coverAttrs + ' loading="lazy" decoding="async" alt="">' +
       '<span class="work-rj-badge">' + rjcode + '</span>' +
       (isRemoteOnly ? '<span class="work-remote-badge">asmr.one 未入库</span>' : '') +
-      (durText ? '<span class="work-dur-badge">' + durText + '</span>' : '') +
-      (dlText ? '<span class="work-dl-badge">' + dlText + '</span>' : '') +
-      (rate ? '<span class="work-rating-badge">⭐' + rate + '</span>' : '') +
+      (durText ? '<span class="work-dur-badge">' + esc(durText) + '</span>' : '') +
+      (dlText ? '<span class="work-dl-badge">' + esc(dlText) + '</span>' : '') +
+      (rate ? '<span class="work-rating-badge">⭐' + esc(rate) + '</span>' : '') +
       '</div>' +
       '<div class="work-header">' +
       '<div class="work-title">' + esc(w.title) + '</div>' +
       '<div class="work-row">' +
-      (circle ? '<a class="work-circle-line" href="#" onclick="event.stopPropagation();window.app.searchTag(\'keyword\',\'' + esc(circle) + '\');return false">' + esc(circle) + '</a>' : '<span></span>') +
-      (release ? '<span class="work-date">' + release + '</span>' : '') + '</div>';
+      (circle ? '<a class="work-circle-line" href="#" data-search-type="keyword" data-search-val="' + esc(circle) + '" onclick="event.stopPropagation();window.app.searchTag(this.dataset.searchType,this.dataset.searchVal);return false">' + esc(circle) + '</a>' : '<span></span>') +
+      (release ? '<span class="work-date">' + esc(release) + '</span>' : '') + '</div>';
     if (vas.length) {
       html += '<div class="work-vas">';
-      vas.forEach(function(v) { html += '<span class="tag-chip va" onclick="event.stopPropagation();window.app.searchTag(\'va\',\'' + esc(v.name) + '\')">' + esc(v.name) + '</span>'; });
+      vas.forEach(function(v) { html += '<span class="tag-chip va" data-search-type="va" data-search-val="' + esc(v.name) + '" onclick="event.stopPropagation();window.app.searchTag(this.dataset.searchType,this.dataset.searchVal)">' + esc(v.name) + '</span>'; });
       html += '</div>';
     }
     if (tags.length) {
       html += '<div class="work-tags">';
-      tags.forEach(function(t) { html += '<span class="tag-chip" onclick="event.stopPropagation();window.app.searchTag(\'tag\',\'' + esc(t.name) + '\')">' + esc(t.name) + '</span>'; });
+      tags.forEach(function(t) { html += '<span class="tag-chip" data-search-type="tag" data-search-val="' + esc(t.name) + '" onclick="event.stopPropagation();window.app.searchTag(this.dataset.searchType,this.dataset.searchVal)">' + esc(t.name) + '</span>'; });
       html += '</div>';
     }
     html += '</div></div>';
     return html;
   }
 
-  // Native JS masonry: measure each card, place in shortest column
-  function renderMasonry(works) {
+  function filterWorksByUserPrefs(works) {
+    var kwRaw = String(self.getFilterKw ? self.getFilterKw() : '').trim();
+    if (!kwRaw || !Array.isArray(works) || !works.length) return works || [];
+    var kws = kwRaw.toLowerCase().split(/\s+/).filter(Boolean);
+    if (!kws.length) return works;
+    return works.filter(function(w) {
+      var hay = (
+        String(w.title || '') + ' ' +
+        String((w.circle && w.circle.name) || '') + ' ' +
+        (w.tags || []).map(function(t) { return t.name; }).join(' ') + ' ' +
+        (w.vas || []).map(function(v) { return v.name; }).join(' ')
+      ).toLowerCase();
+      for (var i = 0; i < kws.length; i++) {
+        if (hay.indexOf(kws[i]) !== -1) return false;
+      }
+      return true;
+    });
+  }
+
+  // Native JS masonry: batch-parse & measure in a single pass (zero layout thrashing)
+  function renderMasonry(rawWorks) {
+    var works = filterWorksByUserPrefs(rawWorks);
     var container = document.getElementById('worksPage') || document.getElementById('content');
     if (!container) return;
     var oldGrid = document.getElementById('worksGrid');
     if (oldGrid) oldGrid.remove();
+    var oldEmpty = container.querySelector(':scope > .empty');
+    if (oldEmpty) oldEmpty.remove();
     if (!works.length) {
       var empty = document.createElement('div');
       empty.className = 'empty';
@@ -2090,7 +2299,16 @@ self.setCols = function(n) {
     var testEl = document.createElement('div');
     testEl.style.cssText = 'position:absolute;visibility:hidden;width:' + colW + ';pointer-events:none;top:0;left:0;';
     testEl.setAttribute('data-zh-skip', '1');
+    var htmlParts = new Array(works.length);
+    for (var k = 0; k < works.length; k++) htmlParts[k] = buildWorkCard(works[k], k);
+    testEl.innerHTML = htmlParts.join('');
     container.appendChild(testEl);
+
+    var cards = Array.prototype.slice.call(testEl.children);
+    var heights = new Array(cards.length);
+    for (var m = 0; m < cards.length; m++) {
+      heights[m] = (cards[m].offsetHeight || 260) + 14;
+    }
 
     var row = document.createElement('div');
     row.id = 'worksGrid';
@@ -2106,43 +2324,46 @@ self.setCols = function(n) {
       colHeights.push(0);
     }
 
-    works.forEach(function(w, i) {
-      testEl.innerHTML = buildWorkCard(w, i);
-      var card = testEl.firstElementChild;
-      card.offsetHeight;
-      var h = card.getBoundingClientRect().height + 14;
+    for (var ci = 0; ci < cards.length; ci++) {
       var idx = 0, minH = colHeights[0];
       for (var j = 1; j < currentCols; j++) { if (colHeights[j] < minH) { minH = colHeights[j]; idx = j; } }
-      cols[idx].appendChild(card);
-      colHeights[idx] += h;
-    });
+      cols[idx].appendChild(cards[ci]);
+      colHeights[idx] += heights[ci];
+    }
 
     container.appendChild(row);
     container.removeChild(testEl);
   }
 
-  function appendMasonry(works, startIdx) {
+  function appendMasonry(rawWorks, startIdx) {
+    var works = filterWorksByUserPrefs(rawWorks);
+    if (!works.length) return;
     var row = document.getElementById('worksGrid');
     if (!row) return;
     var cols = row.querySelectorAll('.masonry-col');
+    if (!cols.length) return;
 
     var colW2 = 'calc((100% - ' + (currentCols - 1) + ' * 14px) / ' + currentCols + ')';
     var testEl = document.createElement('div');
     testEl.style.cssText = 'position:absolute;visibility:hidden;width:' + colW2 + ';pointer-events:none;top:0;left:0;';
     testEl.setAttribute('data-zh-skip', '1');
+    var htmlParts = new Array(works.length);
+    for (var k = 0; k < works.length; k++) htmlParts[k] = buildWorkCard(works[k], startIdx + k);
+    testEl.innerHTML = htmlParts.join('');
     document.getElementById('content').appendChild(testEl);
 
-    works.forEach(function(w, i) {
-      var idx = startIdx + i;
-      testEl.innerHTML = buildWorkCard(w, idx);
-      var card = testEl.firstElementChild;
-      card.offsetHeight;
-      var h = card.getBoundingClientRect().height + 14;
+    var cards = Array.prototype.slice.call(testEl.children);
+    var heights = new Array(cards.length);
+    for (var m = 0; m < cards.length; m++) {
+      heights[m] = (cards[m].offsetHeight || 260) + 14;
+    }
+
+    for (var ci = 0; ci < cards.length; ci++) {
       var minCol = 0, minH = colHeights[0];
       for (var j = 1; j < currentCols; j++) { if (colHeights[j] < minH) { minH = colHeights[j]; minCol = j; } }
-      cols[minCol].appendChild(card);
-      colHeights[minCol] += h;
-    });
+      cols[minCol].appendChild(cards[ci]);
+      colHeights[minCol] += heights[ci];
+    }
 
     document.getElementById('content').removeChild(testEl);
   }
@@ -2172,17 +2393,39 @@ self.setCols = function(n) {
     showWorksPage();
   };
 
+  function closeSearchOverlayNow() {
+    var overlay = document.getElementById('searchOverlay');
+    if (overlay && !overlay.classList.contains('closed')) {
+      overlay.classList.add('closed');
+      var input = document.getElementById('globalSearchInput');
+      if (input) input.blur();
+    }
+  }
+  self.closeSearchOverlay = function() {
+    closeSearchOverlayNow();
+  };
+  self.submitSearchOverlay = function() {
+    var input = document.getElementById('globalSearchInput');
+    var kw = input ? input.value.trim() : '';
+    closeSearchOverlayNow();
+    if (kw) self.search();
+  };
   self.toggleSearch = function() {
     var overlay = document.getElementById('searchOverlay');
     var input = document.getElementById('globalSearchInput');
-    if (overlay.classList.contains('hidden')) {
-      overlay.classList.remove('hidden');
-      input.value = '';
-      setTimeout(function() { input.focus(); }, 150);
+    if (!overlay) return;
+    if (overlay.classList.contains('closed')) {
+      overlay.classList.remove('closed');
+      if (input) {
+        input.value = '';
+        requestAnimationFrame(function() {
+          try { input.focus(); } catch (e) {}
+        });
+      }
     } else {
-      overlay.classList.add('hidden');
-      var kw = input.value.trim();
-      if (kw) { self.search(); }
+      var kw = input ? input.value.trim() : '';
+      closeSearchOverlayNow();
+      if (kw) self.search();
     }
   };
   self.search = async function() {
@@ -2223,9 +2466,9 @@ self.setCols = function(n) {
           bookSection.innerHTML = '<div class="global-section-head"><h2>本子</h2><span>' + (bookData.total || books.length) + ' 本</span></div>' +
             '<div class="books-grid" id="globalBooksGrid"></div>';
           var searchGrid = document.getElementById('globalBooksGrid');
-          var searchState = { cards: books.map(bookCardElement) };
+          var searchState = { cards: books.map(function(b) { return bookCardElement(b, true); }) };
           bookMasonryStates.set(searchGrid, searchState);
-          await renderBookMasonry(searchGrid);
+          await renderBookMasonry(searchGrid, true);
         } else {
           bookSection.innerHTML = '<div class="global-empty">没有找到匹配的本子</div>';
         }
@@ -2237,7 +2480,7 @@ self.setCols = function(n) {
         var tgGrid = document.getElementById('globalTelegramGrid');
         var tgState = { cards: tgBooks.map(telegramCardElement) };
         bookMasonryStates.set(tgGrid, tgState);
-        await renderBookMasonry(tgGrid);
+        await renderBookMasonry(tgGrid, true);
       }
       renderMasonry(audio);
     } catch (err) {
@@ -2434,38 +2677,40 @@ self.setCols = function(n) {
       // selected folder's direct children. Do not silently drill into deeper
       // folders here, or the breadcrumb/URL no longer matches what is displayed.
 
+      var safeId = Number(id) || 0;
       setPageTitle(work.title || '作品');
-      var cover = API.getCoverUrl(id, 'main');
-      var tagsHtml = (work.tags || []).map(function(t) { return '<span class="tag" onclick="window.app.searchTag(\'tag\',\'' + esc(t.name) + '\')">' + esc(t.name) + '</span>'; }).join('');
-      var vasHtml = (work.vas || []).map(function(v) { return '<span class="tag va" onclick="window.app.searchTag(\'va\',\'' + esc(v.name) + '\')">' + esc(v.name) + '</span>'; }).join('');
+      var cover = API.getCoverUrl(safeId, 'main');
+      var tagsHtml = (work.tags || []).map(function(t) { return '<span class="tag" data-search-type="tag" data-search-val="' + esc(t.name) + '" onclick="window.app.searchTag(this.dataset.searchType,this.dataset.searchVal)">' + esc(t.name) + '</span>'; }).join('');
+      var vasHtml = (work.vas || []).map(function(v) { return '<span class="tag va" data-search-type="va" data-search-val="' + esc(v.name) + '" onclick="window.app.searchTag(this.dataset.searchType,this.dataset.searchVal)">' + esc(v.name) + '</span>'; }).join('');
 
       var heroStyle = 'style="--hero-cover:url(\'' + String(cover).replace(/'/g, '%27') + '\')"';
+      var circleName = (work.circle || {}).name || '';
       var html = '<div class="work-detail fade-in">' +
         '<div class="work-detail-hero" ' + heroStyle + '>' +
         '<div class="work-detail-hero-bg"></div><div class="work-detail-hero-shade"></div>' +
         '<div class="work-detail-hero-inner">' +
-        '<img class="work-detail-cover" src="' + cover + '" loading="eager">' +
+        '<img class="work-detail-cover" src="' + esc(cover) + '" loading="eager">' +
         '<div class="work-detail-info">' +
         '<h1>' + esc(work.title) + '</h1>' +
 '<div class="meta">' +
-        '<a href="#" onclick="window.app.searchTag(\'keyword\',\'' + esc((work.circle || {}).name || '') + '\');return false" style="color:#fff;text-decoration:none">' + esc((work.circle || {}).name || '') + '</a>' +
+        '<a href="#" data-search-type="keyword" data-search-val="' + esc(circleName) + '" onclick="window.app.searchTag(this.dataset.searchType,this.dataset.searchVal);return false" style="color:#fff;text-decoration:none">' + esc(circleName) + '</a>' +
         ' &middot; ' + esc(String(work.id ? idNumberToCode(work.id) : '')) +
-        ' &middot; ' + (work.release || '') +
-        ' &middot; ' + (work.dl_count || 0).toLocaleString() + ' DL' +
+        ' &middot; ' + esc(work.release || '') +
+        ' &middot; ' + (Number(work.dl_count) || 0).toLocaleString() + ' DL' +
         (work.rate_average_2dp != null ? ' &middot; ⭐' + parseFloat(work.rate_average_2dp).toFixed(1) : '') +
         (work.price != null ? ' &middot; ¥' + parseFloat(work.price).toLocaleString() : '') +
-        (work.review_count != null ? ' &middot; ' + work.review_count + '评' : '') +
+        (work.review_count != null ? ' &middot; ' + Number(work.review_count) + '评' : '') +
         '</div>' +
         (vasHtml ? '<div class="tags">' + vasHtml + '</div>' : '') +
         (tagsHtml ? '<div class="tags">' + tagsHtml + '</div>' : '') +
         '</div>' +
         '<div class="progress-bar" id="progressBar"><span class="progress-label">标记进度</span>' +
         '<span class="prog-capsule">' +
-        '<span class="prog-btn" onclick="event.stopPropagation();window.app.setProgress(\'' + id + '\',\'marked\')">想听</span>' +
-        '<span class="prog-btn" onclick="event.stopPropagation();window.app.setProgress(\'' + id + '\',\'listening\')">在听</span>' +
-        '<span class="prog-btn" onclick="event.stopPropagation();window.app.setProgress(\'' + id + '\',\'listened\')">已听</span>' +
-        '<span class="prog-btn" onclick="event.stopPropagation();window.app.setProgress(\'' + id + '\',\'postponed\')">搁置</span>' +
-        '<span class="prog-btn" onclick="event.stopPropagation();window.app.setProgress(\'' + id + '\',\'replay\')">重听</span>' +
+        '<span class="prog-btn" data-progress="marked" onclick="event.stopPropagation();window.app.setProgress(\'' + safeId + '\',\'marked\')">想听</span>' +
+        '<span class="prog-btn" data-progress="listening" onclick="event.stopPropagation();window.app.setProgress(\'' + safeId + '\',\'listening\')">在听</span>' +
+        '<span class="prog-btn" data-progress="listened" onclick="event.stopPropagation();window.app.setProgress(\'' + safeId + '\',\'listened\')">已听</span>' +
+        '<span class="prog-btn" data-progress="postponed" onclick="event.stopPropagation();window.app.setProgress(\'' + safeId + '\',\'postponed\')">搁置</span>' +
+        '<span class="prog-btn" data-progress="replay" onclick="event.stopPropagation();window.app.setProgress(\'' + safeId + '\',\'replay\')">重听</span>' +
         '</span></div>' +
         '<div class="work-action-row"><button class="btn-play-all" onclick="window.app.playAll()"><span class="material-symbols-rounded">play_arrow</span> 从头播放</button></div>' +
         '</div></div>' +
@@ -2492,8 +2737,9 @@ self.setCols = function(n) {
       if (savedProgress) {
         var pb = document.getElementById('progressBar');
         if (pb) {
-          var activeBtn = pb.querySelector('.prog-btn[onclick*="\'' + savedProgress + '\'"]');
-          if (activeBtn) activeBtn.classList.add('active');
+          pb.querySelectorAll('.prog-btn').forEach(function(b) {
+            if (b.getAttribute('data-progress') === savedProgress) b.classList.add('active');
+          });
         }
       }
       // If a translation is already running in the background, show its progress
@@ -2550,9 +2796,15 @@ self.setCols = function(n) {
     return false;
   }
 
+  var KNOWN_AUDIO_FORMATS = ['wav','flac','mp3','aac','m4a','ogg','wma','opus'];
   function getFormatPrefs() {
-    try { return JSON.parse(localStorage.getItem('kikoeru-format-prefs') || '["wav","flac","mp3","aac","m4a","ogg"]'); }
-    catch(e) { return ['wav','flac','mp3','aac','m4a','ogg']; }
+    var fallback = ['wav','flac','mp3','aac','m4a','ogg'];
+    try {
+      var parsed = JSON.parse(localStorage.getItem('kikoeru-format-prefs') || 'null');
+      if (!Array.isArray(parsed)) return fallback;
+      var filtered = parsed.filter(function(x) { return KNOWN_AUDIO_FORMATS.indexOf(x) !== -1; });
+      return filtered.length ? filtered : fallback;
+    } catch(e) { return fallback; }
   }
 
   function decodePathPart(part) {
@@ -2729,7 +2981,7 @@ self.setCols = function(n) {
   } catch (e) { translateBubblePos = null; }
 
   function translateEndpoint() {
-    return '/api/helper';
+    return API.resolveUrl('/api/helper');
   }
 
   function translateEls() {
@@ -3128,7 +3380,7 @@ self.setCols = function(n) {
     var endpoint = translateEndpoint();
     var failures = 0;
     function tick() {
-      fetch(withHelperToken(endpoint + '/api/translate/status?clientId=' + encodeURIComponent(translateClientId)), { cache: 'no-store' }).then(function(res) {
+      fetch(endpoint + '/api/translate/status', { headers: helperAuthHeaders(), cache: 'no-store' }).then(function(res) {
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.json();
       }).then(function(job) {
@@ -3161,7 +3413,7 @@ self.setCols = function(n) {
   self.checkTranslateStatus = function() {
     if (translateJobRunning) return;
     var endpoint = translateEndpoint();
-    fetch(withHelperToken(endpoint + '/api/translate/status?clientId=' + encodeURIComponent(translateClientId)), { cache: 'no-store' }).then(function(res) {
+    fetch(endpoint + '/api/translate/status?clientId=' + encodeURIComponent(translateClientId), { headers: helperAuthHeaders(), cache: 'no-store' }).then(function(res) {
       if (!res.ok) throw new Error('HTTP ' + res.status);
       return res.json();
     }).then(function(job) {
@@ -3217,10 +3469,10 @@ self.setCols = function(n) {
     var endpoint = translateEndpoint();
     try {
       var folders = String(subpath || '').split('/').filter(Boolean).map(decodePathPart);
-      var res = await fetch(withHelperToken(endpoint + '/api/translate'), {
+      var res = await fetch(endpoint + '/api/translate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workId: Number(workId), folders: folders, clientId: translateClientId }),
+        headers: helperAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ workId: Number(workId), folders: folders }),
       });
       var data = await res.json().catch(function() { return {}; });
       if (!res.ok) {
@@ -3279,7 +3531,7 @@ self.setCols = function(n) {
       translatePoll();
     } catch (err) {
       if (btn) btn.disabled = false;
-      var msg2 = '无法连接翻译服务（' + endpoint + '）。请先运行 D:\\server\\kikoeru\\translate-helper\\start-helper.bat，并允许端口 28900。';
+      var msg2 = '无法连接翻译服务（' + endpoint + '）。请确认本机 translate-helper 服务已启动。';
       if (err && err.message && err.message.indexOf('HTTP ') !== 0) {
         msg2 += '\n' + err.message;
       }
@@ -3288,18 +3540,62 @@ self.setCols = function(n) {
     }
   };
 
-  function renderNodeList(list, nodes, work, cover, workId, baseSubpath) {
-    var allAudio = [];
-    function collectAudio(items) {
-      (items || []).forEach(function(n) {
-        if (n.type === 'audio') allAudio.push(n);
-        else if (n.type === 'folder') collectAudio(n.children);
-      });
-    }
-    collectAudio(nodes);
-    globalPageAudio = allAudio.map(function(t) {
-      return Object.assign({}, t, { workTitle: work.title, coverUrl: cover, workId: workId });
+  function buildSubFileMapForItems(items) {
+    var map = {};
+    (items || []).forEach(function(item) {
+      if (!item || item.type === 'audio' || item.type === 'folder') return;
+      var m = String(item.title || '').match(/^(.+)\.(lrc|vtt|srt)$/i);
+      if (m) map[m[1].toLowerCase()] = item.hash;
     });
+    return map;
+  }
+
+  function resolveLyricHashForTrack(track, subMap) {
+    if (!track || !track.title || !subMap) return null;
+    var baseName = track.title.replace(/\.\w+$/, '').toLowerCase();
+    var trackExt = getAudioExt(track.title);
+    return subMap[baseName + '.' + trackExt] || subMap[baseName] || null;
+  }
+
+  function renderNodeList(list, nodes, work, cover, workId, baseSubpath) {
+    var formatOrder = getFormatPrefs();
+    var playAllAudio = [];
+    function collectPreferredAudio(items) {
+      var localSubs = buildSubFileMapForItems(items);
+      var localAudio = [];
+      var childFolders = [];
+      (items || []).forEach(function(n) {
+        if (n.type === 'audio') localAudio.push(n);
+        else if (n.type === 'folder') childFolders.push(n);
+      });
+      if (localAudio.length) {
+        var groups = {};
+        localAudio.forEach(function(t) {
+          var ext = getAudioExt(t.title);
+          if (!groups[ext]) groups[ext] = [];
+          groups[ext].push(t);
+        });
+        var chosen = null;
+        for (var fi = 0; fi < formatOrder.length; fi++) {
+          if (groups[formatOrder[fi]] && groups[formatOrder[fi]].length) {
+            chosen = groups[formatOrder[fi]];
+            break;
+          }
+        }
+        if (!chosen) chosen = localAudio;
+        chosen.forEach(function(t) {
+          playAllAudio.push(Object.assign({}, t, {
+            workTitle: work.title,
+            coverUrl: cover,
+            workId: workId,
+            lyricHash: resolveLyricHashForTrack(t, localSubs)
+          }));
+        });
+      }
+      childFolders.forEach(function(f) { collectPreferredAudio(f.children); });
+    }
+    collectPreferredAudio(nodes);
+    globalPageAudio = playAllAudio;
 
     var audio = [], files = [];
     (nodes || []).forEach(function(n) {
@@ -3308,29 +3604,24 @@ self.setCols = function(n) {
     });
 
     var formatGroups = {};
-    var formatOrder = getFormatPrefs();
     audio.forEach(function(t) {
       var ext = getAudioExt(t.title);
       if (!formatGroups[ext]) formatGroups[ext] = [];
       formatGroups[ext].push(t);
     });
 
-    var subFileMap = {};
-    files.forEach(function(file) {
-      var m = file.title.match(/^(.+)\.(lrc|vtt|srt)$/i);
-      if (m) { subFileMap[m[1].toLowerCase()] = file.hash; }
-    });
+    var subFileMap = buildSubFileMapForItems(files);
 
     var renderedFormats = [];
     formatOrder.forEach(function(ext) {
       if (formatGroups[ext]) {
         renderedFormats.push(ext);
-        renderAudioGroup(list, formatGroups[ext], ext, allAudio, work, cover, workId, subFileMap);
+        renderAudioGroup(list, formatGroups[ext], ext, formatGroups[ext], work, cover, workId, subFileMap);
       }
     });
     Object.keys(formatGroups).forEach(function(ext) {
       if (renderedFormats.indexOf(ext) === -1) {
-        renderAudioGroup(list, formatGroups[ext], ext, allAudio, work, cover, workId, subFileMap);
+        renderAudioGroup(list, formatGroups[ext], ext, formatGroups[ext], work, cover, workId, subFileMap);
       }
     });
 
@@ -3349,7 +3640,7 @@ self.setCols = function(n) {
     syncTrackPlayingState();
   }
 
-  function renderAudioGroup(list, tracks, ext, allAudio, work, cover, workId, subFileMap) {
+  function renderAudioGroup(list, tracks, ext, groupQueue, work, cover, workId, subFileMap) {
     if (!tracks.length) return;
     var labelMap = { wav:'WAV', flac:'FLAC', mp3:'MP3', aac:'AAC', m4a:'M4A', ogg:'OGG', wma:'WMA', opus:'OPUS', other:'其他' };
     var extLabel = document.createElement('div');
@@ -3357,16 +3648,17 @@ self.setCols = function(n) {
     extLabel.textContent = labelMap[ext] || ext.toUpperCase();
     list.appendChild(extLabel);
 
-    tracks.forEach(function(track, ti) {
-      var baseName = track.title.replace(/\.\w+$/, '').toLowerCase();
-      // Whisper-style subtitles are named "track.wav.vtt" / "track.wav.srt";
-      // prefer the exact media-extension key, then fall back to "track.vtt".
-      var trackExt = getAudioExt(track.title);
-      var lyricHash = null;
-      if (subFileMap) {
-        lyricHash = subFileMap[baseName + '.' + trackExt] || subFileMap[baseName] || null;
-      }
+    // Precompute each track's own lyricHash so auto-advancing never reuses Track 1's subtitle!
+    var preparedQueue = (groupQueue || tracks).map(function(t) {
+      return Object.assign({}, t, {
+        workTitle: work.title,
+        coverUrl: cover,
+        workId: workId,
+        lyricHash: resolveLyricHashForTrack(t, subFileMap)
+      });
+    });
 
+    tracks.forEach(function(track, ti) {
       var d = document.createElement('div'); d.className = 'track-item';
       d.dataset.trackHash = String(track.hash);
       d._track = track;
@@ -3376,10 +3668,8 @@ self.setCols = function(n) {
       d.onclick = function() {
         document.querySelectorAll('.track-item.playing').forEach(function(el) { el.classList.remove('playing'); });
         d.classList.add('playing');
-        var idx = allAudio.findIndex(function(t) { return t.hash === track.hash; });
-        Player.setQueue(allAudio.map(function(t) {
-          return Object.assign({}, t, { workTitle: work.title, coverUrl: cover, workId: workId, lyricHash: lyricHash });
-        }), idx);
+        var idx = preparedQueue.findIndex(function(t) { return t.hash === track.hash; });
+        Player.setQueue(preparedQueue, idx >= 0 ? idx : 0);
       };
       list.appendChild(d);
       if (!hasDur) enqueueDurationProbe(d, track);
@@ -3609,6 +3899,17 @@ self.setCols = function(n) {
 
   self.toggleSetting = function(key, val) {
     setSetting(key, val);
+    if (key === 'kikoeru-subtitle-off') {
+      if (val) {
+        currentLyric = [];
+        lyricActiveIndex = -1;
+        var s1 = document.getElementById('playerSubtitle'), s2 = document.getElementById('miniSubtitle');
+        if (s1) s1.classList.remove('show');
+        if (s2) s2.classList.remove('show');
+      } else if (Player.currentTrack && Player.currentTrack.lyricHash) {
+        loadSubtitle(Player.currentTrack.lyricHash);
+      }
+    }
   };
 
   self.setSettingSelect = function(key, val) {
@@ -3617,10 +3918,12 @@ self.setCols = function(n) {
 
   self.setSettingInput = function(key, val) {
     setSetting(key, val.trim());
+    if (key === 'kikoeru-filter-kw') {
+      homeSnapshot = null;
+    }
   };
 
   function renderSettingsSection(section) {
-    // Partial re-render not needed for now; full page is cheap
     renderSettingsContent();
   }
 
@@ -3628,15 +3931,14 @@ self.setCols = function(n) {
     var html = '';
     html += renderToggleRow('智能路径', '打开作品后自动进入到包含音频的文件夹', 'kikoeru-smart-path', self.getSmartPath);
     html += renderToggleRow('效果音偏好', '优先进入包含效果音的文件夹', 'kikoeru-se-pref', self.getSEPref);
-    html += renderToggleRow('和谐标签', '显示 DLsite 原始标签（关闭则显示和谐后标签）', 'kikoeru-harmonize-tags', self.getHarmonizeTags);
-var seekOpts = [5,10,15,30,60];
+    var seekOpts = [5,10,15,30,60];
     html += renderSelectRow('快进秒数', 'kikoeru-fwd-seek', seekOpts.map(function(v){ return {value:String(v),label:v+' 秒'}; }), String(self.getForwardSeek()));
     html += renderSelectRow('快退秒数', 'kikoeru-rew-seek', seekOpts.map(function(v){ return {value:String(v),label:v+' 秒'}; }), String(self.getRewindSeek()));
     return html;
   }
 
   function renderSearchSettings() {
-    return renderInputRow('全局筛选关键词', 'kikoeru-filter-kw', '输入关键词，用空格分隔', self.getFilterKw());
+    return renderInputRow('全局排除关键词', 'kikoeru-filter-kw', '输入想隐藏的作品/标签关键词，用空格分隔', self.getFilterKw());
   }
 
   function renderSubtitleSettings() {
@@ -3648,12 +3950,13 @@ var seekOpts = [5,10,15,30,60];
     var labels = { wav:'WAV', flac:'FLAC', mp3:'MP3', aac:'AAC', m4a:'M4A', ogg:'OGG', wma:'WMA', opus:'OPUS' };
     var html = '<p class="settings-desc">音轨列表将按此顺序显示格式分组。拖拽排序。</p><div class="format-list" id="formatList">';
     prefs.forEach(function(ext, i) {
-      html += '<div class="format-item" draggable="true" data-ext="' + ext + '" ondragstart="window.app.dragFormat(event)" ondragover="event.preventDefault()" ondrop="window.app.dropFormat(event)">' +
+      var safeExt = esc(ext);
+      html += '<div class="format-item" draggable="true" data-ext="' + safeExt + '" ondragstart="window.app.dragFormat(event)" ondragover="event.preventDefault()" ondrop="window.app.dropFormat(event)">' +
         '<span class="material-symbols-rounded drag-handle">drag_handle</span>' +
-        '<span>' + (labels[ext] || ext) + '</span>' +
+        '<span>' + esc(labels[ext] || ext) + '</span>' +
         '<span class="format-arrows">' +
-        (i > 0 ? '<span class="material-symbols-rounded" onclick="window.app.moveFormat(\'' + ext + '\',-1)" style="cursor:pointer;font-size:18px">keyboard_arrow_up</span>' : '') +
-        (i < prefs.length - 1 ? '<span class="material-symbols-rounded" onclick="window.app.moveFormat(\'' + ext + '\',1)" style="cursor:pointer;font-size:18px">keyboard_arrow_down</span>' : '') +
+        (i > 0 ? '<span class="material-symbols-rounded" data-ext="' + safeExt + '" onclick="window.app.moveFormat(this.dataset.ext,-1)" style="cursor:pointer;font-size:18px">keyboard_arrow_up</span>' : '') +
+        (i < prefs.length - 1 ? '<span class="material-symbols-rounded" data-ext="' + safeExt + '" onclick="window.app.moveFormat(this.dataset.ext,1)" style="cursor:pointer;font-size:18px">keyboard_arrow_down</span>' : '') +
         '</span></div>';
     });
     html += '</div>';
@@ -3663,13 +3966,13 @@ var seekOpts = [5,10,15,30,60];
   self.setProgress = async function(workId, progress) {
     try {
       await API.updateReview(parseInt(workId), null, progress);
-      // Cache progress locally for instant restore on next visit
       localStorage.setItem('kikoeru-progress-' + workId, progress);
       toast('进度已更新');
       var pb = document.getElementById('progressBar');
       if (pb) {
-        pb.querySelectorAll('.prog-btn').forEach(function(b) { b.classList.remove('active'); });
-        pb.querySelector('.prog-btn[onclick*="\'' + progress + '\'"]').classList.add('active');
+        pb.querySelectorAll('.prog-btn').forEach(function(b) {
+          b.classList.toggle('active', b.getAttribute('data-progress') === progress);
+        });
       }
     } catch (e) { toast(e.message, 'error'); }
   };
@@ -3694,6 +3997,15 @@ var seekOpts = [5,10,15,30,60];
     var out = '';
     for (var i = 0; i < 4; i++) out += row;
     return out;
+  }
+
+  function booksSkeletonHtml() {
+    var cols = Math.max(2, Math.min(8, parseInt(currentCols) || 4));
+    var count = Math.min(12, cols * 2);
+    var card = '<div class="book-skeleton-card"><div class="book-skeleton-cover"></div><div class="book-skeleton-body"><i></i><i></i></div></div>';
+    var out = '<div class="books-skeleton-grid" style="--skel-cols:' + cols + '" aria-hidden="true">';
+    for (var i = 0; i < count; i++) out += card;
+    return out + '</div>';
   }
 
   function collectionEmptyHtml() {
@@ -3734,13 +4046,15 @@ var seekOpts = [5,10,15,30,60];
   };
 
   function asmroneEndpoint(path) {
-    return '/api/helper/api/asmrone' + (path || '');
+    return API.resolveUrl('/api/helper/api/asmrone' + (path || ''));
   }
 
   function asmroneApi(path, options) {
     options = options || {};
-    return fetch(asmroneEndpoint(path), {
-      method: options.method || 'GET',
+    var method = options.method || 'GET';
+    var slowTimeout = method !== 'GET' ? 45000 : 0;
+    return helperFetchWithRetry(function() { return asmroneEndpoint(path); }, {
+      method: method,
       headers: (function() {
         var h = { 'Content-Type': 'application/json' };
         var token = API.getToken();
@@ -3749,7 +4063,7 @@ var seekOpts = [5,10,15,30,60];
       })(),
       body: options.body ? JSON.stringify(options.body) : undefined,
       cache: 'no-store',
-    }).then(function(res) {
+    }, slowTimeout).then(function(res) {
       return res.json().catch(function() { return {}; }).then(function(data) {
         if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
         return data;
@@ -3769,6 +4083,11 @@ var seekOpts = [5,10,15,30,60];
     if (!data) return;
     asmroneState.loaded = true;
     asmroneState.loggedIn = !!data.loggedIn;
+    try {
+      if (currentUser && currentUser.name) {
+        localStorage.setItem('kikoeru-asmrone-logged-' + currentUser.name, asmroneState.loggedIn ? '1' : '0');
+      }
+    } catch (e) {}
     asmroneState.username = data.username || '';
     asmroneState.apiBase = data.apiBase || 'auto';
     if (Array.isArray(data.mirrors) && data.mirrors.length) asmroneState.mirrors = data.mirrors;
@@ -3910,7 +4229,7 @@ var seekOpts = [5,10,15,30,60];
     var pills = pls.map(function(pl) {
       var active = collectionAsmrPlaylistId === pl.id;
       var countLabel = pl.localCount === pl.worksCount ? String(pl.worksCount) : (pl.localCount + '/' + pl.worksCount);
-      return '<button type="button" class="collection-filter-btn asmrone-playlist-pill' + (active ? ' active' : '') + '" data-pl-id="' + esc(pl.id) + '" onclick="window.app.selectAsmronePlaylist(\'' + esc(pl.id) + '\')">' +
+      return '<button type="button" class="collection-filter-btn asmrone-playlist-pill' + (active ? ' active' : '') + '" data-pl-id="' + esc(pl.id) + '" onclick="window.app.selectAsmronePlaylist(this.dataset.plId)">' +
         '<span class="material-symbols-rounded">queue_music</span>' +
         '<span>' + esc(pl.name) + '</span>' +
         '<span class="asmrone-pill-count">' + esc(countLabel) + '</span>' +
@@ -4152,6 +4471,13 @@ var seekOpts = [5,10,15,30,60];
     if (asmroneState.loaded) {
       renderAsmroneHeaderBtn(false);
       renderAsmronePlaylistsBar();
+    } else {
+      try {
+        if (currentUser && currentUser.name && localStorage.getItem('kikoeru-asmrone-logged-' + currentUser.name) === '1') {
+          asmroneState.loggedIn = true;
+        }
+      } catch (e) {}
+      renderAsmroneHeaderBtn(false);
     }
     asmroneApi('/status').then(function(st) {
       applyAsmroneStatusData(st);
@@ -4302,6 +4628,7 @@ var seekOpts = [5,10,15,30,60];
     }
     list.innerHTML = '';
     list.appendChild(row);
+    list.dataset.masonryCols = String(colsCount);
   }
 
   async function loadCollection() {
@@ -4407,13 +4734,17 @@ var seekOpts = [5,10,15,30,60];
   var initialBooksSort = BOOK_SORT_OPTIONS.some(function(opt) { return opt.key === savedBooksSort; }) ? savedBooksSort : 'favorite';
   var savedBooksSortDir = localStorage.getItem('kikoeru-books-sort-dir');
   var initialBooksSortDir = savedBooksSortDir === 'asc' || savedBooksSortDir === 'desc' ? savedBooksSortDir : (initialBooksSort === 'favorite' ? 'asc' : 'desc');
-  var booksState = { tag: '', q: '', settings: null, syncTimer: 0, offset: 0, total: 0, loading: false, sort: initialBooksSort, sortDir: initialBooksSortDir };
+  var booksState = { tag: '', q: '', settings: null, syncTimer: 0, offset: 0, total: 0, loading: false, listLoaded: false, sort: initialBooksSort, sortDir: initialBooksSortDir };
   var booksSyncHideTimer = 0;
   var booksLastView = null;
   var tgLastView = null;
   var bookReaderState = null;
   var bookReaderDragged = false;
   var bookReaderSuppressTapUntil = 0;
+  var bookReaderLastCenterTap = 0;
+  var bookReaderLastTapX = 0;
+  var bookReaderLastTapY = 0;
+  var bookReaderSingleTapTimer = 0;
   var bookReaderProgrammaticScrollUntil = 0;
   var bookReaderOrientationTimer = 0;
   var bookReaderOrientationFitTimer = 0;
@@ -4437,7 +4768,7 @@ var seekOpts = [5,10,15,30,60];
   }
 
   function booksEndpoint(path) {
-    return '/api/helper-books' + (path || '');
+    return API.resolveUrl('/api/helper-books' + (path || ''));
   }
 
   var bookMasonryStates = new WeakMap();
@@ -4460,18 +4791,20 @@ var seekOpts = [5,10,15,30,60];
     });
   }
 
-  function applyRecordingsColumns() {
-    var cols = Math.max(1, Math.min(8, parseInt(currentCols) || 4));
-    document.querySelectorAll('.recordings-grid').forEach(function(grid) {
-      grid.style.gridTemplateColumns = 'repeat(' + cols + ', minmax(0, 1fr))';
-    });
+  function applyRecordingsColumns(force) {
+    var grid = document.getElementById('recordingsGrid');
+    if (!grid || !Array.isArray(lastRenderedRecordingItems) || !lastRenderedRecordingItems.length) return;
+    var colsCount = Math.max(1, Math.min(8, parseInt(currentCols) || 4));
+    if (!force && grid.dataset.masonryCols === String(colsCount) && grid.querySelector('.masonry-row')) return;
+    renderRecordingsMasonry(grid, lastRenderedRecordingItems);
   }
 
-  function applyCollectionColumns() {
+  function applyCollectionColumns(force) {
     var list = document.getElementById('collectionList');
-    if (list && list.classList.contains('collection-list-works') && Array.isArray(lastCollectionWorks) && lastCollectionWorks.length) {
-      renderCollectionMasonry(lastCollectionWorks);
-    }
+    if (!list || !list.classList.contains('collection-list-works') || !Array.isArray(lastCollectionWorks) || !lastCollectionWorks.length) return;
+    var colsCount = Math.max(1, Math.min(8, parseInt(currentCols) || 2));
+    if (!force && list.dataset.masonryCols === String(colsCount) && list.querySelector('.masonry-row')) return;
+    renderCollectionMasonry(lastCollectionWorks);
   }
 
   function bookCardElement(book) {
@@ -4518,11 +4851,23 @@ var seekOpts = [5,10,15,30,60];
     ]);
   }
 
+  function activateBookCardImages(cards) {
+    cards.forEach(function(card) {
+      var img = card && card.querySelector('.book-cover img');
+      if (!img) return;
+      var pendingSrc = img.getAttribute('data-cover-src');
+      if (pendingSrc) {
+        img.removeAttribute('data-cover-src');
+        img.src = pendingSrc;
+      }
+    });
+  }
+
   function prepareBookCoverPlaceholders(cards) {
     cards.forEach(function(card) {
       var cover = card.querySelector('.book-cover');
       var img = cover && cover.querySelector('img');
-      if (!cover || !img || img.complete) return;
+      if (!cover || !img || (img.complete && img.getAttribute('src'))) return;
       cover.classList.add('book-cover-pending');
       if (cover.dataset.bookCoverListening) return;
       cover.dataset.bookCoverListening = '1';
@@ -4565,19 +4910,23 @@ var seekOpts = [5,10,15,30,60];
         var gridWidth = grid.clientWidth || 1100;
         var gap = 14;
         var colWidth = Math.max(70, (gridWidth - (cols - 1) * gap) / cols);
+        if (fast) prepareBookCoverPlaceholders(cards);
         var measure = document.createElement('div');
         measure.style.cssText = 'position:absolute;left:-99999px;top:0;visibility:hidden;pointer-events:none;width:' + colWidth + 'px;';
+        measure.setAttribute('data-zh-skip', '1');
+        var measureFrag = document.createDocumentFragment();
+        cards.forEach(function(card) { measureFrag.appendChild(card); });
+        measure.appendChild(measureFrag);
         document.body.appendChild(measure);
-        cards.forEach(function(card) { measure.appendChild(card); });
-        if (fast) prepareBookCoverPlaceholders(cards);
-        else await waitBookImages(cards, 6000);
+        if (!fast) {
+          activateBookCardImages(cards);
+          await waitBookImages(cards, 6000);
+        }
         if (bookMasonryStates.get(grid) !== state || !grid.isConnected) {
           measure.remove();
           return;
         }
-        var heights = cards.map(function(card) { return card.getBoundingClientRect().height + gap; });
-        var fragment = document.createDocumentFragment();
-        cards.forEach(function(card) { fragment.appendChild(card); });
+        var heights = cards.map(function(card) { return (card.offsetHeight || 240) + gap; });
         var row = document.createElement('div');
         row.className = 'masonry-row';
         var colWidthCss = 'calc((100% - ' + (cols - 1) + ' * ' + gap + 'px) / ' + cols + ')';
@@ -4601,6 +4950,7 @@ var seekOpts = [5,10,15,30,60];
         grid.innerHTML = '';
         grid.appendChild(row);
         measure.remove();
+        if (fast) activateBookCardImages(cards);
         state.colCount = cols;
         state.rendered = true;
         if (!fast) {
@@ -4637,13 +4987,16 @@ var seekOpts = [5,10,15,30,60];
     prepareBookCoverPlaceholders(cards);
     var measure = document.createElement('div');
     measure.style.cssText = 'position:absolute;left:-99999px;top:0;visibility:hidden;pointer-events:none;width:' + width + 'px;';
+    measure.setAttribute('data-zh-skip', '1');
+    var measureFrag = document.createDocumentFragment();
+    cards.forEach(function(card) { measureFrag.appendChild(card); });
+    measure.appendChild(measureFrag);
     document.body.appendChild(measure);
-    cards.forEach(function(card) { measure.appendChild(card); });
     if (bookMasonryStates.get(grid) !== state || !grid.isConnected || state.running) {
       measure.remove();
       return false;
     }
-    var heights = cards.map(function(card) { return card.getBoundingClientRect().height + gap; });
+    var heights = cards.map(function(card) { return (card.offsetHeight || 240) + gap; });
     var colHeights = columns.map(function(col) { return col.getBoundingClientRect().height + gap; });
     cards.forEach(function(card, i) {
       var min = 0;
@@ -4654,13 +5007,16 @@ var seekOpts = [5,10,15,30,60];
       colHeights[min] += heights[i];
     });
     measure.remove();
+    activateBookCardImages(cards);
     return true;
   }
 
   function booksApi(path, options) {
     options = options || {};
-    return fetch(booksEndpoint(path), {
-      method: options.method || 'GET',
+    var method = options.method || 'GET';
+    var slowTimeout = method !== 'GET' ? 60000 : 0;
+    return helperFetchWithRetry(function() { return booksEndpoint(path); }, {
+      method: method,
       headers: (function() {
         var h = { 'Content-Type': 'application/json' };
         var token = API.getToken();
@@ -4669,7 +5025,7 @@ var seekOpts = [5,10,15,30,60];
       })(),
       body: options.body ? JSON.stringify(options.body) : undefined,
       cache: 'no-store',
-    }).then(function(res) {
+    }, slowTimeout).then(function(res) {
       return res.json().catch(function() { return {}; }).then(function(data) {
         if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
         return data;
@@ -4708,9 +5064,11 @@ var seekOpts = [5,10,15,30,60];
   }
 
   function booksCardHtml(book, lazy) {
+    var coverSrc = esc(withHelperToken(booksEndpoint('/' + book.id + '/cover')));
+    var imgAttr = lazy ? ('loading="lazy" decoding="async" data-cover-src="' + coverSrc + '"') : ('loading="eager" decoding="async" src="' + coverSrc + '"');
     return '<article class="book-card" data-book-id="' + Number(book.id) + '" onclick="window.app.navigate(\'/books/' + Number(book.id) + '\')">' +
-      '<div class="book-cover"><img loading="' + (lazy ? 'lazy' : 'eager') + '" decoding="async" src="' + esc(withHelperToken(booksEndpoint('/' + book.id + '/cover'))) + '" alt="">' +
-      '<span class="book-pages-badge">' + (Number(book.pages) || 0) + ' 页</span></div>' +
+      '<div class="book-cover' + (lazy ? ' book-cover-pending' : '') + '"><img ' + imgAttr + ' alt="">' +
+      '<span class="book-pages-badge">' + (Number(book.pages || book.num_pages) || 0) + ' 页</span></div>' +
       '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('#' + book.id)) + '</h3></div></article>';
   }
 
@@ -4799,11 +5157,13 @@ var seekOpts = [5,10,15,30,60];
 
   function refreshBooksEmptyState() {
     updateBooksSyncBtnState();
+    if (booksState.loading || !booksState.listLoaded) return;
     var grid = document.getElementById('booksGrid');
     if (!grid) return;
     var state = bookMasonryStates.get(grid);
     if (state && state.cards && state.cards.length) return;
     if (booksState.tag || booksState.q) return;
+    if (!booksState.settings) return;
     grid.innerHTML = booksEmptyStateHtml();
   }
 
@@ -4826,13 +5186,14 @@ var seekOpts = [5,10,15,30,60];
       var data = await booksApi('?' + query.toString());
       if (!document.getElementById('booksGrid')) return;
       var books = data.books || [];
+      if (!append) booksState.listLoaded = true;
       var newCards = books.map(function(book) { return bookCardElement(book, true); });
       var state = bookMasonryStates.get(grid);
       if (!append) {
         state = { cards: newCards };
         bookMasonryStates.set(grid, state);
         if (!state.cards.length) {
-          grid.innerHTML = booksEmptyStateHtml();
+          grid.innerHTML = (!booksState.tag && !booksState.q && !booksState.settings) ? booksSkeletonHtml() : booksEmptyStateHtml();
         } else {
           await renderBookMasonry(grid, true);
         }
@@ -5004,7 +5365,8 @@ var seekOpts = [5,10,15,30,60];
     var tags = (result.tags || []).slice(0, 14).map(function(tag) {
       return '<span class="nhentai-result-tag">' + esc(tag.name || '') + '</span>';
     }).join('');
-    var cover = result.cover_url ? '<div class="nhentai-result-cover"><img src="' + esc(result.cover_url) + '" alt="" referrerpolicy="no-referrer" onerror="this.parentElement.style.display=\'none\'"></div>' : '';
+    var coverSafe = result.cover_url ? safeExternalUrl(result.cover_url) : '#';
+    var cover = coverSafe !== '#' ? '<div class="nhentai-result-cover"><img src="' + esc(coverSafe) + '" alt="" referrerpolicy="no-referrer" onerror="this.parentElement.style.display=\'none\'"></div>' : '';
     var status = result.readable ? '已在本子库并已下载' : (result.inLibrary ? '已在本子库，尚未下载' : '还不在本子库');
     var action = result.readable
       ? '<button id="nhentaiConfirmBtn" class="btn-primary" onclick="window.app.nhentaiOpen(' + Number(result.id) + ')">打开本子</button>'
@@ -5096,7 +5458,7 @@ var seekOpts = [5,10,15,30,60];
         actions: '<button type="button" class="hero-action-btn primary" id="booksSyncBtn" onclick="window.app.booksSync()"><span class="material-symbols-rounded">sync</span><span>同步收藏</span></button>' +
           '<button type="button" class="hero-action-icon" onclick="window.app.booksToggleSettings()" title="设置" aria-label="设置"><span class="material-symbols-rounded">tune</span></button>'
       }) +
-      '<div class="tg-import-row books-search-row"><input id="nhentaiSearchInput" type="text" placeholder="输入 nhentai 本子号（如 177013）或链接直达导入" autocomplete="off"><button id="nhentaiSearchBtn" class="nhentai-search-btn" onclick="window.app.nhentaiSearch()">搜索本子</button></div>' +
+      '<div class="tg-import-row books-search-row"><input id="nhentaiSearchInput" type="text" placeholder="输入 nhentai 本子号（如 177013）或链接直达导入" autocomplete="off"><button type="button" id="nhentaiSearchBtn" class="subbar-action-btn" onclick="window.app.nhentaiSearch()">搜索本子</button></div>' +
       '<div id="booksSyncBar" class="books-sync-bar"></div>' +
       '<div id="booksSettingsPanel" class="books-settings hidden">' +
       '<h3>nhentai 收藏设置</h3>' +
@@ -5110,12 +5472,13 @@ var seekOpts = [5,10,15,30,60];
       '<div class="books-settings-actions"><button class="btn-primary" onclick="window.app.booksSaveSettings()">保存</button></div>' +
       '<p class="books-hint">API Key / Token 只保存在本机 sqlite 配置中，不会上传到 GitHub。API v2 的 API Key 可在 nhentai 账号设置中创建。</p>' +
       '</div>' +
-      '<div class="books-grid" id="booksGrid">' + collectionSkeletonHtml() + '</div>' +
+      '<div class="books-grid" id="booksGrid">' + booksSkeletonHtml() + '</div>' +
       '<div id="booksLoadHint" class="books-load-hint"></div>' +
       '</div>' + renderFabToolbar('books', BOOK_SORT_OPTIONS, booksState.sort, booksState.sortDir);
     content.scrollTop = 0;
     booksState.offset = 0;
     booksState.total = 0;
+    booksState.listLoaded = false;
     updateSortFabVisibility(0);
     updateBooksSyncBtnState();
     if (!booksState.scrollBound) {
@@ -5181,7 +5544,7 @@ var seekOpts = [5,10,15,30,60];
         var thumbs = '';
         for (var pi = 1; pi <= book.pages; pi++) {
           thumbs += '<button class="book-preview-item" onclick="window.app.booksOpenReader(' + Number(book.id) + ',' + pi + ')">' +
-            '<img loading="eager" src="' + esc(withHelperToken(booksEndpoint('/' + book.id + '/page/' + pi))) + '" alt="第 ' + pi + ' 页"></button>';
+            '<img loading="lazy" decoding="async" src="' + esc(withHelperToken(booksEndpoint('/' + book.id + '/page/' + pi))) + '" alt="第 ' + pi + ' 页"></button>';
         }
         previewHtml = '<div class="book-preview"><div class="book-preview-head"><h2>预览</h2><span class="book-preview-tip">任意点击开始全屏阅读</span><span class="book-preview-count">' + (book.pages || 0) + ' 页</span></div>' +
           '<div class="books-grid book-preview-grid" id="bookPreviewGrid">' + thumbs + '</div></div>';
@@ -5329,11 +5692,15 @@ var seekOpts = [5,10,15,30,60];
   }
 
   function setBookReaderZoomViewport(enabled) {
+    if (!enabled && bookReaderSingleTapTimer) {
+      clearTimeout(bookReaderSingleTapTimer);
+      bookReaderSingleTapTimer = 0;
+    }
     var meta = document.querySelector('meta[name="viewport"]');
     if (!meta) return;
     meta.setAttribute('content', enabled
       ? 'width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover'
-      : 'width=device-width,initial-scale=1,maximum-scale=5,viewport-fit=cover');
+      : 'width=device-width,initial-scale=1,minimum-scale=1,viewport-fit=cover');
   }
 
   function updateBookReaderDockInsets() {
@@ -5646,8 +6013,38 @@ var seekOpts = [5,10,15,30,60];
     if (Date.now() < bookReaderSuppressTapUntil) return;
     if (!bookReaderState) return;
     var rect = e.currentTarget.getBoundingClientRect();
-    if (e.clientX - rect.left < rect.width / 2) self.booksReaderPrev();
-    else self.booksReaderNext();
+    var ax = e.clientX - rect.left;
+    var ay = e.clientY - rect.top;
+    var ratio = rect.width > 0 ? ax / rect.width : 0.5;
+    if (ratio < 0.28) {
+      if (bookReaderSingleTapTimer) { clearTimeout(bookReaderSingleTapTimer); bookReaderSingleTapTimer = 0; }
+      self.booksReaderPrev();
+      return;
+    }
+    if (ratio > 0.72) {
+      if (bookReaderSingleTapTimer) { clearTimeout(bookReaderSingleTapTimer); bookReaderSingleTapTimer = 0; }
+      self.booksReaderNext();
+      return;
+    }
+    var now = Date.now();
+    if (bookReaderSingleTapTimer && (now - bookReaderLastCenterTap < 280) && Math.hypot(ax - bookReaderLastTapX, ay - bookReaderLastTapY) < 40) {
+      clearTimeout(bookReaderSingleTapTimer);
+      bookReaderSingleTapTimer = 0;
+      bookReaderLastCenterTap = 0;
+      var curZ = Number(bookReaderState.zoom) || 1;
+      bookReaderApplyZoom(curZ > 1.05 ? 1 : 2, ax, ay);
+      return;
+    }
+    bookReaderLastCenterTap = now;
+    bookReaderLastTapX = ax;
+    bookReaderLastTapY = ay;
+    if (bookReaderSingleTapTimer) clearTimeout(bookReaderSingleTapTimer);
+    bookReaderSingleTapTimer = setTimeout(function() {
+      bookReaderSingleTapTimer = 0;
+      if (!bookReaderState) return;
+      if (ax < rect.width / 2) self.booksReaderPrev();
+      else self.booksReaderNext();
+    }, 240);
   };
 
   function booksReaderBindDrag() {
@@ -5729,7 +6126,9 @@ var seekOpts = [5,10,15,30,60];
   }
 
   document.addEventListener('keydown', function(e) {
-    if (!bookReaderState || !/^\/(?:books|telegram)\//.test(location.pathname)) return;
+    if (!bookReaderState || !/^\/(?:books|telegram)\/\d+\/read$/.test(location.pathname)) return;
+    var tgt = e.target;
+    if (tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.tagName === 'SELECT' || tgt.isContentEditable)) return;
     if (e.key === 'ArrowLeft') { e.preventDefault(); self.booksReaderPrev(); }
     if (e.key === 'ArrowRight') { e.preventDefault(); self.booksReaderNext(); }
   });
@@ -5744,13 +6143,15 @@ var seekOpts = [5,10,15,30,60];
   var tgLoginNotice = '';
 
   function telegramEndpoint(path) {
-    return '/api/helper-telegram' + (path || '');
+    return API.resolveUrl('/api/helper-telegram' + (path || ''));
   }
 
   function telegramApi(path, options) {
     options = options || {};
-    return fetch(telegramEndpoint(path), {
-      method: options.method || 'GET',
+    var method = options.method || 'GET';
+    var slowTimeout = method !== 'GET' ? 45000 : 0;
+    return helperFetchWithRetry(function() { return telegramEndpoint(path); }, {
+      method: method,
       headers: (function() {
         var h = { 'Content-Type': 'application/json' };
         var token = API.getToken();
@@ -5759,7 +6160,7 @@ var seekOpts = [5,10,15,30,60];
       })(),
       body: options.body ? JSON.stringify(options.body) : undefined,
       cache: 'no-store',
-    }).then(function(res) {
+    }, slowTimeout).then(function(res) {
       return res.json().catch(function() { return {}; }).then(function(data) {
         if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
         return data;
@@ -5768,12 +6169,12 @@ var seekOpts = [5,10,15,30,60];
   }
 
   function telegramTagsEndpoint(path) {
-    return '/api/helper-telegram-tags' + (path || '');
+    return API.resolveUrl('/api/helper-telegram-tags' + (path || ''));
   }
 
   function telegramTagsApi(path, options) {
     options = options || {};
-    return fetch(telegramTagsEndpoint(path), {
+    return helperFetchWithRetry(function() { return telegramTagsEndpoint(path); }, {
       method: options.method || 'GET',
       headers: (function() {
         var h = { 'Content-Type': 'application/json' };
@@ -5793,10 +6194,10 @@ var seekOpts = [5,10,15,30,60];
 
   var TELEGRAM_TAG_LABELS = {
     language: '语言', parody: '原作', character: '角色', artist: '艺术家',
-    group: '团队', female: '女性', male: '男性', other: '其他',
+    group: '团队', female: '女性', male: '男性', mixed: '混合', other: '其他',
     tag: '标签', series: '系列'
   };
-  var TELEGRAM_TAG_ORDER = ['language', 'parody', 'character', 'artist', 'group', 'female', 'male', 'other', 'tag', 'series'];
+  var TELEGRAM_TAG_ORDER = ['language', 'parody', 'character', 'artist', 'group', 'female', 'male', 'mixed', 'other', 'tag', 'series'];
 
   function telegramTagButton(tag) {
     return '<button type="button" class="book-tag book-tag-clickable" data-tg-tag-canonical="' + esc(tag.canonical || '') +
@@ -5860,8 +6261,9 @@ var seekOpts = [5,10,15,30,60];
   }
 
   function telegramCardHtml(book) {
+    var coverSrc = esc(withHelperToken(telegramEndpoint('/books/' + book.id + '/cover')));
     return '<article class="book-card" data-book-id="' + Number(book.id) + '" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '\')">' +
-      '<div class="book-cover"><img loading="lazy" decoding="async" src="' + esc(withHelperToken(telegramEndpoint('/books/' + book.id + '/cover'))) + '" alt="">' +
+      '<div class="book-cover book-cover-pending"><img loading="lazy" decoding="async" data-cover-src="' + coverSrc + '" alt="">' +
       '<span class="book-pages-badge">' + (Number(book.pages) || 0) + ' 页</span></div>' +
       '<div class="book-card-body"><h3 class="book-card-title">' + esc(book.title || ('Telegram #' + book.id)) + '</h3></div></article>';
   }
@@ -5880,6 +6282,64 @@ var seekOpts = [5,10,15,30,60];
   var savedTgSortDir = localStorage.getItem('kikoeru-tg-sort-dir');
   var tgSortDir = savedTgSortDir === 'asc' || savedTgSortDir === 'desc' ? savedTgSortDir : 'desc';
   var tgRawBooks = [];
+  var tgSortedBooks = [];
+  var tgRenderedCount = 0;
+  var tgAppending = false;
+  var tgScrollBound = false;
+  var tgBooksLoading = false;
+  var tgBooksLoaded = false;
+  var tgStatusLoaded = false;
+  var TG_PAGE_SIZE = 60;
+
+  function telegramBooksSignature(list) {
+    if (!Array.isArray(list) || !list.length) return '0';
+    var first = list[0] || {};
+    var last = list[list.length - 1] || {};
+    return list.length + ':' + (first.id || 0) + ':' + (first.pages || 0) + ':' + (last.id || 0);
+  }
+
+  function telegramUpdateLoadHint() {
+    var hint = document.getElementById('tgLoadHint');
+    if (!hint) return;
+    if (!tgBooksCount) { hint.textContent = ''; return; }
+    hint.textContent = tgRenderedCount < tgSortedBooks.length ? '继续向下滚动，自动加载更多…' : '已经到底了';
+  }
+
+  async function appendMoreTelegramBooks() {
+    if (tgAppending || location.pathname !== '/telegram') return;
+    var grid = document.getElementById('tgBooksGrid');
+    if (!grid || tgRenderedCount >= tgSortedBooks.length) return;
+    tgAppending = true;
+    try {
+      var slice = tgSortedBooks.slice(tgRenderedCount, tgRenderedCount + TG_PAGE_SIZE);
+      if (!slice.length) return;
+      var newCards = slice.map(telegramCardElement);
+      var state = bookMasonryStates.get(grid);
+      if (state) {
+        state.cards.push.apply(state.cards, newCards);
+        var appended = state.rendered && !state.running ? await appendBookCardsToMasonry(grid, newCards) : false;
+        if (!appended) await renderBookMasonry(grid, true);
+      } else {
+        state = { cards: newCards };
+        bookMasonryStates.set(grid, state);
+        await renderBookMasonry(grid, true);
+      }
+      tgRenderedCount += slice.length;
+      telegramUpdateLoadHint();
+    } finally {
+      tgAppending = false;
+    }
+  }
+
+  function telegramHandleScroll() {
+    if (location.pathname !== '/telegram' || tgAppending || tgBooksLoading) return;
+    if (!tgSortedBooks.length || tgRenderedCount >= tgSortedBooks.length) return;
+    var content = document.getElementById('content');
+    if (!content || !document.getElementById('tgBooksGrid')) return;
+    if (content.scrollHeight - content.scrollTop - content.clientHeight < 800) {
+      appendMoreTelegramBooks();
+    }
+  }
 
   function sortTelegramBooks(books) {
     var list = (books || []).slice();
@@ -5902,37 +6362,63 @@ var seekOpts = [5,10,15,30,60];
     return list;
   }
 
-  async function renderTelegramBooksFromCache() {
+  async function renderTelegramBooksFromCache(minCount) {
     var grid = document.getElementById('tgBooksGrid');
     if (!grid) return;
-    var books = sortTelegramBooks(tgRawBooks);
-    tgBooksCount = books.length;
+    tgSortedBooks = sortTelegramBooks(tgRawBooks);
+    tgBooksCount = tgSortedBooks.length;
     var tgCount = document.getElementById('tgCount');
-    if (tgCount) tgCount.textContent = String(books.length);
-    updateSortFabVisibility(books.length);
-    var state = { cards: books.map(telegramCardElement) };
-    bookMasonryStates.set(grid, state);
-    if (!books.length) {
-      grid.innerHTML = '<div class="books-empty">' + (currentUser.group === 'administrator' ? '还没有 Telegram 本子。粘贴上面的帖子链接开始下载。' : '这个账号还没有 Telegram 本子。') + '</div>';
-    } else {
-      await renderBookMasonry(grid, true);
+    if (tgCount) tgCount.textContent = String(tgBooksCount);
+    updateSortFabVisibility(tgBooksCount);
+    if (!tgBooksCount) {
+      tgRenderedCount = 0;
+      bookMasonryStates.delete(grid);
+      if (tgStatusLoaded && tgStatusData && tgStatusData.loggedIn) {
+        grid.innerHTML = '';
+      } else if (tgStatusLoaded) {
+        grid.innerHTML = '';
+      }
+      telegramUpdateLoadHint();
+      return;
     }
+    var initialCount = Math.min(tgSortedBooks.length, Math.max(TG_PAGE_SIZE, Number(minCount) || 0));
+    var firstBatch = tgSortedBooks.slice(0, initialCount);
+    tgRenderedCount = firstBatch.length;
+    var state = { cards: firstBatch.map(telegramCardElement) };
+    bookMasonryStates.set(grid, state);
+    await renderBookMasonry(grid, true);
+    telegramUpdateLoadHint();
   }
 
-  async function loadTelegramBooks() {
+  async function loadTelegramBooks(minCount) {
     var grid = document.getElementById('tgBooksGrid');
     if (!grid) return;
+    var hadCache = tgBooksLoaded && tgRawBooks.length > 0;
+    var prevSig = hadCache ? telegramBooksSignature(tgRawBooks) : '';
+    tgBooksLoading = !hadCache;
     try {
       var data = await telegramApi('/books');
       if (!document.getElementById('tgBooksGrid')) return;
-      // Only completed, readable books belong in the TG bookshelf. Failed and
-      // in-progress rows have no cover/pages and stay visible only as scan
-      // progress, not as empty cards in the grid.
-      tgRawBooks = (data.books || []).filter(function(book) { return !!book.readable; });
-      await renderTelegramBooksFromCache();
+      var nextBooks = (data.books || []).filter(function(book) { return !!book.readable; });
+      var nextSig = telegramBooksSignature(nextBooks);
+      tgRawBooks = nextBooks;
+      tgBooksLoaded = true;
+      tgBooksLoading = false;
+      if (!hadCache || nextSig !== prevSig) {
+        await renderTelegramBooksFromCache(minCount);
+      } else {
+        tgBooksCount = tgRawBooks.length;
+        var tgCount = document.getElementById('tgCount');
+        if (tgCount) tgCount.textContent = String(tgBooksCount);
+        updateSortFabVisibility(tgBooksCount);
+      }
       renderTelegramOnboarding();
     } catch (err) {
-      grid.innerHTML = '<div class="books-empty">加载失败：' + esc(err.message || '未知错误') + '</div>';
+      tgBooksLoading = false;
+      tgBooksLoaded = true;
+      if (!hadCache) {
+        grid.innerHTML = '<div class="books-empty">加载失败：' + esc(err.message || '未知错误') + '</div>';
+      }
       renderTelegramOnboarding();
     }
   }
@@ -5973,9 +6459,21 @@ var seekOpts = [5,10,15,30,60];
     }
   }
 
+  function renderTelegramScanBtn(status) {
+    var btn = document.getElementById('tgScanBtn');
+    if (!btn) return;
+    var loggedIn = !!(status && status.loggedIn);
+    var busy = !!(status && status.importing);
+    var scanning = busy && status && status.job && status.job.mode === 'scan';
+    btn.classList.toggle('hidden', !loggedIn);
+    btn.classList.toggle('is-spinning', !!scanning);
+    btn.disabled = busy;
+    var label = btn.querySelector('span:last-child');
+    if (label) label.textContent = scanning ? '扫描中…' : '扫描收藏';
+  }
+
   function telegramUpdateImportVisibility(loggedIn) {
-    var scanBtn = document.getElementById('tgScanBtn');
-    if (scanBtn) scanBtn.classList.toggle('hidden', !loggedIn);
+    renderTelegramScanBtn(tgStatusData ? Object.assign({}, tgStatusData, { loggedIn: !!loggedIn }) : { loggedIn: !!loggedIn });
     var input = document.getElementById('tgLinkInput');
     if (input) input.placeholder = loggedIn
       ? '粘贴 t.me 频道帖子链接或 telegra.ph 链接'
@@ -6001,6 +6499,11 @@ var seekOpts = [5,10,15,30,60];
     var host = document.getElementById('tgOnboarding');
     if (!host) return;
     var grid = document.getElementById('tgBooksGrid');
+    if ((!tgStatusLoaded || !tgBooksLoaded || tgBooksLoading) && !tgLoginStage) {
+      host.classList.add('hidden');
+      host.innerHTML = '';
+      return;
+    }
     var count = Number(tgBooksCount) || 0;
     var status = tgStatusData;
     var jobState = status && status.job ? status.job.state : 'idle';
@@ -6054,15 +6557,20 @@ var seekOpts = [5,10,15,30,60];
     }
     host.innerHTML = html;
     host.classList.remove('hidden');
-    if (grid) {
-      var empty = grid.querySelector('.books-empty');
-      if (empty) empty.classList.add('hidden');
+    if (grid && count === 0) {
+      grid.innerHTML = '';
     }
   }
 
   function applyTelegramStatus(status) {
     tgStatusData = status || null;
+    tgStatusLoaded = !!status;
     if (status) {
+      try {
+        if (currentUser && currentUser.name) {
+          localStorage.setItem('kikoeru-tg-logged-' + currentUser.name, status.loggedIn ? '1' : '0');
+        }
+      } catch (e) {}
       if (status.loggedIn) tgLoginStage = '';
       else if (status.loginStage) tgLoginStage = status.loginStage;
       else if (!tgLoginStage) tgLoginStage = '';
@@ -6165,9 +6673,8 @@ var seekOpts = [5,10,15,30,60];
       var state = status.job ? status.job.state : 'idle';
       var busy = !!status.importing;
       var importBtn = document.getElementById('tgImportBtn');
-      var scanBtn = document.getElementById('tgScanBtn');
       if (importBtn) importBtn.disabled = busy;
-      if (scanBtn) scanBtn.disabled = busy;
+      renderTelegramScanBtn(status);
       if (state === 'running') tgPollTimer = setTimeout(telegramPoll, 1000);
       else if (state === 'done' && tgLastState !== 'done') {
         loadTelegramBooks();
@@ -6218,11 +6725,13 @@ var seekOpts = [5,10,15,30,60];
     if (btn) btn.disabled = true;
     telegramApi('/scan-saved', { method: 'POST', body: {} }).then(function(data) {
       tgLastState = 'running';
-      renderTelegramStatus({ loggedIn: true, importing: true, job: data.job || { state: 'running', message: '扫描收藏中…' } });
+      var st = { loggedIn: true, importing: true, job: data.job || { state: 'running', mode: 'scan', message: '扫描收藏中…' } };
+      renderTelegramStatus(st);
+      renderTelegramScanBtn(st);
       if (tgStatusData) {
         tgStatusData.loggedIn = true;
         tgStatusData.importing = true;
-        tgStatusData.job = data.job || { state: 'running', message: '扫描收藏中…' };
+        tgStatusData.job = st.job;
       }
       renderTelegramOnboarding();
       telegramPoll();
@@ -6237,6 +6746,13 @@ var seekOpts = [5,10,15,30,60];
     var content = document.getElementById('content');
     var restore = tgLastView;
     tgLastView = null;
+    var loggedHint = !!(tgStatusData && tgStatusData.loggedIn);
+    if (!tgStatusData) {
+      try {
+        loggedHint = !!(currentUser && currentUser.name && localStorage.getItem('kikoeru-tg-logged-' + currentUser.name) === '1');
+      } catch (e) {}
+    }
+    var hasCachedTg = tgBooksLoaded && tgRawBooks.length > 0;
     content.innerHTML = '<div class="books-page tg-page fade-in">' +
       renderPageHero({
         className: 'tg-hero',
@@ -6245,26 +6761,44 @@ var seekOpts = [5,10,15,30,60];
         title: 'TG 本子',
         subtitle: 'Telegram 收藏与导入',
         countId: 'tgCount',
-        count: '—',
-        unit: '本子'
+        count: hasCachedTg ? String(tgRawBooks.length) : '—',
+        unit: '本子',
+        actions: '<button type="button" class="hero-action-btn primary' + (loggedHint ? '' : ' hidden') + '" id="tgScanBtn" onclick="window.app.telegramScanSaved()"><span class="material-symbols-rounded">sync</span><span>扫描收藏</span></button>'
       }) +
       '<div id="tgOnboarding" class="hidden"></div>' +
-      '<div id="tgImportRow" class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="先登录 Telegram，再粘贴 t.me / telegra.ph 链接"><button id="tgImportBtn" class="btn-primary" onclick="window.app.telegramImport()">添加本子</button>' +
-      '<button id="tgScanBtn" class="tg-scan-btn hidden" onclick="window.app.telegramScanSaved()">扫描收藏</button></div>' +
+      '<div id="tgImportRow" class="tg-import-row"><input id="tgLinkInput" type="text" placeholder="' + (loggedHint ? '粘贴 t.me 频道帖子链接或 telegra.ph 链接' : '粘贴 t.me / telegra.ph 链接') + '" autocomplete="off"><button type="button" id="tgImportBtn" class="subbar-action-btn" onclick="window.app.telegramImport()">添加本子</button></div>' +
       '<div id="tgHint" class="books-hint"></div>' +
       '<div id="tgStatus" class="books-sync-bar"></div>' +
       '<div id="tgProgress" class="tg-progress"><div id="tgProgressFill" class="tg-progress-fill"></div></div>' +
-      '<div class="books-grid" id="tgBooksGrid"><div class="books-empty">加载中…</div></div>' +
+      '<div class="books-grid" id="tgBooksGrid">' + (hasCachedTg ? '' : booksSkeletonHtml()) + '</div>' +
+      '<div id="tgLoadHint" class="books-load-hint"></div>' +
       '</div>' + renderFabToolbar('telegram', TELEGRAM_SORT_OPTIONS, tgSort, tgSortDir);
     content.scrollTop = 0;
-    tgStatusData = null;
-    tgBooksCount = 0;
+    if (!tgScrollBound) {
+      tgScrollBound = true;
+      content.addEventListener('scroll', telegramHandleScroll, { passive: true });
+    }
+    if (!hasCachedTg) {
+      tgBooksCount = 0;
+      tgRenderedCount = 0;
+    }
     tgLoginStage = '';
     tgLoginNotice = '';
     var input = document.getElementById('tgLinkInput');
     if (input) input.addEventListener('keydown', function(e) { if (e.key === 'Enter') self.telegramImport(); });
     if (tgPollTimer) { clearTimeout(tgPollTimer); tgPollTimer = 0; }
-    var telegramListPromise = loadTelegramBooks();
+    var restoreMinCount = 0;
+    if (restore && restore.anchorId && tgRawBooks.length) {
+      var sortedCheck = sortTelegramBooks(tgRawBooks);
+      for (var ri = 0; ri < sortedCheck.length; ri++) {
+        if (String(sortedCheck[ri].id) === String(restore.anchorId)) {
+          restoreMinCount = ri + 20;
+          break;
+        }
+      }
+    }
+    var cachedRenderPromise = hasCachedTg ? renderTelegramBooksFromCache(restoreMinCount) : Promise.resolve();
+    var telegramListPromise = cachedRenderPromise.then(function() { return loadTelegramBooks(restoreMinCount); });
     telegramApi('/status').then(function(status) {
       if (location.pathname !== '/telegram') return;
       renderTelegramStatus(status);
@@ -6310,13 +6844,14 @@ var seekOpts = [5,10,15,30,60];
       if (book.readable) {
         for (var i = 1; i <= book.pages; i++) {
           previews += '<button class="book-preview-item" onclick="window.app.navigate(\'/telegram/' + Number(book.id) + '/read?page=' + i + '\')">' +
-            '<img loading="eager" src="' + esc(withHelperToken(telegramEndpoint('/books/' + book.id + '/page/' + i))) + '" alt="第 ' + i + ' 页"></button>';
+            '<img loading="lazy" decoding="async" src="' + esc(withHelperToken(telegramEndpoint('/books/' + book.id + '/page/' + i))) + '" alt="第 ' + i + ' 页"></button>';
         }
         previews = '<div class="book-preview"><div class="book-preview-head"><h2>预览</h2><span class="book-preview-tip">任意点击开始全屏阅读</span><span class="book-preview-count">' + book.pages + ' 页</span></div><div class="books-grid book-preview-grid" id="tgPreviewGrid">' + previews + '</div></div>';
       }
+      var safeTgSource = book.source_url ? safeExternalUrl(book.source_url) : '#';
       var tgMeta = (book.pages || 0) + ' 页' +
         (book.username ? ' · @' + esc(book.username) : '') +
-        (book.source_url ? ' · <a class="tg-source-link" href="' + esc(book.source_url) + '" target="_blank" rel="noopener noreferrer">打开 Telegram 原帖</a>' : '');
+        (safeTgSource !== '#' ? ' · <a class="tg-source-link" href="' + esc(safeTgSource) + '" target="_blank" rel="noopener noreferrer">打开 Telegram 原帖</a>' : '');
       content.innerHTML = '<div class="book-detail fade-in">' +
         '<div class="book-detail-main"><div class="book-detail-cover"><img src="' + esc(coverUrl) + '" alt="" onload="this.parentElement.classList.toggle(\'cover-wide\', this.naturalWidth > this.naturalHeight)"></div>' +
         '<div class="book-detail-info"><h1 class="book-detail-title">' + esc(book.title || '') + '</h1>' +
@@ -6381,14 +6916,15 @@ var seekOpts = [5,10,15,30,60];
   var savedRecSortDir = localStorage.getItem('kikoeru-recordings-sort-dir');
   var initialRecSortDir = savedRecSortDir === 'asc' || savedRecSortDir === 'desc' ? savedRecSortDir : 'desc';
   var recordingsState = { items: null, sources: [], q: '', source: '', diet: '', sort: initialRecSort, sortDir: initialRecSortDir, loading: false, metaPending: 0, metaTimer: 0 };
+  var lastRenderedRecordingItems = null;
   var recordingPlayerState = null;
   var recordingPlayResume = null;
   function recordingsEndpoint(path) {
-    return '/api/helper-recordings' + (path || '');
+    return API.resolveUrl('/api/helper-recordings' + (path || ''));
   }
   function recordingsApi(path, options) {
     options = options || {};
-    return fetch(recordingsEndpoint(path), {
+    return helperFetchWithRetry(function() { return recordingsEndpoint(path); }, {
       method: options.method || 'GET',
       headers: (function() {
         var h = { 'Content-Type': 'application/json' };
@@ -6426,19 +6962,75 @@ var seekOpts = [5,10,15,30,60];
     if (h > 0) return h + ':' + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
     return m + ':' + String(s).padStart(2, '0');
   }
+  function cleanRecordingDisplayTitle(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return '';
+    var stripped = s.replace(/^\s*(?:\[\s*20\d{2}[._-]?\d{2}[._-]?\d{2}\s*\]|20\d{2}[._-]\d{2}[._-]\d{2})\s*[-_:|·]?\s*/, '').trim();
+    return stripped || s;
+  }
   function recordingCardHtml(item) {
     var thumb = withHelperToken(recordingsEndpoint('/thumb?id=' + encodeURIComponent(item.id)));
     var durText = recordingDurationText(item.duration);
     var hasAudio = item.hasAudio !== false;
     var diet = item.diet === '荤' ? '荤' : '素';
-    var tip = (item.source ? item.source + ' · ' : '') + diet;
-    return '<article class="recording-card" data-recording-id="' + esc(item.id) + '" title="' + esc(tip) + '" onclick="window.app.navigate(\'/recordings/' + esc(item.id) + '\')">' +
+    var rawTitle = String(item.title || '');
+    var displayTitle = cleanRecordingDisplayTitle(rawTitle);
+    var tip = (item.source ? item.source + ' · ' : '') + (item.date ? item.date + ' · ' : '') + rawTitle;
+    var metaHtml = (item.source || item.date)
+      ? '<div class="recording-card-meta" data-zh-skip="1">' +
+          '<span class="recording-card-source">' + esc(item.source || '') + '</span>' +
+          (item.date ? '<span class="recording-card-date">' + esc(item.date) + '</span>' : '') +
+        '</div>'
+      : '';
+    return '<article class="recording-card" data-recording-id="' + esc(item.id) + '" title="' + esc(tip) + '" onclick="window.app.navigate(\'/recordings/\' + encodeURIComponent(this.dataset.recordingId))">' +
       '<div class="recording-thumb"><img loading="lazy" decoding="async" src="' + esc(thumb) + '" alt="">' +
-      '<span class="recording-badge recording-audio-badge' + (hasAudio ? '' : ' no-audio') + '">' + (hasAudio ? '有音频' : '无音频') + '</span>' +
+      (!hasAudio ? '<span class="recording-badge recording-audio-badge no-audio" data-zh-skip="1">无音频</span>' : '') +
       '<span class="recording-badge recording-diet-badge ' + (diet === '荤' ? 'is-hun' : 'is-su') + '" data-zh-skip="1">' + diet + '</span>' +
-      (durText ? '<span class="recording-badge recording-duration-badge">' + esc(durText) + '</span>' : '') +
+      (durText ? '<span class="recording-badge recording-duration-badge" data-zh-skip="1">' + esc(durText) + '</span>' : '') +
       '</div>' +
-      '<div class="recording-card-body"><h3 class="recording-card-title">' + esc(item.title || '') + '</h3></div></article>';
+      '<div class="recording-card-body"><h3 class="recording-card-title">' + esc(displayTitle) + '</h3>' + metaHtml + '</div></article>';
+  }
+  function renderRecordingsMasonry(grid, items) {
+    lastRenderedRecordingItems = items;
+    if (!grid || !Array.isArray(items) || !items.length) return;
+    var colsCount = Math.max(1, Math.min(8, parseInt(currentCols) || 4));
+    var colW = 'calc((100% - ' + (colsCount - 1) + ' * 14px) / ' + colsCount + ')';
+    var testEl = document.createElement('div');
+    testEl.style.cssText = 'position:absolute;visibility:hidden;width:' + colW + ';pointer-events:none;top:0;left:0;';
+    testEl.setAttribute('data-zh-skip', '1');
+    var htmlParts = new Array(items.length);
+    for (var k = 0; k < items.length; k++) htmlParts[k] = recordingCardHtml(items[k]);
+    testEl.innerHTML = htmlParts.join('');
+    grid.appendChild(testEl);
+    var cards = Array.prototype.slice.call(testEl.children);
+    var cardHeights = new Array(cards.length);
+    for (var m = 0; m < cards.length; m++) {
+      cardHeights[m] = cards[m].offsetHeight + 14;
+    }
+    var row = document.createElement('div');
+    row.className = 'masonry-row recordings-works';
+    var cols = [];
+    var heights = [];
+    for (var i = 0; i < colsCount; i++) {
+      var col = document.createElement('div');
+      col.className = 'masonry-col';
+      col.style.width = colW;
+      row.appendChild(col);
+      cols.push(col);
+      heights.push(0);
+    }
+    for (var ci = 0; ci < cards.length; ci++) {
+      var idx = 0, minH = heights[0];
+      for (var j = 1; j < colsCount; j++) {
+        if (heights[j] < minH) { minH = heights[j]; idx = j; }
+      }
+      cols[idx].appendChild(cards[ci]);
+      heights[idx] += cardHeights[ci];
+    }
+    grid.innerHTML = '';
+    grid.appendChild(row);
+    grid.dataset.masonryCols = String(colsCount);
+    if (fullChinese) scanZh(grid);
   }
   function renderRecordingSourceChips() {
     var wrap = document.getElementById('recordingSources');
@@ -6448,10 +7040,11 @@ var seekOpts = [5,10,15,30,60];
     ['素', '荤'].forEach(function(diet) {
       html += '<button type="button" class="recording-source-chip recording-diet-chip ' + (diet === '荤' ? 'is-hun' : 'is-su') + (recordingsState.diet === diet ? ' on' : '') + '" onclick="window.app.recordingsDiet(\'' + diet + '\')">' + diet + '</button>';
     });
-    if ((recordingsState.sources || []).length) {
+    var validSources = (recordingsState.sources || []).filter(function(s) { return !!String(s || '').trim(); });
+    if (validSources.length) {
       html += '<span class="recording-chip-divider" aria-hidden="true"></span>';
     }
-    (recordingsState.sources || []).forEach(function(source) {
+    validSources.forEach(function(source) {
       html += '<button type="button" class="recording-source-chip' + (recordingsState.source === source ? ' on' : '') + '" data-recording-source="' + esc(source) + '" onclick="window.app.recordingsSource(this.getAttribute(\'data-recording-source\'))">' + esc(source) + '</button>';
     });
     wrap.innerHTML = html;
@@ -6480,7 +7073,6 @@ var seekOpts = [5,10,15,30,60];
   function renderRecordingsList() {
     var grid = document.getElementById('recordingsGrid');
     if (!grid) return;
-    applyRecordingsColumns();
     renderRecordingSourceChips();
     var all = recordingsState.items || [];
     var query = String(recordingsState.q || '').trim().toLowerCase();
@@ -6495,10 +7087,11 @@ var seekOpts = [5,10,15,30,60];
     if (count) count.textContent = query || recordingsState.source || recordingsState.diet ? (items.length + '/' + all.length) : String(all.length);
     updateSortFabVisibility(items.length);
     if (!items.length) {
+      lastRenderedRecordingItems = null;
       grid.innerHTML = '<div class="books-empty">' + (all.length ? '没有符合条件的录播' : '还没有录播') + '</div>';
       return;
     }
-    grid.innerHTML = items.map(recordingCardHtml).join('');
+    renderRecordingsMasonry(grid, items);
   }
   function scheduleRecordingsMetaRefresh(delay) {
     if (recordingsState.metaTimer) clearTimeout(recordingsState.metaTimer);
@@ -6551,15 +7144,24 @@ var seekOpts = [5,10,15,30,60];
         unit: '个录播',
         actions: '<button type="button" class="hero-action-btn primary" onclick="window.app.recordingsRefresh()"><span class="material-symbols-rounded">refresh</span><span>刷新</span></button>'
       }) +
-      '<div class="tg-import-row recordings-search-row"><input id="recordingSearchInput" type="text" placeholder="搜索录播标题" autocomplete="off"><button class="nhentai-search-btn" onclick="window.app.recordingsSearch()">搜索</button></div>' +
+      '<div class="tg-import-row recordings-search-row"><input id="recordingSearchInput" type="text" placeholder="搜索录播标题" autocomplete="off"><button type="button" class="subbar-action-btn" onclick="window.app.recordingsSearch()">搜索</button></div>' +
       '<div class="recording-sources" id="recordingSources" data-zh-skip="1"></div>' +
       '<div class="recordings-grid" id="recordingsGrid"><div class="books-empty">加载中…</div></div>' +
       '</div>' + renderFabToolbar('recordings', RECORDING_SORT_OPTIONS, recordingsState.sort, recordingsState.sortDir);
     content.scrollTop = 0;
     var input = document.getElementById('recordingSearchInput');
     if (input) {
+      var recSearchTimer = 0;
       input.value = recordingsState.q || '';
-      input.addEventListener('keydown', function(e) { if (e.key === 'Enter') { e.preventDefault(); self.recordingsSearch(); } });
+      input.addEventListener('keydown', function(e) { if (e.key === 'Enter') { e.preventDefault(); if (recSearchTimer) { clearTimeout(recSearchTimer); recSearchTimer = 0; } self.recordingsSearch(); } });
+      input.addEventListener('input', function() {
+        if (recSearchTimer) clearTimeout(recSearchTimer);
+        recSearchTimer = setTimeout(function() {
+          recSearchTimer = 0;
+          if (!document.getElementById('recordingSearchInput')) return;
+          self.recordingsSearch();
+        }, 120);
+      });
     }
     if (!recordingsState.items) {
       loadRecordingsData(false);
@@ -6608,6 +7210,7 @@ var seekOpts = [5,10,15,30,60];
   self.recordingsRefresh = function() {
     if (recordingsState.metaTimer) { clearTimeout(recordingsState.metaTimer); recordingsState.metaTimer = 0; }
     recordingsState.items = null;
+    lastRenderedRecordingItems = null;
     var grid = document.getElementById('recordingsGrid');
     if (grid) grid.innerHTML = '<div class="books-empty">加载中…</div>';
     loadRecordingsData(true);
@@ -6645,6 +7248,7 @@ var seekOpts = [5,10,15,30,60];
   function recordingUiActive() {
     return !!(recordingSession && recordingSession.media);
   }
+  self.isRecordingSessionActive = recordingUiActive;
 
   function recordingGetHome() {
     var home = document.getElementById('recordingMediaHome');
@@ -6698,21 +7302,70 @@ var seekOpts = [5,10,15,30,60];
 
   function recordingStartLoadGuard(session) {
     recordingClearLoadGuard(session);
+    var onLan = !!(window.NetSwitch && window.NetSwitch.isUsingLanLine && window.NetSwitch.isUsingLanLine());
+    var timeoutMs = session.invalidSourceVideo ? 2500 : (onLan && !session._netRetried ? 2500 : (session.audioElementMode ? 10000 : 8000));
     session.loadGuard = setTimeout(function() {
       session.loadGuard = 0;
       if (session !== recordingSession || session.errorShown) return;
       var media = session.media;
       if (!media || media.readyState >= 1 || media.error) return;
+      if (!session.invalidSourceVideo && !session._netRetried && window.NetSwitch && window.NetSwitch.failoverOnRequestError) {
+        session._netRetried = true;
+        var resumeAt = Number(media.currentTime) || session.startTime || 0;
+        var wasPlaying = !media.paused;
+        recordingSetPageStatus(session, '响应超时，正在自动切换线路…');
+        window.NetSwitch.failoverOnRequestError().then(function(recovered) {
+          if (session !== recordingSession) return;
+          if (recovered) {
+            var nextUrl = withHelperToken(recordingsEndpoint('/media?id=' + encodeURIComponent(session.id) + '&ext=' + encodeURIComponent(session.playVariant.ext)));
+            session.mediaUrl = nextUrl;
+            session.startTime = resumeAt;
+            session.shouldPlay = wasPlaying;
+            session.started = false;
+            session.media.src = nextUrl;
+            session.media.load();
+            recordingStartLoadGuard(session);
+            return;
+          }
+          session.errorShown = true;
+          recordingSetPageStatus(session, recordingTimeoutText(session));
+        });
+        return;
+      }
       session.errorShown = true;
       recordingSetPageStatus(session, recordingTimeoutText(session));
-    }, session.invalidSourceVideo ? 2500 : (session.audioElementMode ? 10000 : 8000));
+    }, timeoutMs);
   }
 
   function recordingHandleMediaError(session) {
     if (!session || session !== recordingSession || session.errorShown) return;
+    var code = session.media && session.media.error ? session.media.error.code : 0;
+    if (code === 2 && !session._netRetried && window.NetSwitch && window.NetSwitch.failoverOnRequestError) {
+      session._netRetried = true;
+      var resumeAt = Number(session.media.currentTime) || session.startTime || 0;
+      var wasPlaying = !session.media.paused;
+      recordingSetPageStatus(session, '正在自动切换线路…');
+      window.NetSwitch.failoverOnRequestError().then(function(recovered) {
+        if (session !== recordingSession) return;
+        if (recovered) {
+          var nextUrl = withHelperToken(recordingsEndpoint('/media?id=' + encodeURIComponent(session.id) + '&ext=' + encodeURIComponent(session.playVariant.ext)));
+          session.mediaUrl = nextUrl;
+          session.startTime = resumeAt;
+          session.shouldPlay = wasPlaying;
+          session.started = false;
+          session.media.src = nextUrl;
+          session.media.load();
+          recordingStartLoadGuard(session);
+          return;
+        }
+        session.errorShown = true;
+        recordingClearLoadGuard(session);
+        recordingSetPageStatus(session, '播放失败：网络读取失败');
+      });
+      return;
+    }
     session.errorShown = true;
     recordingClearLoadGuard(session);
-    var code = session.media && session.media.error ? session.media.error.code : 0;
     var msg = '播放失败：' + (session.invalidSourceVideo ? '这个录播文件尚未处理完或已损坏' :
       (code === 2 ? '网络读取失败' : ((code === 3 || code === 4) ? '当前浏览器无法解码这个视频，可以点「仅播放音频」' : '文件损坏或格式不受支持')));
     recordingSetPageStatus(session, msg);
@@ -6837,9 +7490,12 @@ var seekOpts = [5,10,15,30,60];
   function recordingApplyMediaSession(session) {
     if (!('mediaSession' in navigator) || !window.MediaMetadata) return;
     try {
+      var recArtwork = (window.Player && Player.getMediaArtwork)
+        ? Player.getMediaArtwork(session.thumbUrl, '', '640x360')
+        : (session.thumbUrl ? [{ src: new URL(session.thumbUrl, window.location.href).href, sizes: '640x360', type: 'image/jpeg' }] : []);
       navigator.mediaSession.metadata = new MediaMetadata({
         title: session.item.title || '', artist: session.item.source || '录播', album: session.item.date || '',
-        artwork: [{ src: session.thumbUrl, sizes: '640x360', type: 'image/jpeg' }],
+        artwork: recArtwork,
       });
       navigator.mediaSession.setActionHandler('play', function() {
         if (recordingSession !== session) return;
@@ -6986,6 +7642,7 @@ var seekOpts = [5,10,15,30,60];
     if (session.media.parentNode) session.media.parentNode.removeChild(session.media);
     var mini = document.getElementById('miniPlayer');
     if (mini) mini.classList.remove('recording-mode');
+    if (window.NetSwitch && window.NetSwitch.onMediaIdle) window.NetSwitch.onMediaIdle();
   }
 
   async function showRecordingPlayerPage(id) {
@@ -7011,7 +7668,7 @@ var seekOpts = [5,10,15,30,60];
       var thumbUrl = withHelperToken(recordingsEndpoint('/thumb?id=' + encodeURIComponent(item.id)));
       var mediaHtml = '<div id="recordingMediaSlot"></div>';
       var variantsHtml = variants.map(function(v) {
-        return '<button type="button" class="recording-variant-btn' + (v.ext === variant.ext ? ' on' : '') + '" onclick="window.app.recordingSelectVariant(\'' + esc(v.ext) + '\')">' +
+        return '<button type="button" class="recording-variant-btn' + (v.ext === variant.ext ? ' on' : '') + '" data-variant-ext="' + esc(v.ext) + '" onclick="window.app.recordingSelectVariant(this.dataset.variantExt)">' +
           esc(String(v.ext).toUpperCase()) + ' · ' + recordingFormatSize(v.size) + '</button>';
       }).join('');
       var audioToggleHtml = '';
@@ -7076,25 +7733,34 @@ var seekOpts = [5,10,15,30,60];
     setPageTitle('管理后台');
     ensureSocket();
     $('#content').innerHTML = '<div class="admin-page fade-in">' +
-      '<div class="admin-head"><div><h1 class="admin-title">管理后台</h1><p class="admin-subtitle">扫描作品库、维护元数据与服务器配置</p></div><span class="admin-role">ADMIN</span></div>' +
-      '<div class="admin-tabs">' +
-      '<button class="admin-tab' + (adminTab==='works'?' active':'') + '" onclick="window.app.switchAdminTab(\'works\')"><span class="material-symbols-rounded">video_library</span>作品库</button>' +
-      '<button class="admin-tab' + (adminTab==='members'?' active':'') + '" onclick="window.app.switchAdminTab(\'members\')"><span class="material-symbols-rounded">group</span>成员</button>' +
-      '<button class="admin-tab' + (adminTab==='config'?' active':'') + '" onclick="window.app.switchAdminTab(\'config\')"><span class="material-symbols-rounded">tune</span>配置</button>' +
-      '</div><div id="adminTabContent" class="admin-tab-content"></div></div>';
+      '<header class="page-header admin-header">' +
+        '<div class="page-header-row">' +
+          '<div class="page-header-title-wrap"><h1 class="page-header-title">管理后台</h1></div>' +
+          '<div class="admin-tabs" role="tablist">' +
+            '<button type="button" class="admin-tab' + (adminTab==='works'?' active':'') + '" onclick="window.app.switchAdminTab(\'works\')">作品库</button>' +
+            '<button type="button" class="admin-tab' + (adminTab==='members'?' active':'') + '" onclick="window.app.switchAdminTab(\'members\')">成员</button>' +
+            '<button type="button" class="admin-tab' + (adminTab==='config'?' active':'') + '" onclick="window.app.switchAdminTab(\'config\')">配置</button>' +
+          '</div>' +
+        '</div>' +
+      '</header>' +
+      '<div id="adminTabContent" class="admin-tab-content"></div></div>';
     renderAdminTab();
   }
   self.switchAdminTab = function(tab) { stopAdminStoragePoll(); adminTab = tab; document.querySelectorAll('.admin-tab').forEach(function(el) { el.classList.remove('active'); }); var btn = document.querySelector('.admin-tab[onclick*="' + tab + '"]'); if (btn) btn.classList.add('active'); renderAdminTab(); };
   function renderAdminTab() { var c = document.getElementById('adminTabContent'); if (!c) return; if (adminTab==='works') renderWorksTab(c); else if (adminTab==='members') renderMembersTab(c); else if (adminTab==='config') renderConfigTab(c); }
   function ensureSocket() {
     if (adminSocket && adminSocket.connected) return Promise.resolve();
+    if (adminSocket) {
+      try { adminSocket.close(); } catch (e) {}
+      adminSocket = null;
+    }
     if (typeof io === 'undefined') return Promise.reject(new Error('socket.io 库未加载'));
     var token = API.getToken();
     scanLogs.push({time: new Date(), msg: '正在建立 WebSocket 连接...', level: 'info'}); renderScanLogs();
     return new Promise(function(resolve, reject) {
       var done = false;
       var timeout = setTimeout(function() { if (!done) { done = true; reject(new Error('连接超时')); } }, 10000);
-      adminSocket = io(window.location.origin, { query: 'auth_token=' + encodeURIComponent(token), transports: ['websocket', 'polling'] });
+      adminSocket = io(API.getBase() || window.location.origin, { query: 'auth_token=' + encodeURIComponent(token), transports: ['websocket', 'polling'] });
       adminSocket.on('connect', function() { if (done) return; done = true; clearTimeout(timeout); scanLogs.push({time: new Date(), msg: 'WebSocket 连接成功', level: 'success'}); renderScanLogs(); resolve(); });
       adminSocket.on('error', function(err) { if (done) return; done = true; clearTimeout(timeout); reject(new Error(err || '连接被拒绝')); });
       adminSocket.on('disconnect', function(r) { scanLogs.push({time: new Date(), msg: 'WebSocket 断开: ' + r, level: 'error'}); scanStatus = 'error'; renderScanLogs(); });
@@ -7104,6 +7770,15 @@ var seekOpts = [5,10,15,30,60];
       adminSocket.on('SCAN_FAILED_TASKS', function(p) { var fails = p.failedTasks || []; scanStatus = 'error'; (Array.isArray(fails)?fails:[fails]).forEach(function(f) { scanLogs.push({time: new Date(), msg: '失败: ' + (typeof f==='string'?f:(f.task||f.msg||JSON.stringify(f))), level: 'error'}); }); renderScanLogs(); });
       adminSocket.on('SCAN_STARTED', function() { scanStatus = 'running'; renderScanLogs(); });
     });
+  }
+  function syncScanActionButtons() {
+    var running = scanStatus === 'running';
+    ['scanNewBtn', 'scanUpdateBtn', 'scanLyricBtn'].forEach(function(id) {
+      var b = document.getElementById(id);
+      if (b) b.disabled = running;
+    });
+    var killBtn = document.getElementById('scanKillBtn');
+    if (killBtn) killBtn.classList.toggle('hidden', !running);
   }
   function renderScanLogs() {
     var el = document.getElementById('scanLogs');
@@ -7127,6 +7802,7 @@ var seekOpts = [5,10,15,30,60];
       badge.className = 'scan-status ' + st[1];
       badge.textContent = st[0];
     }
+    syncScanActionButtons();
     if (scanAutoScroll) el.scrollTop = el.scrollHeight;
   }
 
@@ -7154,25 +7830,26 @@ var seekOpts = [5,10,15,30,60];
   };
 
   function renderWorksTab(el) {
+    var running = scanStatus === 'running';
     el.innerHTML = [
-      '<div class="admin-section">',
-      '<div class="admin-section-head"><div><p class="admin-section-label">作品库维护</p><p class="admin-section-desc">扫描新作品、刷新元数据与本地歌词。扫描过程会实时输出到下方日志台。</p></div></div>',
-      '<div class="admin-action-grid">',
-      '<button class="admin-action primary" onclick="window.app.startScan()"><span class="material-symbols-rounded">radar</span><span class="admin-action-text"><strong>扫描新作品</strong><small>发现作品目录并抓取元数据</small></span></button>',
-      '<button class="admin-action" onclick="window.app.startUpdate()"><span class="material-symbols-rounded">sync</span><span class="admin-action-text"><strong>更新元数据 / 时长</strong><small>刷新已有作品的元信息与音频时长</small></span></button>',
-      '<button class="admin-action" onclick="window.app.startLyricScan()"><span class="material-symbols-rounded">lyrics</span><span class="admin-action-text"><strong>扫描本地歌词</strong><small>匹配目录中的 LRC / VTT / SRT 字幕</small></span></button>',
-      '<button class="admin-action danger" onclick="window.app.killScan()"><span class="material-symbols-rounded">stop_circle</span><span class="admin-action-text"><strong>中断扫描</strong><small>停止当前正在运行的任务</small></span></button>',
+      '<div class="scan-workspace">',
+      '<div class="scan-toolbar">',
+      '<div class="scan-toolbar-group">',
+      '<button type="button" id="scanNewBtn" class="scan-pill primary" onclick="window.app.startScan()"' + (running ? ' disabled' : '') + '><span class="material-symbols-rounded">radar</span><span>扫描新作品</span></button>',
+      '<button type="button" id="scanUpdateBtn" class="scan-pill" onclick="window.app.startUpdate()"' + (running ? ' disabled' : '') + '><span>更新元数据</span></button>',
+      '<button type="button" id="scanLyricBtn" class="scan-pill" onclick="window.app.startLyricScan()"' + (running ? ' disabled' : '') + '><span>扫描歌词</span></button>',
+      '</div>',
+      '<button type="button" id="scanKillBtn" class="scan-pill danger' + (running ? '' : ' hidden') + '" onclick="window.app.killScan()"><span class="material-symbols-rounded">stop_circle</span><span>中断</span></button>',
       '</div>',
       '<div class="scan-card">',
       '<div class="scan-card-head">',
-      '<div class="scan-card-title"><span class="scan-live-dot"></span><span>实时日志</span><span id="scanStatusBadge" class="scan-status idle">空闲</span></div>',
+      '<div class="scan-card-title"><span>运行日志</span><span id="scanStatusBadge" class="scan-status idle">空闲</span></div>',
       '<div class="scan-tools">',
       '<label class="scan-auto"><input type="checkbox"' + (scanAutoScroll ? ' checked' : '') + ' onchange="window.app.toggleScanAutoScroll(this.checked)"><span>自动滚动</span></label>',
-      '<button type="button" class="scan-tool" onclick="window.app.copyScanLogs()" title="复制日志"><span class="material-symbols-rounded">content_copy</span></button>',
-      '<button type="button" class="scan-tool" onclick="window.app.clearScanLogs()" title="清空日志"><span class="material-symbols-rounded">delete_sweep</span></button>',
+      '<button type="button" class="scan-tool" onclick="window.app.copyScanLogs()" title="复制日志" aria-label="复制日志"><span class="material-symbols-rounded">content_copy</span></button>',
+      '<button type="button" class="scan-tool" onclick="window.app.clearScanLogs()" title="清空日志" aria-label="清空日志"><span class="material-symbols-rounded">delete_sweep</span></button>',
       '</div></div>',
       '<div class="scan-log" id="scanLogs"></div>',
-      '<div class="scan-foot"><span id="scanLogCount">0 条</span><span>Scanner / Updater 实时输出</span></div>',
       '</div></div>',
     ].join('');
     renderScanLogs();
@@ -7291,10 +7968,10 @@ var seekOpts = [5,10,15,30,60];
     var headers = {};
     var token = API.getToken();
     if (token) headers['Authorization'] = 'Bearer ' + token;
-    var url = force ? '/api/helper/api/admin/user-storage/refresh' : '/api/helper/api/admin/user-storage';
+    var relUrl = force ? '/api/helper/api/admin/user-storage/refresh' : '/api/helper/api/admin/user-storage';
     if (force) setStorageRefreshBusy(true, '启动中...');
     try {
-      var res = await fetch(url, { method: force ? 'POST' : 'GET', headers: headers });
+      var res = await helperFetchWithRetry(function() { return API.resolveUrl(relUrl); }, { method: force ? 'POST' : 'GET', headers: headers });
       if (!res.ok) {
         var errBody = await res.json().catch(function() { return {}; });
         throw new Error(errBody.error || ('HTTP ' + res.status));
@@ -7345,7 +8022,7 @@ var seekOpts = [5,10,15,30,60];
           '<td data-label="用户名"><span class="user-name">' + esc(u.name) + '</span>' + (u.name==='admin'?' <span class="badge-admin">admin</span>':'') + '</td>' +
           '<td data-label="用户组"><span class="badge-group">' + esc(u.group||'user') + '</span></td>' +
           '<td data-label="数据大小" class="user-storage-cell" data-user-storage="' + esc(u.name) + '"><span class="storage-chip chip-empty">统计中...</span></td>' +
-          '<td class="user-actions">' + '<button class="btn-small" onclick="window.app.showChangePwdDialog(\'' + esc(u.name) + '\')">修改密码</button>' + (u.name!=='admin'?'<button class="btn-small btn-danger" onclick="window.app.confirmDeleteUser(\'' + esc(u.name) + '\')">删除</button>':'<span style="color:var(--text-dim);font-size:0.82rem;margin-left:4px">受保护</span>') + '</td>' +
+          '<td class="user-actions">' + '<button class="btn-small" data-user-name="' + esc(u.name) + '" onclick="window.app.showChangePwdDialog(this.dataset.userName)">修改密码</button>' + (u.name!=='admin'?'<button class="btn-small btn-danger" data-user-name="' + esc(u.name) + '" onclick="window.app.confirmDeleteUser(this.dataset.userName)">删除</button>':'<span style="color:var(--text-dim);font-size:0.82rem;margin-left:4px">受保护</span>') + '</td>' +
         '</tr>';
       });
       html += '</tbody></table>';
@@ -7358,12 +8035,13 @@ var seekOpts = [5,10,15,30,60];
       if (errWrap) errWrap.innerHTML = '<div class="error">加载用户失败: ' + esc(e.message) + '</div>';
     }
   }
-  self.showAddUserDialog = function() { showDialog('<div class="dialog-overlay" onclick="window.app.closeDialog()"><div class="dialog" onclick="event.stopPropagation()"><h3>新增用户</h3><form onsubmit="window.app.submitAddUser();return false"><label>用户名<input id="newUserName" placeholder="至少 3 个字符" required minlength="3"></label><label>密码<input id="newUserPass" type="password" placeholder="至少 3 个字符" required minlength="3"></label><label>用户组<select id="newUserGroup"><option value="user">user</option><option value="guest">guest</option></select></label><div class="dialog-btns"><button type="submit" class="btn-primary">创建</button><button type="button" class="btn-secondary" onclick="window.app.closeDialog()">取消</button></div></form></div></div>'); };
-  self.submitAddUser = async function() { var n = document.getElementById('newUserName').value.trim(), p = document.getElementById('newUserPass').value.trim(), g = document.getElementById('newUserGroup').value; if (!n||n.length<3||!p||p.length<3) { toast('用户名和密码至少 3 位','error'); return; } try { await API.createUser(n,p,g); toast('用户 '+n+' 创建成功'); self.closeDialog(); renderMembersTab(document.getElementById('adminTabContent')); } catch(e) { toast(e.message,'error'); } };
-  self.showChangePwdDialog = function(name) { showDialog('<div class="dialog-overlay" onclick="window.app.closeDialog()"><div class="dialog" onclick="event.stopPropagation()"><h3>修改 ' + esc(name) + ' 的密码</h3><form onsubmit="window.app.submitChangePwd(\'' + esc(name) + '\');return false"><label>新密码<input id="chPwdInput" type="password" placeholder="至少 3 个字符" required minlength="3"></label><div class="dialog-btns"><button type="submit" class="btn-primary">确认</button><button type="button" class="btn-secondary" onclick="window.app.closeDialog()">取消</button></div></form></div></div>'); };
-  self.submitChangePwd = async function(name) { var p = document.getElementById('chPwdInput').value.trim(); if (!p||p.length<3) { toast('密码至少 3 位','error'); return; } try { await API.updateUserPassword(name,p); toast('密码修改成功'); self.closeDialog(); } catch(e) { toast(e.message,'error'); } };
-  self.confirmDeleteUser = function(name) { showDialog('<div class="dialog-overlay" onclick="window.app.closeDialog()"><div class="dialog" onclick="event.stopPropagation()"><h3>确认删除</h3><p>确定要删除用户 <strong>' + esc(name) + '</strong> 吗？此操作不可撤销。</p><div class="dialog-btns"><button class="btn-danger" onclick="window.app.submitDeleteUser(\'' + esc(name) + '\')">删除</button><button class="btn-secondary" onclick="window.app.closeDialog()">取消</button></div></div></div>'); };
-  self.submitDeleteUser = async function(name) { try { await API.deleteUser([{name:name}]); toast('已删除 '+name); self.closeDialog(); renderMembersTab(document.getElementById('adminTabContent')); } catch(e) { toast(e.message,'error'); } };
+  var pendingDialogUserName = '';
+  self.showAddUserDialog = function() { showDialog('<div class="dialog-overlay" onclick="window.app.closeDialog()"><div class="dialog" onclick="event.stopPropagation()"><h3>新增用户</h3><form onsubmit="window.app.submitAddUser();return false"><label>用户名<input id="newUserName" placeholder="2~32 个字符" required minlength="2" maxlength="32"></label><label>密码<input id="newUserPass" type="password" placeholder="至少 3 个字符" required minlength="3" maxlength="64"></label><label>用户组<select id="newUserGroup"><option value="user">user</option><option value="guest">guest</option></select></label><div class="dialog-btns"><button type="submit" class="btn-primary">创建</button><button type="button" class="btn-secondary" onclick="window.app.closeDialog()">取消</button></div></form></div></div>'); };
+  self.submitAddUser = async function() { var n = document.getElementById('newUserName').value.trim(), p = document.getElementById('newUserPass').value.trim(), g = document.getElementById('newUserGroup').value; if (!n||n.length<2||!p||p.length<3) { toast('用户名至少 2 位，密码至少 3 位','error'); return; } try { await API.createUser(n,p,g); toast('用户 '+n+' 创建成功'); self.closeDialog(); renderMembersTab(document.getElementById('adminTabContent')); } catch(e) { toast(e.message,'error'); } };
+  self.showChangePwdDialog = function(name) { pendingDialogUserName = String(name || ''); showDialog('<div class="dialog-overlay" onclick="window.app.closeDialog()"><div class="dialog" onclick="event.stopPropagation()"><h3>修改 ' + esc(pendingDialogUserName) + ' 的密码</h3><form onsubmit="window.app.submitChangePwd();return false"><label>新密码<input id="chPwdInput" type="password" placeholder="至少 3 个字符" required minlength="3" maxlength="64"></label><div class="dialog-btns"><button type="submit" class="btn-primary">确认</button><button type="button" class="btn-secondary" onclick="window.app.closeDialog()">取消</button></div></form></div></div>'); };
+  self.submitChangePwd = async function(name) { var target = name != null ? String(name) : pendingDialogUserName; var p = document.getElementById('chPwdInput').value.trim(); if (!p||p.length<3) { toast('密码至少 3 位','error'); return; } try { await API.updateUserPassword(target,p); toast('密码修改成功'); self.closeDialog(); } catch(e) { toast(e.message,'error'); } };
+  self.confirmDeleteUser = function(name) { pendingDialogUserName = String(name || ''); showDialog('<div class="dialog-overlay" onclick="window.app.closeDialog()"><div class="dialog" onclick="event.stopPropagation()"><h3>确认删除</h3><p>确定要删除用户 <strong>' + esc(pendingDialogUserName) + '</strong> 吗？此操作不可撤销。</p><div class="dialog-btns"><button class="btn-danger" onclick="window.app.submitDeleteUser()">删除</button><button class="btn-secondary" onclick="window.app.closeDialog()">取消</button></div></div></div>'); };
+  self.submitDeleteUser = async function(name) { var target = name != null ? String(name) : pendingDialogUserName; try { await API.deleteUser([{name:target}]); toast('已删除 '+target); self.closeDialog(); renderMembersTab(document.getElementById('adminTabContent')); } catch(e) { toast(e.message,'error'); } };
   async function renderConfigTab(el) {
     el.innerHTML = '<div id="configFormWrap"><div class="loading">加载中...</div></div>';
     try {
@@ -7445,7 +8123,7 @@ var seekOpts = [5,10,15,30,60];
   }
   function formatTime(sec) { if (!sec||isNaN(sec)) return '0:00'; var n=sec<0; sec=Math.abs(sec); return (n?'-':'') + Math.floor(sec/60)+':'+String(Math.floor(sec%60)).padStart(2,'0'); }
   function loadSubtitle(subHash) {
-    if (!subHash) return;
+    if (!subHash || (self.getSubtitleOff && self.getSubtitleOff())) return;
     API.fetchText(subHash).then(function(text) {
       currentLyric = parseLyric(text);
       if (fullChinese) {
@@ -8705,11 +9383,97 @@ var seekOpts = [5,10,15,30,60];
   // ===== Apple Music Sheet Transition: GPU Cover Morph + Rising Modal Sheet + App Depth Recession =====
   var coverFlightEl = null;
   var coverFlightRectCache = null;
+  var coverFlightProgress = 0;
+  var coverFlightAnimRaf = 0;
   var playerSheetProgress = 0;
   var playerTransitionTimer = 0;
 
+  var SPRING_SMOOTH_LUT = [
+    0, 0.012, 0.045, 0.102, 0.181, 0.278, 0.386, 0.498, 0.607, 0.708,
+    0.796, 0.869, 0.927, 0.969, 0.998, 1.015, 1.023, 1.024, 1.02, 1.015,
+    1.009, 1.004, 1.001, 0.999, 0.999, 1
+  ];
+
+  function evalSpringSmooth(u) {
+    if (u <= 0) return 0;
+    if (u >= 1) return 1;
+    var last = SPRING_SMOOTH_LUT.length - 1;
+    var f = u * last;
+    var i = Math.floor(f);
+    var t = f - i;
+    var a = SPRING_SMOOTH_LUT[i];
+    var b = SPRING_SMOOTH_LUT[Math.min(last, i + 1)];
+    return a + (b - a) * t;
+  }
+
+  function evalCubicBezier(x1, y1, x2, y2, u) {
+    if (u <= 0) return 0;
+    if (u >= 1) return 1;
+    var cx = 3 * x1;
+    var bx = 3 * (x2 - x1) - cx;
+    var ax = 1 - cx - bx;
+    var cy = 3 * y1;
+    var by = 3 * (y2 - y1) - cy;
+    var ay = 1 - cy - by;
+    var lo = 0, hi = 1, t = u;
+    for (var i = 0; i < 8; i++) {
+      var x = ((ax * t + bx) * t + cx) * t - u;
+      if (Math.abs(x) < 1e-5) break;
+      var dx = (3 * ax * t + 2 * bx) * t + cx;
+      if (Math.abs(dx) < 1e-6) {
+        if (x < 0) lo = t; else hi = t;
+        t = (lo + hi) * 0.5;
+      } else {
+        if (x < 0) lo = t; else hi = t;
+        var next = t - x / dx;
+        t = (next > lo && next < hi) ? next : (lo + hi) * 0.5;
+      }
+    }
+    return ((ay * t + by) * t + cy) * t;
+  }
+
+  function parseFlightDurationMs(durStr) {
+    var s = String(durStr || '').trim();
+    var m = s.match(/^([0-9]*\.?[0-9]+)\s*(ms|s)$/i);
+    if (!m) return 420;
+    var n = parseFloat(m[1]);
+    return m[2].toLowerCase() === 'ms' ? n : n * 1000;
+  }
+
+  function cancelCoverFlightAnim() {
+    if (coverFlightAnimRaf) {
+      cancelAnimationFrame(coverFlightAnimRaf);
+      coverFlightAnimRaf = 0;
+    }
+  }
+
+  function animateCoverFlightTo(targetP, durationStr, easingStr) {
+    cancelCoverFlightAnim();
+    if (!coverFlightEl) return;
+    coverFlightEl.style.transition = 'none';
+    var startP = coverFlightProgress;
+    var dur = parseFlightDurationMs(durationStr);
+    var useSpring = String(easingStr || '').indexOf('spring') !== -1;
+    var t0 = (window.performance && performance.now) ? performance.now() : Date.now();
+    var step = function(now) {
+      if (!coverFlightEl) { coverFlightAnimRaf = 0; return; }
+      var curNow = typeof now === 'number' ? now : ((window.performance && performance.now) ? performance.now() : Date.now());
+      var u = dur > 0 ? Math.min(1, Math.max(0, (curNow - t0) / dur)) : 1;
+      var eased = u >= 1 ? 1 : (useSpring ? evalSpringSmooth(u) : evalCubicBezier(0.22, 1, 0.36, 1, u));
+      setCoverFlightProgress(startP + (targetP - startP) * eased);
+      if (u < 1) {
+        coverFlightAnimRaf = requestAnimationFrame(step);
+      } else {
+        coverFlightAnimRaf = 0;
+        setCoverFlightProgress(targetP);
+      }
+    };
+    coverFlightAnimRaf = requestAnimationFrame(step);
+  }
+
   function clearPlayerTransitionTimer() {
     if (playerTransitionTimer) { clearTimeout(playerTransitionTimer); playerTransitionTimer = 0; }
+    cancelCoverFlightAnim();
   }
 
   function measurePlayerFullCoverRect() {
@@ -8814,20 +9578,34 @@ var seekOpts = [5,10,15,30,60];
   function setCoverFlightProgress(p) {
     var el = coverFlightEl;
     var rects = coverFlightRects(false);
+    coverFlightProgress = p;
     if (!el || !rects) return;
-    p = Math.max(0, Math.min(1, p));
-    var miniP = 1 - p;
-    var x = rects.full.left + (rects.mini.left - rects.full.left) * miniP;
-    var y = rects.full.top + (rects.mini.top - rects.full.top) * miniP;
-    var w = rects.full.width + (rects.mini.width - rects.full.width) * miniP;
-    var h = rects.full.height + (rects.mini.height - rects.full.height) * miniP;
-    var r = rects.fullR + (rects.miniR - rects.fullR) * miniP;
+    var d = Math.max(0, Math.min(1, 1 - p));
+    var overshoot = p > 1 ? (p - 1) : 0;
+    var fullCx = rects.full.left + rects.full.width * 0.5;
+    var fullCy = rects.full.top + rects.full.height * 0.5;
+    var miniCx = rects.mini.left + rects.mini.width * 0.5;
+    var miniCy = rects.mini.top + rects.mini.height * 0.5;
+    // G2 cubic Bezier J-curve: P0=(0,0), P1=(0,0.55), P2=(0.16,0.86), P3=(1,1)
+    // Descends straight down the vertical midline first, then curves into mini cover.
+    var u = 1 - d;
+    var xT = 3 * u * d * d * 0.16 + d * d * d;
+    var yT = 3 * u * u * d * 0.55 + 3 * u * d * d * 0.86 + d * d * d;
+    var sizeT = Math.pow(d, 1.22);
+    var cx = fullCx + (miniCx - fullCx) * xT;
+    var cy = fullCy + (miniCy - fullCy) * (yT - overshoot * 0.7);
+    var w = rects.full.width + (rects.mini.width - rects.full.width) * sizeT;
+    var h = rects.full.height + (rects.mini.height - rects.full.height) * sizeT;
+    var x = cx - w * 0.5;
+    var y = cy - h * 0.5;
+    var r = rects.fullR + (rects.miniR - rects.fullR) * sizeT;
+    var shadowP = Math.max(0, Math.min(1, p));
     el.style.transform = 'translate3d(' + x.toFixed(2) + 'px,' + y.toFixed(2) + 'px,0)';
     el.style.width = w.toFixed(2) + 'px';
     el.style.height = h.toFixed(2) + 'px';
     el.style.borderRadius = r.toFixed(2) + 'px';
-    el.style.boxShadow = p > 0.2
-      ? '0 2px 8px rgba(0,0,0,' + (0.10 * p).toFixed(3) + '), 0 12px 36px rgba(0,0,0,' + (0.20 * p).toFixed(3) + '), 0 28px 72px rgba(0,0,0,' + (0.22 * p).toFixed(3) + ')'
+    el.style.boxShadow = shadowP > 0.2
+      ? '0 2px 8px rgba(0,0,0,' + (0.10 * shadowP).toFixed(3) + '), 0 12px 36px rgba(0,0,0,' + (0.20 * shadowP).toFixed(3) + '), 0 28px 72px rgba(0,0,0,' + (0.22 * shadowP).toFixed(3) + ')'
       : '0 2px 8px rgba(0,0,0,0.18)';
   }
 
@@ -8837,6 +9615,7 @@ var seekOpts = [5,10,15,30,60];
   }
 
   function endCoverFlight() {
+    cancelCoverFlightAnim();
     if (coverFlightEl) {
       coverFlightEl.remove();
       coverFlightEl = null;
@@ -8919,9 +9698,13 @@ var seekOpts = [5,10,15,30,60];
       node.style.transform = chromeY > 0.2 ? ('translate3d(0,' + chromeY.toFixed(1) + 'px,0)') : '';
     });
     if (coverFlightEl) {
-      if (animate) setCoverFlightTransition(coverFlightEl, duration, easing);
-      else coverFlightEl.style.transition = 'none';
-      setCoverFlightProgress(p);
+      if (animate) {
+        animateCoverFlightTo(p, duration, easing);
+      } else {
+        cancelCoverFlightAnim();
+        coverFlightEl.style.transition = 'none';
+        setCoverFlightProgress(p);
+      }
     }
   }
 
@@ -9233,12 +10016,36 @@ var seekOpts = [5,10,15,30,60];
 
   self.logout = function() {
     stopRecordingSession();
+    stopAdminStoragePoll();
+    translateHideAll();
+    if (adminSocket) {
+      try { adminSocket.close(); } catch (e) {}
+      adminSocket = null;
+    }
+    if (booksState.syncTimer) { clearTimeout(booksState.syncTimer); booksState.syncTimer = 0; }
+    if (tgPollTimer) { clearTimeout(tgPollTimer); tgPollTimer = 0; }
+    if (asmroneState.syncTimer) { clearTimeout(asmroneState.syncTimer); asmroneState.syncTimer = 0; }
+    if (recordingsState.metaTimer) { clearTimeout(recordingsState.metaTimer); recordingsState.metaTimer = 0; }
     API.clearToken();
     currentUser = {};
     authCheckedAt = 0;
     homeSnapshot = null;
     viewSnapshots.clear();
     homeViewMode = 'feed';
+    booksState.settings = null;
+    booksState.listLoaded = false;
+    tgRawBooks = [];
+    tgSortedBooks = [];
+    tgRenderedCount = 0;
+    tgBooksLoaded = false;
+    tgBooksLoading = false;
+    tgStatusLoaded = false;
+    tgStatusData = null;
+    asmroneState.loaded = false;
+    asmroneState.loggedIn = false;
+    recordingsState.items = null;
+    lastRenderedRecordingItems = null;
+    lastCollectionWorks = null;
     if (Player.stop) Player.stop();
     var miniEl = document.getElementById('miniPlayer');
     if (miniEl) miniEl.classList.add('hidden');
@@ -9255,13 +10062,13 @@ var seekOpts = [5,10,15,30,60];
     clearTimeout(menuCloseTimer);
     menuOpen = !menuOpen;
     $('#sideMenu').classList.toggle('closed', !menuOpen);
-    if (menuOpen) { updateSideMenu(); renderThemeSwitchers(); renderMenuColSlider(); renderMenuTagSlider(); renderFullZhToggle(); renderNetSpeedToggle(); }
+    if (menuOpen) { updateSideMenu(); renderThemeSwitchers(); renderMenuColSlider(); renderMenuTagSlider(); renderFullZhToggle(); renderNetSpeedToggle(); renderMediaArtworkToggle(); }
   };
   self.openMenu = function() {
     clearTimeout(menuCloseTimer);
     menuOpen = true;
     $('#sideMenu').classList.remove('closed');
-    updateSideMenu(); renderThemeSwitchers(); renderMenuColSlider(); renderMenuTagSlider(); renderFullZhToggle(); renderNetSpeedToggle();
+    updateSideMenu(); renderThemeSwitchers(); renderMenuColSlider(); renderMenuTagSlider(); renderFullZhToggle(); renderNetSpeedToggle(); renderMediaArtworkToggle();
   };
   self.stayMenu = function() { clearTimeout(menuCloseTimer); };
   function closeMenuNow() {
@@ -9374,11 +10181,50 @@ var seekOpts = [5,10,15,30,60];
     else { str = ('000000' + idDigit).slice(-6); }
     return prefix + str;
   }
-  function esc(s) { if (!s) return ''; var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+  function esc(s) {
+    if (s == null || s === '') return '';
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+  function safeExternalUrl(u) {
+    var s = String(u || '').trim();
+    return /^https?:\/\//i.test(s) ? s : '#';
+  }
   function fmt(s) { if (!s || isNaN(s)) return ''; var m = Math.floor(s / 60); return m + ':' + String(Math.floor(s % 60)).padStart(2, '0'); }
   function formatHours(s) { if (!s || s <= 0) return ''; var h = s / 3600; return h >= 10 ? Math.round(h) + 'h' : h.toFixed(1) + 'h'; }
 
-  initTheme(); updateSideMenu(); renderThemeSwitchers(); renderFullZhToggle(); renderNetSpeedToggle();
+  self.syncPreferencesFromStorage = function() {
+    initTheme();
+    renderThemeSwitchers();
+    var savedC = parseInt(localStorage.getItem('kikoeru-cols'));
+    if (!isNaN(savedC) && savedC >= 1 && savedC <= 8 && savedC !== currentCols) {
+      currentCols = savedC;
+    }
+    var savedT = parseInt(localStorage.getItem('kikoeru-tags'));
+    if (!isNaN(savedT) && savedT >= 0 && savedT !== currentTagLimit) {
+      currentTagLimit = savedT;
+    }
+    var nextZh = localStorage.getItem(FULL_ZH_KEY) === '1';
+    if (nextZh !== fullChinese) {
+      fullChinese = nextZh;
+      if (fullChinese) startFullChinese();
+      else stopFullChinese();
+    }
+    var nextSpeed = localStorage.getItem(NET_SPEED_KEY) === '1';
+    if (nextSpeed !== netSpeedEnabled) {
+      netSpeedEnabled = nextSpeed;
+      if (netSpeedEnabled) netInstallSpeedObservers();
+    }
+    renderFullZhToggle();
+    renderNetSpeedToggle();
+    renderMediaArtworkToggle();
+  };
+
+  initTheme(); updateSideMenu(); renderThemeSwitchers(); renderFullZhToggle(); renderNetSpeedToggle(); renderMediaArtworkToggle();
   if (fullChinese) startFullChinese();
   document.addEventListener('scroll', scheduleZhVisibleScan, true);
   window.addEventListener('resize', scheduleZhVisibleScan);
@@ -9407,9 +10253,18 @@ var seekOpts = [5,10,15,30,60];
     render(location.pathname + location.search, { restore: true, preserveScroll: fromWork && toWork });
   });
   var titleResizeTimer = 0;
+  var lastMasonryViewportW = window.innerWidth || 0;
   window.addEventListener('resize', function() {
     clearTimeout(titleResizeTimer);
-    titleResizeTimer = setTimeout(refreshTitleScrollers, 150);
+    titleResizeTimer = setTimeout(function() {
+      refreshTitleScrollers();
+      var curW = window.innerWidth || 0;
+      if (curW > 0 && Math.abs(curW - lastMasonryViewportW) > 4) {
+        lastMasonryViewportW = curW;
+        applyRecordingsColumns(true);
+        applyCollectionColumns(true);
+      }
+    }, 150);
   });
   // Reset ALL gesture state when page is hidden (system gesture swipes up from bottom, etc.)
   document.addEventListener('visibilitychange', function() {
@@ -9428,6 +10283,7 @@ var seekOpts = [5,10,15,30,60];
       dismissActive = false;
       dismissMoved = false;
       seekDragging = false;
+      unbindWindowDismissMouse();
       cancelAnimationFrame(seekDragRaf);
       if (dismissRaf) { cancelAnimationFrame(dismissRaf); dismissRaf = 0; }
       if (typeof miniExpandRaf !== 'undefined' && miniExpandRaf) { cancelAnimationFrame(miniExpandRaf); miniExpandRaf = 0; }
@@ -9438,10 +10294,14 @@ var seekOpts = [5,10,15,30,60];
       if (miniEl) miniEl.classList.remove('dragging');
       var seekElHidden = document.getElementById('playerSeek');
       if (seekElHidden) seekElHidden.classList.remove('dragging');
-      // Interrupted dismiss drag: restore the full player instead of closing it.
-      if (dismissWasActive) resetDismissElements();
-      // Interrupted mini->full expand: roll back to the mini player.
-      if (expandWasActive) fullWasOpen = false;
+      if (expandWasActive) {
+        fullWasOpen = false;
+        cleanupAppleSheetClosed();
+      } else if (dismissWasActive || playerTransitionActive) {
+        resetDismissElements();
+        if (fullWasOpen) cleanupAppleSheetOpen();
+        else cleanupAppleSheetClosed();
+      }
       if (fp) {
         fp.style.transition = 'none';
         fp.style.transform = '';
@@ -9901,10 +10761,33 @@ var seekOpts = [5,10,15,30,60];
     glassLensInitialized = true;
     glassLensResizeObserver = new ResizeObserver(scheduleGlassLensRefresh);
     glassLensMutationObserver = new MutationObserver(function(mutations) {
+      var relevant = false;
       for (var i = 0; i < mutations.length; i++) {
-        if (mutations[i].target && mutations[i].target.closest && mutations[i].target.closest('.liquid-glass-defs')) return;
+        var m = mutations[i];
+        var t = m.target;
+        if (t && t.closest && t.closest('.liquid-glass-defs')) return;
+        if (t && t.nodeType === 1) {
+          if (t.classList && t.classList.contains('liquid-glass')) { relevant = true; break; }
+          if (t.closest && t.closest('.liquid-glass')) { relevant = true; break; }
+        }
+        if (m.type === 'childList') {
+          for (var a = 0; a < m.addedNodes.length; a++) {
+            var an = m.addedNodes[a];
+            if (an && an.nodeType === 1 && ((an.classList && an.classList.contains('liquid-glass')) || (an.querySelector && an.querySelector('.liquid-glass')))) {
+              relevant = true; break;
+            }
+          }
+          if (relevant) break;
+          for (var r = 0; r < m.removedNodes.length; r++) {
+            var rn = m.removedNodes[r];
+            if (rn && rn.nodeType === 1 && (glassLensRecords.has(rn) || (rn.querySelector && rn.querySelector('.liquid-glass')))) {
+              relevant = true; break;
+            }
+          }
+          if (relevant) break;
+        }
       }
-      scheduleGlassLensRefresh();
+      if (relevant) scheduleGlassLensRefresh();
     });
     glassLensMutationObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
     window.addEventListener('resize', scheduleGlassLensRefresh, { passive: true });
@@ -9914,9 +10797,20 @@ var seekOpts = [5,10,15,30,60];
 
   var contentScrollWatch = document.getElementById('content');
   if (contentScrollWatch) {
+    contentScrollWatch.addEventListener('wheel', function() {
+      if (backToTopActive) cancelBackToTopAnim();
+    }, { passive: true });
+    contentScrollWatch.addEventListener('touchstart', function() {
+      if (backToTopActive) cancelBackToTopAnim();
+    }, { passive: true });
     contentScrollWatch.addEventListener('scroll', function() {
       var top = contentScrollWatch.scrollTop;
       var backFab = document.getElementById('backToTopFab');
+      if (backToTopActive) {
+        if (backFab) backFab.classList.add('hidden-fab');
+        topbarScrollLast = top;
+        return;
+      }
       if (backFab) backFab.classList.toggle('hidden-fab', top <= 500);
       if (top <= 16) {
         topbarScrollLast = top;
@@ -9966,6 +10860,7 @@ var seekOpts = [5,10,15,30,60];
 window.app = App;
 (window.NetSwitch && window.NetSwitch.ready ? window.NetSwitch.ready : Promise.resolve(false)).then(function(redirecting) {
   if (redirecting) return;
+  if (App.syncPreferencesFromStorage) App.syncPreferencesFromStorage();
   App.render(location.pathname + location.search, { restore: false }).then(function() {
     var msg = window.NetSwitch && window.NetSwitch.consumePendingToast ? window.NetSwitch.consumePendingToast() : '';
     if (msg) setTimeout(function() { if (window.app && window.app.toast) window.app.toast(msg); }, 180);

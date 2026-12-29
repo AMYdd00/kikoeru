@@ -1,7 +1,14 @@
-// kikoeru API wrapper
+// kikoeru API wrapper with timeout-triggered in-place failover & transparent retry
 const API = (() => {
-  const BASE = '';
   const TOKEN_KEY = 'jwt-token';
+
+  function getBase() {
+    return (window.NetSwitch && window.NetSwitch.getApiBase) ? window.NetSwitch.getApiBase() : '';
+  }
+
+  function resolveUrl(path) {
+    return (window.NetSwitch && window.NetSwitch.resolveUrl) ? window.NetSwitch.resolveUrl(path) : path;
+  }
 
   function getToken() {
     return localStorage.getItem(TOKEN_KEY) || '';
@@ -16,15 +23,20 @@ const API = (() => {
   }
 
   async function request(path, options = {}) {
-    const url = BASE + path;
-    const headers = { 'Content-Type': 'application/json', ...options.headers };
+    const { timeoutMs, ...fetchOpts } = options;
+    const headers = { 'Content-Type': 'application/json', ...fetchOpts.headers };
     const token = getToken();
     if (token) headers['Authorization'] = 'Bearer ' + token;
 
-    const res = await fetch(url, { ...options, headers });
+    const init = { ...fetchOpts, headers };
+    const res = (window.NetSwitch && window.NetSwitch.fetchWithFailover)
+      ? await window.NetSwitch.fetchWithFailover(() => resolveUrl(path), init, { timeoutMs })
+      : await fetch(resolveUrl(path), init);
+
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
-      const err = new Error(body.error || res.statusText);
+      const firstValErr = Array.isArray(body.errors) && body.errors[0] && (body.errors[0].msg || body.errors[0].message);
+      const err = new Error(body.error || firstValErr || res.statusText);
       err.status = res.status;
       throw err;
     }
@@ -32,6 +44,9 @@ const API = (() => {
   }
 
   return {
+    getBase,
+    resolveUrl,
+
     // Auth
     login(name, password) {
       return request('/api/auth/me', { method: 'POST', body: JSON.stringify({ name, password }) });
@@ -55,12 +70,12 @@ const API = (() => {
       return request('/api/tracks/' + id);
     },
 
-    // Cover images (public route, no JWT in URL so browser/CDN cache stays valid across logins)
+    // Cover images
     getCoverUrl(workId, type = 'main') {
-      return BASE + '/api/cover/' + workId + '?type=' + type;
+      return resolveUrl('/api/cover/' + workId + '?type=' + type);
     },
     getCoverSrcset(workId) {
-      return BASE + '/api/cover/' + workId + '?type=240x240 240w, ' + BASE + '/api/cover/' + workId + '?type=main 560w';
+      return resolveUrl('/api/cover/' + workId + '?type=240x240') + ' 240w, ' + resolveUrl('/api/cover/' + workId + '?type=main') + ' 560w';
     },
     getCoverSizes(cols) {
       var c = Math.max(1, Number(cols) || 6);
@@ -70,7 +85,7 @@ const API = (() => {
 
     // Media
     getStreamUrl(hash) {
-      return BASE + '/api/media/stream/' + hash;
+      return resolveUrl('/api/media/stream/' + hash);
     },
 
     // Play history
@@ -83,12 +98,12 @@ const API = (() => {
       return request('/api/config/admin');
     },
     saveConfig(configObj) {
-      return request('/api/config/admin', { method: 'PUT', body: JSON.stringify({ config: configObj }) });
+      return request('/api/config/admin', { method: 'PUT', body: JSON.stringify({ config: configObj }), timeoutMs: 20000 });
     },
 
     // Scanner (admin)
     triggerScan() {
-      return request('/api/scan', { method: 'POST' });
+      return request('/api/scan', { method: 'POST', timeoutMs: 20000 });
     },
 
     // Reviews
@@ -97,8 +112,6 @@ const API = (() => {
       return request('/api/review' + (qs ? '?' + qs : ''));
     },
     updateReview(workId, rating, progress) {
-      // Always use starOnly=false when progress is involved, so the backend creates a review record
-      // even if no review exists yet. progressOnly=true prevents creation and causes silent failure.
       const q = (rating && !progress) ? '' : '?starOnly=false';
       return request('/api/review' + q, { method: 'PUT', body: JSON.stringify({ work_id: workId, rating, progress }) });
     },
@@ -120,16 +133,19 @@ const API = (() => {
       return request('/api/credentials/user', { method: 'DELETE', body: JSON.stringify({ users }) });
     },
 
-    // Fetch file text content (subtitles, etc.)
+    // Fetch file text content (subtitles, etc.) with timeout failover
     async fetchText(hash) {
       const token = getToken();
-      const url = '/api/media/stream/' + hash + (token ? '?token=' + token.replace('Bearer ', '') : '');
-      const res = await fetch(url);
+      const headers = {};
+      if (token) headers['Authorization'] = 'Bearer ' + token.replace(/^Bearer\s+/i, '');
+      const init = { headers };
+      const res = (window.NetSwitch && window.NetSwitch.fetchWithFailover)
+        ? await window.NetSwitch.fetchWithFailover(() => resolveUrl('/api/media/stream/' + hash), init)
+        : await fetch(resolveUrl('/api/media/stream/' + hash), init);
       if (!res.ok) throw new Error('Failed to fetch file');
       return res.text();
     },
 
-    // Utility
     setToken,
     clearToken,
     getToken,

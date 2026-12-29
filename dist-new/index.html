@@ -2,7 +2,8 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5,viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,viewport-fit=cover">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="theme-color" content="#ffffff">
@@ -13,16 +14,31 @@
   <script>
     (function() {
       try {
+        var h = String(location.hash || '');
+        var tm = h.match(/(?:^#|&)th=(light|dark|oled)(?:&|$)/);
+        if (tm && tm[1]) {
+          localStorage.setItem('kikoeru-theme', tm[1]);
+        }
+        var savedTheme = localStorage.getItem('kikoeru-theme') || 'light';
+        document.documentElement.setAttribute('data-theme', savedTheme);
+        var tcMeta = document.querySelector('meta[name="theme-color"]');
+        if (tcMeta) {
+          tcMeta.setAttribute('content', savedTheme === 'oled' ? '#000000' : (savedTheme === 'dark' ? '#1e1e1e' : '#ffffff'));
+        }
+      } catch (e) {}
+      try {
         var ua = navigator.userAgent || '';
-        var isChromium = /(?:Chrome|Chromium|Edg|OPR)\//.test(ua) && !/CriOS\//.test(ua);
+        var isMobile = /Android|Mobile|iPhone|iPad|iPod/i.test(ua);
+        var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce), (prefers-reduced-transparency: reduce)').matches;
+        var isChromium = !isMobile && !reduced && /(?:Chrome|Chromium|Edg|OPR)\//.test(ua) && !/CriOS\//.test(ua);
         if (isChromium && window.CSS && CSS.supports && CSS.supports('backdrop-filter', 'url(#glassLens)')) {
           document.documentElement.classList.add('glass-refract-enabled');
         }
       } catch (e) {}
     })();
   </script>
-  <link rel="preload" href="/statics/fonts/material-symbols-rounded.woff2?v=249" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/css/app.css?v=249">
+  <link rel="preload" href="/statics/fonts/material-symbols-rounded.woff2?v=260" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/css/app.css?v=260">
 </head>
 <body>
   <svg class="liquid-glass-defs" width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;pointer-events:none">
@@ -30,15 +46,15 @@
   </svg>
   <div id="app">
     <nav id="topbar" class="liquid-glass" data-glass-variant="bar">
-      <button id="homeBtn" class="icon-btn" onclick="window.app.navigate('/')"><span class="material-symbols-rounded">home</span></button>
-      <button id="backBtn" class="icon-btn" onclick="history.back()"><span class="material-symbols-rounded">arrow_back</span></button>
+      <button id="homeBtn" class="icon-btn" aria-label="返回首页" onclick="window.app.navigate('/')"><span class="material-symbols-rounded" aria-hidden="true">home</span></button>
+      <button id="backBtn" class="icon-btn" aria-label="返回上一页" onclick="history.back()"><span class="material-symbols-rounded" aria-hidden="true">arrow_back</span></button>
       <span id="pageTitle">Kikoeru</span>
-      <button id="searchBtn" class="icon-btn" onclick="window.app.toggleSearch()"><span class="material-symbols-rounded">search</span></button>
-      <button id="menuBtn" class="icon-btn" onclick="window.app.toggleMenu()"><span class="material-symbols-rounded">menu</span></button>
+      <button id="searchBtn" class="icon-btn" aria-label="全局搜索" onclick="window.app.toggleSearch()"><span class="material-symbols-rounded" aria-hidden="true">search</span></button>
+      <button id="menuBtn" class="icon-btn" aria-label="打开菜单" onclick="window.app.toggleMenu()"><span class="material-symbols-rounded" aria-hidden="true">menu</span></button>
     </nav>
-    <div id="searchOverlay" class="hidden">
-      <div class="search-overlay-bg" onclick="window.app.toggleSearch()"></div>
-      <div class="search-overlay-bar liquid-glass" data-glass-variant="pill"><span class="material-symbols-rounded">search</span><input id="globalSearchInput" placeholder="搜索已入库的音声、本子、TG本子…" onkeyup="if(event.key==='Enter'){window.app.toggleSearch();}"></div>
+    <div id="searchOverlay" class="closed">
+      <div class="search-overlay-bg" onclick="window.app.closeSearchOverlay()"></div>
+      <div class="search-overlay-bar liquid-glass" data-glass-variant="pill"><span class="material-symbols-rounded">search</span><input id="globalSearchInput" placeholder="搜索已入库的音声、本子、TG本子…" onkeydown="if(event.key==='Enter'){event.preventDefault();window.app.submitSearchOverlay();}else if(event.key==='Escape'){event.preventDefault();window.app.closeSearchOverlay();}"></div>
     </div>
     <main id="content"></main>
     <div id="netSpeed" class="net-speed hidden liquid-glass" data-glass-variant="pill" aria-live="polite">
@@ -93,7 +109,7 @@
       <div id="playerBgOverlay"></div>
       <div class="player-grabber" aria-hidden="true"></div>
       <div id="playerTopBar">
-<button id="playerCollapse" class="icon-btn" onclick="window.app.animateCollapse()"><span class="material-symbols-rounded">keyboard_arrow_down</span></button>
+<button id="playerCollapse" class="icon-btn" aria-label="收起播放器" onclick="window.app.animateCollapse()"><span class="material-symbols-rounded" aria-hidden="true">keyboard_arrow_down</span></button>
         <span id="playerTopTitle" class="title-scroller"></span>
         <span style="width:44px"></span>
       </div>
@@ -112,11 +128,11 @@
           <div id="playerTimeRow"><span id="playerCurTime">0:00</span><span id="playerDurTime">-0:00</span></div>
         </div>
         <div id="playerControls">
-          <button id="playerPrev" class="icon-btn" onclick="window.app.prevTrack()"><span class="material-symbols-rounded">fast_rewind</span></button>
-          <button id="playerRew" class="icon-btn skip-btn" onclick="window.app.skipBackward()"><span class="material-symbols-rounded">replay</span></button>
-          <button id="playerPlay" class="icon-btn play-btn"><span class="material-symbols-rounded">play_arrow</span></button>
-          <button id="playerFwd" class="icon-btn skip-btn" onclick="window.app.skipForward()"><span class="material-symbols-rounded" style="transform:scaleX(-1)">replay</span></button>
-          <button id="playerNext" class="icon-btn" onclick="window.app.nextTrack()"><span class="material-symbols-rounded">fast_forward</span></button>
+          <button id="playerPrev" class="icon-btn" aria-label="上一曲" onclick="window.app.prevTrack()"><span class="material-symbols-rounded" aria-hidden="true">fast_rewind</span></button>
+          <button id="playerRew" class="icon-btn skip-btn" aria-label="快退" onclick="window.app.skipBackward()"><span class="material-symbols-rounded" aria-hidden="true">replay</span></button>
+          <button id="playerPlay" class="icon-btn play-btn" aria-label="播放或暂停"><span class="material-symbols-rounded" aria-hidden="true">play_arrow</span></button>
+          <button id="playerFwd" class="icon-btn skip-btn" aria-label="快进" onclick="window.app.skipForward()"><span class="material-symbols-rounded" aria-hidden="true" style="transform:scaleX(-1)">replay</span></button>
+          <button id="playerNext" class="icon-btn" aria-label="下一曲" onclick="window.app.nextTrack()"><span class="material-symbols-rounded" aria-hidden="true">fast_forward</span></button>
         </div>
       </div>
       <div id="playerBottomMeta">
@@ -142,6 +158,11 @@
           <button id="netSpeedMenuBtn" class="menu-feature-btn" onclick="window.app.toggleNetSpeed()" aria-pressed="false">
             <span class="material-symbols-rounded">speed</span>
             <span class="menu-feature-copy"><strong>加载网速</strong><small>显示页面/本子/音频速度</small></span>
+            <span class="menu-switch" aria-hidden="true"></span>
+          </button>
+          <button id="mediaArtworkMenuBtn" class="menu-feature-btn on" onclick="window.app.toggleMediaArtwork()" aria-pressed="true">
+            <span class="material-symbols-rounded">headphones</span>
+            <span class="menu-feature-copy"><strong>锁屏封面</strong><small id="mediaArtworkMenuDesc">后台显示音声封面</small></span>
             <span class="menu-switch" aria-hidden="true"></span>
           </button>
         </div>
@@ -189,11 +210,11 @@
       <button type="button" class="server-status-action" id="serverStatusAction">立即重试</button>
     </div>
   </div>
-  <script src="/js/net-switch.js?v=249"></script>
-  <script src="/js/status.js?v=249"></script>
-  <script src="/js/socket.io.min.js?v=249"></script>
-  <script src="/js/api.js?v=249"></script>
-  <script src="/js/player.js?v=249"></script>
-  <script src="/js/app.js?v=249"></script>
+  <script src="/js/net-switch.js?v=260"></script>
+  <script src="/js/status.js?v=260"></script>
+  <script src="/js/socket.io.min.js?v=260"></script>
+  <script src="/js/api.js?v=260"></script>
+  <script src="/js/player.js?v=260"></script>
+  <script src="/js/app.js?v=260"></script>
 </body>
 </html>

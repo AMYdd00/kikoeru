@@ -3,6 +3,7 @@
   "short_name": "Kikoeru",
   "description": "自托管音声媒体服务器",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#ffffff",
   "theme_color": "#ffffff",

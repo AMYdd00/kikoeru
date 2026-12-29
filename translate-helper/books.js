@@ -1,24 +1,32 @@
 'use strict';
 
-// Local doujinshi bookshelf + nhentai favourites sync.
-// Kept in translate-helper so it shares the existing Windows watchdog and
-// local-only deployment; it does not touch Kikoeru's audio tables.
+// Local doujinshi bookshelf + nhentai favourites sync (owned by books-service.js:28902).
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
-const { DatabaseSync } = require('node:sqlite');
-const crypto = require('crypto');
+const {
+  encryptSecret,
+  decryptSecret,
+  httpError,
+  verifyRequestContext,
+  readJsonBody,
+  sendJson,
+  safeSendFile,
+  pruneSymlinksInDir,
+  safeCurlDownload,
+  openSqlite,
+} = require('./http-common');
 
 const execFileAsync = promisify(execFile);
 const BASE = __dirname;
 const appConfig = JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
 const dataDir = path.dirname(appConfig.dbPath || path.join(BASE, 'kikoeru.sqlite'));
 const dbPath = appConfig.bookDbPath || path.join(dataDir, 'books.sqlite3');
-fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-const db = new DatabaseSync(dbPath);
-db.exec('PRAGMA journal_mode = WAL;');
+const db = openSqlite(dbPath);
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS books (
     id INTEGER NOT NULL,
@@ -56,6 +64,7 @@ db.exec(`
     PRIMARY KEY (owner, key)
   );
 `);
+
 {
   let columns = db.prepare('PRAGMA table_info(books)').all();
   if (!columns.some(function(c) { return c.name === 'owner'; })) {
@@ -64,122 +73,164 @@ db.exec(`
   }
   const pkNames = columns.filter(function(c) { return c.pk > 0; }).map(function(c) { return c.name; });
   if (!(pkNames.length === 2 && pkNames.includes('owner') && pkNames.includes('id'))) {
-    db.exec('BEGIN');
-    db.exec('ALTER TABLE books RENAME TO books_old_owner_migration');
-    db.exec(`
-      CREATE TABLE books (
-        id INTEGER NOT NULL,
-        owner TEXT NOT NULL DEFAULT 'admin',
-        media_id TEXT,
-        title_en TEXT NOT NULL DEFAULT '',
-        title_ja TEXT,
-        title_pretty TEXT NOT NULL DEFAULT '',
-        num_pages INTEGER NOT NULL DEFAULT 0,
-        num_favorites INTEGER NOT NULL DEFAULT 0,
-        tags_json TEXT NOT NULL DEFAULT '[]',
-        favorite_rank INTEGER,
-        in_favorites INTEGER NOT NULL DEFAULT 1,
-        cover_path TEXT,
-        cover_file TEXT,
-        zip_file TEXT,
-        extract_dir TEXT,
-        page_files_json TEXT NOT NULL DEFAULT '[]',
-        download_state TEXT NOT NULL DEFAULT 'none',
-        download_error TEXT,
-        manual_added INTEGER NOT NULL DEFAULT 0,
-        upload_date INTEGER,
-        synced_at INTEGER,
-        meta_json TEXT,
-        PRIMARY KEY (owner, id)
-      )
-    `);
-    db.exec(`
-      INSERT INTO books (id, owner, media_id, title_en, title_ja, title_pretty, num_pages, num_favorites,
-        tags_json, favorite_rank, in_favorites, cover_path, cover_file, zip_file, extract_dir,
-        page_files_json, download_state, download_error, upload_date, synced_at, meta_json)
-      SELECT id, owner, media_id, title_en, title_ja, title_pretty, num_pages, num_favorites,
-        tags_json, favorite_rank, in_favorites, cover_path, cover_file, zip_file, extract_dir,
-        page_files_json, download_state, download_error, upload_date, synced_at, meta_json
-      FROM books_old_owner_migration
-    `);
-    db.exec('DROP TABLE books_old_owner_migration');
-    db.exec('COMMIT');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('ALTER TABLE books RENAME TO books_old_owner_migration');
+      db.exec(`
+        CREATE TABLE books (
+          id INTEGER NOT NULL,
+          owner TEXT NOT NULL DEFAULT 'admin',
+          media_id TEXT,
+          title_en TEXT NOT NULL DEFAULT '',
+          title_ja TEXT,
+          title_pretty TEXT NOT NULL DEFAULT '',
+          num_pages INTEGER NOT NULL DEFAULT 0,
+          num_favorites INTEGER NOT NULL DEFAULT 0,
+          tags_json TEXT NOT NULL DEFAULT '[]',
+          favorite_rank INTEGER,
+          in_favorites INTEGER NOT NULL DEFAULT 1,
+          cover_path TEXT,
+          cover_file TEXT,
+          zip_file TEXT,
+          extract_dir TEXT,
+          page_files_json TEXT NOT NULL DEFAULT '[]',
+          download_state TEXT NOT NULL DEFAULT 'none',
+          download_error TEXT,
+          manual_added INTEGER NOT NULL DEFAULT 0,
+          upload_date INTEGER,
+          synced_at INTEGER,
+          meta_json TEXT,
+          PRIMARY KEY (owner, id)
+        )
+      `);
+      db.exec(`
+        INSERT INTO books (id, owner, media_id, title_en, title_ja, title_pretty, num_pages, num_favorites,
+          tags_json, favorite_rank, in_favorites, cover_path, cover_file, zip_file, extract_dir,
+          page_files_json, download_state, download_error, upload_date, synced_at, meta_json)
+        SELECT id, owner, media_id, title_en, title_ja, title_pretty, num_pages, num_favorites,
+          tags_json, favorite_rank, in_favorites, cover_path, cover_file, zip_file, extract_dir,
+          page_files_json, download_state, download_error, upload_date, synced_at, meta_json
+        FROM books_old_owner_migration
+      `);
+      db.exec('DROP TABLE books_old_owner_migration');
+      db.exec('COMMIT');
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch (_) {}
+      throw e;
+    }
   }
   columns = db.prepare('PRAGMA table_info(books)').all();
   if (!columns.some(function(c) { return c.name === 'manual_added'; })) {
     db.exec('ALTER TABLE books ADD COLUMN manual_added INTEGER NOT NULL DEFAULT 0');
   }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_books_owner_fav ON books(owner, in_favorites, manual_added, favorite_rank, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_books_owner_upload ON books(owner, upload_date DESC, id DESC);
+  `);
 }
 
 const proxySecret = String(appConfig.helperProxySecret || '');
-function requestContext(req) {
-  if (!proxySecret || String(req.headers['x-kikoeru-proxy-secret'] || '') !== proxySecret) {
-    throw jsonError('未授权的本子接口请求', 401, 'BOOK_UNAUTHORIZED');
-  }
-  let owner = String(req.headers['x-kikoeru-user'] || '');
-  try { owner = decodeURIComponent(owner); } catch (e) {}
-  owner = owner.trim();
-  if (!owner) throw jsonError('缺少用户身份', 401, 'BOOK_NO_USER');
-  const group = String(req.headers['x-kikoeru-group'] || '');
-  return { owner: owner, admin: group === 'administrator' };
+function jsonError(message, status = 400, code = 'BOOK_ERROR') {
+  return httpError(status, code, message);
 }
+
+const FIXED_BOOK_ROOT = appConfig.bookRoot || path.join(dataDir, 'books');
+const FIXED_COVER_ROOT = appConfig.coverRoot || path.join(FIXED_BOOK_ROOT, 'covers');
+const FIXED_NHENTAI_BASE = String(appConfig.nhentaiBase || 'https://nhentai.net/api/v2').replace(/\/+$/, '');
+const FIXED_THUMB_BASE = String(appConfig.nhentaiThumbBase || 'https://t1.nhentai.net').replace(/\/+$/, '');
 
 const defaults = {
   apiKey: appConfig.nhentaiApiKey || '',
   userToken: appConfig.nhentaiUserToken || '',
   proxy: appConfig.nhentaiProxy || '',
   autoDownload: appConfig.bookAutoDownload !== false,
-  bookRoot: appConfig.bookRoot || path.join(dataDir, 'books'),
-  coverRoot: appConfig.coverRoot || '',
-  nhentaiBase: appConfig.nhentaiBase || 'https://nhentai.net/api/v2',
 };
-if (!defaults.coverRoot) defaults.coverRoot = path.join(defaults.bookRoot, 'covers');
+
 for (const [key, value] of Object.entries(defaults)) {
   const row = db.prepare('SELECT value FROM book_settings WHERE key = ?').get(key);
-  if (!row) db.prepare('INSERT INTO book_settings (key, value) VALUES (?, ?)').run(key, String(value));
+  const isSecret = key === 'apiKey' || key === 'userToken';
+  if (!row) {
+    const valStr = isSecret ? encryptSecret(String(value || '')) : String(value);
+    db.prepare('INSERT INTO book_settings (key, value) VALUES (?, ?)').run(key, valStr);
+  } else if (isSecret && row.value && !String(row.value).startsWith('enc:v1:')) {
+    db.prepare('UPDATE book_settings SET value = ? WHERE key = ?').run(encryptSecret(row.value), key);
+  }
 }
 
+// Encrypt any existing plaintext per-user credentials at rest
+{
+  const userSecretRows = db.prepare("SELECT owner, key, value FROM book_user_settings WHERE key IN ('apiKey', 'userToken')").all();
+  for (const r of userSecretRows) {
+    if (r && r.value && !String(r.value).startsWith('enc:v1:')) {
+      db.prepare('UPDATE book_user_settings SET value = ? WHERE owner = ? AND key = ?').run(encryptSecret(r.value), r.owner, r.key);
+    }
+  }
+  try { db.exec('PRAGMA wal_checkpoint(PASSIVE);'); } catch (_) {}
+}
+
+const secretKeys = new Set(['apiKey', 'userToken']);
 const perUserSettingKeys = new Set(['apiKey', 'userToken', 'autoDownload']);
+
 function setting(key, owner) {
+  let raw = '';
   if (perUserSettingKeys.has(key) && owner) {
     const userRow = db.prepare('SELECT value FROM book_user_settings WHERE owner = ? AND key = ?').get(owner, key);
-    if (userRow) return userRow.value;
-    if (owner !== 'admin') return key === 'autoDownload' ? 'true' : '';
+    if (userRow) {
+      raw = userRow.value;
+    } else if (owner !== 'admin') {
+      return key === 'autoDownload' ? 'true' : '';
+    }
   }
-  const row = db.prepare('SELECT value FROM book_settings WHERE key = ?').get(key);
-  return row ? row.value : '';
+  if (!raw) {
+    const row = db.prepare('SELECT value FROM book_settings WHERE key = ?').get(key);
+    raw = row ? row.value : '';
+  }
+  return secretKeys.has(key) ? decryptSecret(raw) : raw;
 }
+
 function setSetting(key, value, owner) {
+  const stored = secretKeys.has(key) ? encryptSecret(String(value || '')) : String(value);
   if (perUserSettingKeys.has(key) && owner) {
-    db.prepare('INSERT INTO book_user_settings (owner, key, value) VALUES (?, ?, ?) ON CONFLICT(owner, key) DO UPDATE SET value = excluded.value').run(owner, key, String(value));
+    db.prepare('INSERT INTO book_user_settings (owner, key, value) VALUES (?, ?, ?) ON CONFLICT(owner, key) DO UPDATE SET value = excluded.value').run(owner, key, stored);
     return;
   }
-  db.prepare('INSERT INTO book_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(value));
+  db.prepare('INSERT INTO book_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, stored);
 }
-function setGlobalSetting(key, value) {
-  db.prepare('INSERT INTO book_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(value));
+
+function validateProxyUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  let u;
+  try { u = new URL(s); } catch (e) { throw jsonError('代理地址格式无效', 400, 'BAD_PROXY'); }
+  if (!['http:', 'https:', 'socks5:', 'socks5h:', 'socks4:'].includes(u.protocol)) {
+    throw jsonError('不支持的代理协议: ' + u.protocol, 400, 'BAD_PROXY');
+  }
+  return s;
 }
+
+function setGlobalProxy(raw) {
+  const clean = validateProxyUrl(raw);
+  db.prepare("INSERT INTO book_settings (key, value) VALUES ('proxy', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(clean);
+}
+
 function bookRoot() {
-  const root = setting('bookRoot') || defaults.bookRoot;
-  fs.mkdirSync(root, { recursive: true });
-  return root;
+  fs.mkdirSync(FIXED_BOOK_ROOT, { recursive: true });
+  return FIXED_BOOK_ROOT;
 }
+
 function mediaDirs() {
   const root = bookRoot();
-  const coverRoot = setting('coverRoot') || defaults.coverRoot || path.join(root, 'covers');
   const dirs = {
     zip: path.join(root, 'zips'),
     extract: path.join(root, 'extracted'),
-    cover: coverRoot,
-    temp: path.join(root, 'temp'),
+    cover: FIXED_COVER_ROOT,
   };
   for (const dir of Object.values(dirs)) fs.mkdirSync(dir, { recursive: true });
   return dirs;
 }
+
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
-// nhentai's API is rate-limited. Keep one request in flight at a time and
-// leave a healthy gap; the UI's old 350 ms cadence was what caused the 429s.
 const apiIntervalMs = Math.max(500, Number(appConfig.nhentaiApiIntervalMs) || 2000);
 let apiChain = Promise.resolve();
 let apiLastAt = 0;
@@ -194,12 +245,7 @@ async function apiSlot() {
   apiChain = run.catch(() => {});
   await run;
 }
-function jsonError(message, status = 400, code = 'BOOK_ERROR') {
-  const err = new Error(message);
-  err.status = status;
-  err.code = code;
-  return err;
-}
+
 function authHeader(owner) {
   const apiKey = setting('apiKey', owner).trim();
   if (apiKey) return 'Key ' + apiKey;
@@ -207,27 +253,26 @@ function authHeader(owner) {
   if (token) return 'User ' + token;
   return '';
 }
-function apiBase() {
-  return (setting('nhentaiBase') || defaults.nhentaiBase).replace(/\/+$/, '');
-}
-function proxyArgs() {
-  const proxy = setting('proxy').trim();
-  return proxy ? ['--proxy', proxy] : [];
-}
+function apiBase() { return FIXED_NHENTAI_BASE; }
+function getProxy() { return setting('proxy').trim(); }
 
 async function curlJson(apiPath, options = {}, owner) {
   const auth = authHeader(owner);
   if (!auth) throw jsonError('还没有配置 nhentai API Key 或 User Token', 401, 'NH_AUTH_MISSING');
+  const proxy = getProxy();
   for (let attempt = 0; ; attempt++) {
     await apiSlot();
-    const args = ['-sS', '-w', '\n__KIKOERU_HTTP__%{http_code}', '--max-time', String(options.timeout || 60)];
-    args.push(...proxyArgs());
+    const args = [
+      '-sS', '--proto', '=https', '--proto-redir', '=https',
+      '-w', '\n__KIKOERU_HTTP__%{http_code}', '--max-time', String(options.timeout || 60),
+    ];
+    if (proxy) args.push('--proxy', proxy);
     args.push('-H', 'Accept: application/json', '-H', 'User-Agent: KikoeruBooks/1.0');
     args.push('-H', 'Authorization: ' + auth);
     if (options.method === 'POST') {
       args.push('-X', 'POST', '-H', 'Content-Type: application/json', '--data-binary', JSON.stringify(options.body || {}));
     }
-    args.push(apiBase() + apiPath);
+    args.push('--', apiBase() + apiPath);
     let output;
     try {
       output = (await execFileAsync('curl.exe', args, { maxBuffer: 64 * 1024 * 1024, windowsHide: true })).stdout;
@@ -255,38 +300,39 @@ async function curlJson(apiPath, options = {}, owner) {
   }
 }
 
-async function curlDownload(url, dest, timeoutSec = 1800) {
-  const args = ['-sS', '-L', '--fail', '--retry', '3', '--retry-delay', '2', '--max-time', String(timeoutSec), '-o', dest];
-  args.push(...proxyArgs());
-  args.push('-H', 'User-Agent: KikoeruBooks/1.0', url);
-  try {
-    await execFileAsync('curl.exe', args, { maxBuffer: 8 * 1024 * 1024, windowsHide: true });
-  } catch (err) {
-    throw jsonError('下载失败：' + (err.message || 'curl 错误'), 502, 'NH_DOWNLOAD');
-  }
-}
-
 function naturalCompare(a, b) {
   return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
 }
+
 function collectImages(dir, base = dir, out = []) {
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) collectImages(full, base, out);
-    else if (/\.(?:jpe?g|png|webp|gif|avif|bmp)$/i.test(entry.name)) out.push(path.relative(base, full));
+    let lst;
+    try { lst = fs.lstatSync(full); } catch (e) { continue; }
+    if (lst.isSymbolicLink()) continue;
+    if (lst.isDirectory()) collectImages(full, base, out);
+    else if (lst.isFile() && /\.(?:jpe?g|png|webp|gif|avif|bmp)$/i.test(entry.name)) {
+      out.push(path.relative(base, full));
+    }
   }
   return out;
 }
-function extractZip(zipPath, target) {
+
+async function extractZip(zipPath, target) {
   fs.rmSync(target, { recursive: true, force: true });
   fs.mkdirSync(target, { recursive: true });
-  return new Promise((resolve, reject) => {
+  await new Promise((resolve, reject) => {
     execFile('tar.exe', ['-xf', zipPath, '-C', target], { windowsHide: true }, err => {
       if (err) reject(jsonError('zip 解压失败：' + err.message, 500, 'ZIP_EXTRACT'));
       else resolve();
     });
   });
+  const removedSymlinks = pruneSymlinksInDir(target);
+  if (removedSymlinks > 0) {
+    fs.rmSync(target, { recursive: true, force: true });
+    throw jsonError('压缩包包含不安全的符号链接，已拒绝解压', 400, 'ZIP_UNSAFE_SYMLINK');
+  }
 }
 
 function normalizeTags(detail) {
@@ -307,7 +353,7 @@ function titleOf(detail) {
 function coverRemoteUrl(cover) {
   if (!cover || !cover.path) return '';
   if (/^https?:\/\//i.test(cover.path)) return cover.path;
-  return 'https://t1.nhentai.net/' + String(cover.path).replace(/^\/+/, '');
+  return FIXED_THUMB_BASE + '/' + String(cover.path).replace(/^\/+/, '');
 }
 function bookCoverUrl(book) {
   return '/api/books/' + book.id + '/cover';
@@ -316,7 +362,33 @@ function bookCoverUrl(book) {
 const bookCols = `id, media_id, title_en, title_ja, title_pretty, num_pages, num_favorites,
   tags_json, favorite_rank, in_favorites, cover_file, download_state, zip_file, extract_dir,
   page_files_json, download_error, upload_date, synced_at`;
+const listBookCols = `id, media_id, title_en, title_ja, title_pretty, num_pages, num_favorites,
+  favorite_rank, in_favorites, cover_file, download_state, zip_file, page_files_json,
+  download_error, upload_date, synced_at`;
+
+function publicListBook(row) {
+  const pf = row.page_files_json ? tagsFromJson(row.page_files_json) : [];
+  const pageLen = pf.length;
+  return {
+    id: row.id,
+    media_id: row.media_id,
+    title: row.title_pretty || row.title_en || row.title_ja || String(row.id),
+    title_en: row.title_en || '',
+    title_ja: row.title_ja || '',
+    num_pages: row.num_pages || pageLen || 0,
+    num_favorites: row.num_favorites || 0,
+    favorite_rank: row.favorite_rank,
+    cover_url: bookCoverUrl(row),
+    hasLocal: row.download_state === 'done' || !!row.zip_file,
+    readable: pageLen > 0,
+    pages: pageLen,
+    download_state: row.download_state || 'none',
+    download_error: row.download_error || '',
+  };
+}
+
 function publicBook(row) {
+  const pf = row.page_files_json ? tagsFromJson(row.page_files_json) : [];
   return {
     id: row.id,
     media_id: row.media_id,
@@ -327,10 +399,10 @@ function publicBook(row) {
     num_favorites: row.num_favorites || 0,
     tags: tagsFromJson(row.tags_json),
     favorite_rank: row.favorite_rank,
-    cover_url: row.cover_file ? bookCoverUrl(row) : bookCoverUrl(row),
-    hasLocal: !!(row.zip_file && fs.existsSync(row.zip_file)),
-    readable: !!(row.page_files_json && tagsFromJson(row.page_files_json).length),
-    pages: row.page_files_json ? tagsFromJson(row.page_files_json).length : 0,
+    cover_url: bookCoverUrl(row),
+    hasLocal: row.download_state === 'done' || !!row.zip_file,
+    readable: pf.length > 0,
+    pages: pf.length,
     download_state: row.download_state || 'none',
     download_error: row.download_error || '',
   };
@@ -341,8 +413,13 @@ function ownerFilePrefix(owner) {
   return crypto.createHash('sha1').update(String(owner)).digest('hex').slice(0, 12) + '--';
 }
 
+const tagsCacheByOwner = new Map();
+function invalidateOwnerTagsCache(owner) {
+  if (owner) tagsCacheByOwner.delete(owner);
+  else tagsCacheByOwner.clear();
+}
+
 function upsertListBook(item, rank, owner) {
-  const existing = db.prepare('SELECT tags_json, cover_path, zip_file, extract_dir, page_files_json FROM books WHERE id = ? AND owner = ?').get(item.id, owner);
   db.prepare(`
     INSERT INTO books (id, owner, media_id, title_en, title_ja, title_pretty, num_pages, num_favorites,
       favorite_rank, in_favorites, synced_at)
@@ -362,10 +439,9 @@ function upsertListBook(item, rank, owner) {
     item.english_title || item.japanese_title || String(item.id), item.num_pages || 0,
     item.num_favorites || 0, rank, Date.now()
   );
-  if (!existing) {
-    // No detail yet; fields stay empty until the gallery detail arrives.
-  }
+  invalidateOwnerTagsCache(owner);
 }
+
 function upsertDetail(detail, listItem) {
   const t = titleOf(detail);
   const tags = normalizeTags(detail);
@@ -395,6 +471,7 @@ function upsertDetail(detail, listItem) {
     list.favorite_rank == null ? null : list.favorite_rank,
     cover.path || null, detail.upload_date || null, Date.now()
   );
+  invalidateOwnerTagsCache(owner);
 }
 
 async function downloadZipFor(id, detail, skipDetail = false, owner, job) {
@@ -412,7 +489,8 @@ async function downloadZipFor(id, detail, skipDetail = false, owner, job) {
   const fileBase = ownerFilePrefix(owner) + id;
   const zipPath = path.join(dirs.zip, fileBase + '.zip');
   const tmpPath = zipPath + '.part';
-  fs.rmSync(tmpPath, { force: true });
+  try { fs.rmSync(tmpPath, { force: true }); } catch (_) {}
+
   let speedLastBytes = 0;
   let speedLastAt = 0;
   let speedSmoothed = 0;
@@ -428,16 +506,25 @@ async function downloadZipFor(id, detail, skipDetail = false, owner, job) {
       speedLastAt = now;
       job.downloadBytes = size;
       job.downloadSpeed = speedSmoothed;
-    } catch (e) { /* file may be renamed at the end */ }
+    } catch (e) {}
   }, 500);
+
   try {
-    await curlDownload(download.url, tmpPath);
+    await safeCurlDownload(download.url, zipPath, {
+      allowHttp: false,
+      proxy: getProxy(),
+      timeoutSec: 1800,
+      retries: 3,
+      retryDelaySec: 2,
+      minBytes: 100,
+      userAgent: 'KikoeruBooks/1.0',
+    });
   } finally {
     clearInterval(speedMonitor);
     job.downloadSpeed = 0;
+    try { fs.rmSync(tmpPath, { force: true }); } catch (_) {}
   }
-  if (!fs.existsSync(tmpPath) || fs.statSync(tmpPath).size < 100) throw jsonError('下载的压缩包为空', 502, 'NH_EMPTY_ZIP');
-  fs.renameSync(tmpPath, zipPath);
+
   const extractDir = path.join(dirs.extract, fileBase);
   await extractZip(zipPath, extractDir);
   const pages = collectImages(extractDir).sort(naturalCompare);
@@ -451,17 +538,25 @@ async function ensureCover(id, owner) {
   const dirs = mediaDirs();
   const row = db.prepare('SELECT owner, cover_path, cover_file FROM books WHERE id = ? AND owner = ?').get(id, owner);
   if (!row) throw jsonError('本子不存在', 404, 'BOOK_NOT_FOUND');
-  if (row.cover_file && fs.existsSync(row.cover_file)) return row.cover_file;
+  if (row.cover_file && fs.existsSync(row.cover_file) && fs.statSync(row.cover_file).size > 64) return row.cover_file;
   if (!row.cover_path) {
     const detail = await curlJson('/galleries/' + id, {}, owner);
     upsertDetail(detail, db.prepare('SELECT * FROM books WHERE id = ? AND owner = ?').get(id, owner));
     return ensureCover(id, owner);
   }
-  const url = /^https?:\/\//i.test(row.cover_path) ? row.cover_path : 'https://t1.nhentai.net/' + String(row.cover_path).replace(/^\/+/, '');
+  const url = /^https?:\/\//i.test(row.cover_path) ? row.cover_path : FIXED_THUMB_BASE + '/' + String(row.cover_path).replace(/^\/+/, '');
   const extMatch = row.cover_path.match(/\.[a-z0-9]+(?:[?#].*)?$/i);
   const ext = (extMatch ? extMatch[0].split('?')[0] : '.jpg').toLowerCase();
-  const target = path.join(dirs.cover, ownerFilePrefix(owner) + id + ext);
-  await curlDownload(url, target, 60);
+  const safeExt = /^\.(?:jpe?g|png|webp|gif|avif)$/.test(ext) ? ext : '.jpg';
+  const target = path.join(dirs.cover, ownerFilePrefix(owner) + id + safeExt);
+  await safeCurlDownload(url, target, {
+    allowHttp: false,
+    proxy: getProxy(),
+    timeoutSec: 60,
+    retries: 2,
+    expectImage: true,
+    userAgent: 'KikoeruBooks/1.0',
+  });
   db.prepare('UPDATE books SET cover_file = ? WHERE id = ? AND owner = ?').run(target, id, owner);
   return target;
 }
@@ -508,7 +603,7 @@ async function syncFavorites(download, owner, job) {
           detail = await curlJson('/galleries/' + item.id, { timeout: 60 }, owner);
           upsertDetail(detail, { favorite_rank: i + 1, owner: owner });
         }
-        try { await ensureCover(item.id, owner); } catch (e) { /* cover can be retried later */ }
+        try { await ensureCover(item.id, owner); } catch (e) {}
         if (download) {
           const row = db.prepare('SELECT zip_file FROM books WHERE id = ? AND owner = ?').get(item.id, owner);
           if (!row || !row.zip_file || !fs.existsSync(row.zip_file)) {
@@ -534,21 +629,28 @@ async function syncFavorites(download, owner, job) {
     job.message = job.error;
     job.finishedAt = Date.now();
   } finally {
+    invalidateOwnerTagsCache(owner);
     syncRunningOwners.delete(owner);
     syncCancelledOwners.delete(owner);
   }
 }
 
+const ALIAS_TTL_MS = 5 * 60 * 1000;
 let bookSearchAliases = null;
+let bookSearchAliasesAt = 0;
+
 function normalizeBookSearchText(value) {
   return String(value || '').normalize('NFKC').trim().toLowerCase();
 }
+
 function loadBookSearchAliases() {
-  if (bookSearchAliases) return bookSearchAliases;
+  const now = Date.now();
+  if (bookSearchAliases && now - bookSearchAliasesAt < ALIAS_TTL_MS) return bookSearchAliases;
   const result = {
     variantToCanonical: new Map(), canonicalVariants: new Map(),
     zhByTranslated: new Map(), zhBySource: new Map(),
   };
+  let ok = true;
   try {
     const doc = JSON.parse(fs.readFileSync(path.join(BASE, 'tag-aliases.json'), 'utf8').replace(/^\uFEFF/, ''));
     for (const [canonical, variants] of Object.entries(doc)) {
@@ -561,24 +663,38 @@ function loadBookSearchAliases() {
       }
       result.canonicalVariants.set(canonical, Array.from(all));
     }
-  } catch (e) {}
+  } catch (e) {
+    ok = false;
+    console.warn('[books] failed to read tag-aliases.json:', e.message);
+  }
+  let zdb = null;
   try {
     const zhPath = appConfig.zhCachePath || path.join(dataDir, 'zh-cache.sqlite3');
-    const zdb = new DatabaseSync(zhPath);
-    for (const row of zdb.prepare('SELECT source, translated FROM zh_text').all()) {
-      const source = normalizeBookSearchText(row.source);
-      const translated = normalizeBookSearchText(row.translated);
-      if (!source || !translated) continue;
-      if (!result.zhBySource.has(source)) result.zhBySource.set(source, []);
-      result.zhBySource.get(source).push(String(row.translated));
-      if (!result.zhByTranslated.has(translated)) result.zhByTranslated.set(translated, []);
-      result.zhByTranslated.get(translated).push(String(row.source));
+    if (fs.existsSync(zhPath)) {
+      zdb = openSqlite(zhPath, { readOnly: true });
+      for (const row of zdb.prepare('SELECT source, translated FROM zh_text').all()) {
+        const source = normalizeBookSearchText(row.source);
+        const translated = normalizeBookSearchText(row.translated);
+        if (!source || !translated) continue;
+        if (!result.zhBySource.has(source)) result.zhBySource.set(source, []);
+        result.zhBySource.get(source).push(String(row.translated));
+        if (!result.zhByTranslated.has(translated)) result.zhByTranslated.set(translated, []);
+        result.zhByTranslated.get(translated).push(String(row.source));
+      }
     }
-    zdb.close();
-  } catch (e) {}
-  bookSearchAliases = result;
-  return result;
+  } catch (e) {
+    ok = false;
+    console.warn('[books] failed to read zh-cache.sqlite3:', e.message);
+  } finally {
+    try { if (zdb) zdb.close(); } catch (_) {}
+  }
+  if (ok || !bookSearchAliases) {
+    bookSearchAliases = result;
+    if (ok) bookSearchAliasesAt = now;
+  }
+  return bookSearchAliases;
 }
+
 function expandBookSearchTerms(q) {
   const terms = new Set();
   const add = function(value) {
@@ -598,6 +714,10 @@ function expandBookSearchTerms(q) {
   for (const translated of (aliases.zhByTranslated.get(needle) || [])) add(translated);
   for (const source of (aliases.zhBySource.get(needle) || [])) add(source);
   return Array.from(terms).slice(0, 32);
+}
+
+function escapeSqlLike(str) {
+  return String(str || '').replace(/[\\%_]/g, '\\$&');
 }
 
 function bookSortSql(order, sort) {
@@ -624,31 +744,36 @@ function listBooks(url, owner) {
   const tag = String(url.searchParams.get('tag') || '').trim();
   const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
   const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || 40)));
-  const where = ['(in_favorites = 1 OR manual_added = 1)', 'owner = ?'];
+  const where = ['owner = ?', '(in_favorites = 1 OR manual_added = 1)'];
   const params = [owner];
   if (q) {
     const searchTerms = expandBookSearchTerms(q);
     const clauses = [];
     for (const term of searchTerms) {
-      clauses.push('(title_pretty LIKE ? OR title_en LIKE ? OR title_ja LIKE ? OR tags_json LIKE ?)');
-      const like = '%' + term + '%';
+      clauses.push("(title_pretty LIKE ? ESCAPE '\\' OR title_en LIKE ? ESCAPE '\\' OR title_ja LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\')");
+      const like = '%' + escapeSqlLike(term) + '%';
       params.push(like, like, like, like);
     }
     where.push('(' + clauses.join(' OR ') + ')');
   }
-  if (tag) { where.push('tags_json LIKE ?'); params.push('%"slug":"' + tag.replace(/"/g, '') + '"%'); }
+  if (tag) {
+    where.push("tags_json LIKE ? ESCAPE '\\'");
+    params.push('%"slug":"' + escapeSqlLike(tag.replace(/"/g, '')) + '"%');
+  }
   const order = String(url.searchParams.get('order') || 'favorite');
   const sortParam = String(url.searchParams.get('sort') || '').toLowerCase();
   const sort = sortParam === 'asc' || sortParam === 'desc' ? sortParam : (order === 'favorite' ? 'asc' : 'desc');
   const orderSql = bookSortSql(order, sort);
   const total = db.prepare('SELECT COUNT(*) AS n FROM books WHERE ' + where.join(' AND ')).get(...params).n;
-  const rows = db.prepare('SELECT ' + bookCols + ' FROM books WHERE ' + where.join(' AND ') + ' ORDER BY ' + orderSql + ' LIMIT ? OFFSET ?').all(...params, limit, offset);
-  return { books: rows.map(publicBook), total, offset, limit };
+  const rows = db.prepare('SELECT ' + listBookCols + ' FROM books WHERE ' + where.join(' AND ') + ' ORDER BY ' + orderSql + ' LIMIT ? OFFSET ?').all(...params, limit, offset);
+  return { books: rows.map(publicListBook), total, offset, limit };
 }
 
 function allTags(owner) {
+  const cached = tagsCacheByOwner.get(owner);
+  if (cached && Date.now() - cached.at < 60000) return cached.tags;
   const counts = new Map();
-  for (const row of db.prepare('SELECT tags_json FROM books WHERE (in_favorites = 1 OR manual_added = 1) AND owner = ?').all(owner)) {
+  for (const row of db.prepare('SELECT tags_json FROM books WHERE owner = ? AND (in_favorites = 1 OR manual_added = 1)').all(owner)) {
     for (const tag of tagsFromJson(row.tags_json)) {
       if (!tag || !tag.slug) continue;
       const key = tag.type + ':' + tag.slug;
@@ -657,7 +782,9 @@ function allTags(owner) {
       counts.set(key, entry);
     }
   }
-  return Array.from(counts.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  const tags = Array.from(counts.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  tagsCacheByOwner.set(owner, { at: Date.now(), tags });
+  return tags;
 }
 
 function parseNhentaiQuery(raw) {
@@ -679,16 +806,14 @@ function parseNhentaiQuery(raw) {
 async function fetchGalleryForImport(raw, owner) {
   const id = parseNhentaiQuery(raw);
   if (!id || !Number.isSafeInteger(id)) throw jsonError('请输入 nhentai 本子号或链接', 400, 'NH_BAD_QUERY');
-  let detail;
   try {
-    detail = await curlJson('/galleries/' + id, { timeout: 60 }, owner);
+    return await curlJson('/galleries/' + id, { timeout: 60 }, owner);
   } catch (err) {
     if (err && err.code === 'NH_API' && /HTTP 404/.test(String(err.message || ''))) {
       throw jsonError('没有找到这个 nhentai 本子', 404, 'NH_NOT_FOUND');
     }
     throw err;
   }
-  return detail;
 }
 
 async function lookupNhentaiBook(raw, owner) {
@@ -698,7 +823,7 @@ async function lookupNhentaiBook(raw, owner) {
   const row = db.prepare('SELECT in_favorites, manual_added, download_state, page_files_json, favorite_rank FROM books WHERE id = ? AND owner = ?').get(id, owner);
   const inLibrary = !!(row && (row.in_favorites === 1 || row.manual_added === 1));
   return {
-    id: id,
+    id,
     media_id: String(detail.media_id || ''),
     title: title.pretty || title.en || title.ja || String(id),
     title_en: title.en,
@@ -707,7 +832,7 @@ async function lookupNhentaiBook(raw, owner) {
     num_favorites: detail.num_favorites || 0,
     tags: normalizeTags(detail),
     cover_url: coverRemoteUrl(detail.cover || {}),
-    inLibrary: inLibrary,
+    inLibrary,
     readable: !!(row && row.download_state === 'done' && tagsFromJson(row.page_files_json).length > 0),
     download_state: row ? row.download_state : 'none',
     favorite_rank: row ? row.favorite_rank : null,
@@ -717,7 +842,7 @@ async function lookupNhentaiBook(raw, owner) {
 async function importNhentaiBook(raw, owner) {
   const detail = await fetchGalleryForImport(raw, owner);
   const id = Number(detail.id) || parseNhentaiQuery(raw);
-  upsertDetail(detail, { owner: owner, favorite_rank: null });
+  upsertDetail(detail, { owner, favorite_rank: null });
   db.prepare('UPDATE books SET manual_added = 1 WHERE id = ? AND owner = ?').run(id, owner);
   const result = await downloadBook(id, owner);
   const row = db.prepare('SELECT ' + bookCols + ' FROM books WHERE id = ? AND owner = ?').get(id, owner);
@@ -738,48 +863,18 @@ async function downloadBook(id, owner) {
   }
 }
 
-async function readBody(req) {
-  let body = '';
-  for await (const chunk of req) body += chunk;
-  if (!body) return {};
-  try { return JSON.parse(body); } catch (e) { throw jsonError('JSON 格式错误', 400, 'BAD_JSON'); }
-}
-function sendJson(res, status, body) {
-  if (res.headersSent) return;
-  const data = JSON.stringify(body);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(data),
-    'Cache-Control': 'no-store',
-    'Access-Control-Allow-Origin': '*',
-  });
-  res.end(data);
-}
-function sendFile(res, file) {
-  if (!file || !fs.existsSync(file)) throw jsonError('文件不存在', 404, 'FILE_NOT_FOUND');
-  const ext = path.extname(file).toLowerCase();
-  const type = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : ext === '.avif' ? 'image/avif' : 'image/jpeg';
-  res.writeHead(200, {
-    'Content-Type': type,
-    'Content-Length': fs.statSync(file).size,
-    'Cache-Control': 'private, max-age=604800',
-    'Access-Control-Allow-Origin': '*',
-  });
-  fs.createReadStream(file).pipe(res);
-}
-
 async function handle(req, res, url) {
   try {
     const p = url.pathname;
-    const ctx = requestContext(req);
-    if (req.method === 'GET' && p === '/api/books') return sendJson(res, 200, listBooks(url, ctx.owner));
-    if (req.method === 'GET' && p === '/api/books/tags') return sendJson(res, 200, { tags: allTags(ctx.owner) });
+    const ctx = verifyRequestContext(req, proxySecret, { unauthCode: 'BOOK_UNAUTHORIZED', noUserCode: 'BOOK_NO_USER' });
+    if (req.method === 'GET' && p === '/api/books') return sendJson(req, res, 200, listBooks(url, ctx.owner));
+    if (req.method === 'GET' && p === '/api/books/tags') return sendJson(req, res, 200, { tags: allTags(ctx.owner) });
     if (req.method === 'GET' && p === '/api/books/sync/status') {
-      return sendJson(res, 200, syncJobFor(ctx.owner));
+      return sendJson(req, res, 200, syncJobFor(ctx.owner));
     }
     if (req.method === 'POST' && p === '/api/books/sync') {
       if (syncRunningOwners.has(ctx.owner)) throw jsonError('收藏同步正在进行中', 409, 'SYNC_RUNNING');
-      const body = await readBody(req);
+      const body = await readJsonBody(req, 1024 * 1024);
       const download = body.download == null ? setting('autoDownload', ctx.owner) !== 'false' : !!body.download;
       const job = { state: 'running', total: 0, processed: 0, downloaded: 0, failed: 0, current: '', message: '读取收藏夹…', error: '', lastError: '', downloadSpeed: 0, downloadBytes: 0, startedAt: Date.now(), finishedAt: 0 };
       syncJobs.set(ctx.owner, job);
@@ -792,79 +887,80 @@ async function handle(req, res, url) {
         job.finishedAt = Date.now();
         syncRunningOwners.delete(ctx.owner);
       });
-      return sendJson(res, 202, { ok: true, job: job });
+      return sendJson(req, res, 202, { ok: true, job });
     }
     if (req.method === 'POST' && p === '/api/books/sync/cancel') {
       syncCancelledOwners.add(ctx.owner);
-      return sendJson(res, 200, { ok: true, job: syncJobFor(ctx.owner) });
+      return sendJson(req, res, 200, { ok: true, job: syncJobFor(ctx.owner) });
     }
     if (req.method === 'GET' && p === '/api/books/settings') {
-      return sendJson(res, 200, {
-        bookRoot: bookRoot(),
-        coverRoot: setting('coverRoot') || defaults.coverRoot,
-        proxy: setting('proxy'),
+      return sendJson(req, res, 200, {
+        bookRoot: FIXED_BOOK_ROOT,
+        coverRoot: FIXED_COVER_ROOT,
+        proxy: ctx.admin ? getProxy() : '',
         autoDownload: setting('autoDownload', ctx.owner) !== 'false',
         hasApiKey: !!setting('apiKey', ctx.owner),
         hasUserToken: !!setting('userToken', ctx.owner),
-        nhentaiBase: apiBase(),
+        nhentaiBase: FIXED_NHENTAI_BASE,
       });
     }
     if (req.method === 'POST' && p === '/api/books/settings') {
-      const body = await readBody(req);
-      if (ctx.admin) {
-        for (const key of ['proxy', 'bookRoot', 'coverRoot', 'nhentaiBase']) {
-          if (Object.prototype.hasOwnProperty.call(body, key)) setGlobalSetting(key, body[key] == null ? '' : String(body[key]).trim());
-        }
+      const body = await readJsonBody(req, 256 * 1024);
+      // Security: filesystem roots (bookRoot/coverRoot) and upstream domain (nhentaiBase)
+      // are read-only host config values; only proxy URL is editable by admin.
+      if (ctx.admin && Object.prototype.hasOwnProperty.call(body, 'proxy')) {
+        setGlobalProxy(body.proxy);
       }
       if (body.apiKey != null && String(body.apiKey).trim()) setSetting('apiKey', String(body.apiKey).trim(), ctx.owner);
       if (body.userToken != null && String(body.userToken).trim()) setSetting('userToken', String(body.userToken).trim(), ctx.owner);
       if (body.clearApiKey) setSetting('apiKey', '', ctx.owner);
       if (body.clearUserToken) setSetting('userToken', '', ctx.owner);
       if (Object.prototype.hasOwnProperty.call(body, 'autoDownload')) setSetting('autoDownload', body.autoDownload ? 'true' : 'false', ctx.owner);
-      return sendJson(res, 200, { ok: true });
+      return sendJson(req, res, 200, { ok: true });
     }
     if (req.method === 'POST' && p === '/api/books/lookup') {
-      const body = await readBody(req);
-      return sendJson(res, 200, await lookupNhentaiBook(body.query, ctx.owner));
+      const body = await readJsonBody(req, 256 * 1024);
+      return sendJson(req, res, 200, await lookupNhentaiBook(body.query, ctx.owner));
     }
     if (req.method === 'POST' && p === '/api/books/import') {
-      const body = await readBody(req);
-      return sendJson(res, 200, await importNhentaiBook(body.id, ctx.owner));
+      const body = await readJsonBody(req, 256 * 1024);
+      return sendJson(req, res, 200, await importNhentaiBook(body.id, ctx.owner));
     }
     let m = p.match(/^\/api\/books\/(\d+)$/);
     if (req.method === 'GET' && m) {
       const row = db.prepare('SELECT ' + bookCols + ' FROM books WHERE id = ? AND owner = ?').get(Number(m[1]), ctx.owner);
       if (!row) throw jsonError('本子不存在', 404, 'BOOK_NOT_FOUND');
-      return sendJson(res, 200, publicBook(row));
+      return sendJson(req, res, 200, publicBook(row));
     }
     m = p.match(/^\/api\/books\/(\d+)\/cover$/);
-    if (req.method === 'GET' && m) {
+    if ((req.method === 'GET' || req.method === 'HEAD') && m) {
       const owned = db.prepare('SELECT id FROM books WHERE id = ? AND owner = ?').get(Number(m[1]), ctx.owner);
       if (!owned) throw jsonError('本子不存在', 404, 'BOOK_NOT_FOUND');
+      const dirs = mediaDirs();
       const file = await ensureCover(Number(m[1]), ctx.owner);
-      return sendFile(res, file);
+      return safeSendFile(req, res, file, [dirs.cover]);
     }
     m = p.match(/^\/api\/books\/(\d+)\/page\/(\d+)$/);
-    if (req.method === 'GET' && m) {
+    if ((req.method === 'GET' || req.method === 'HEAD') && m) {
       const row = db.prepare('SELECT extract_dir, page_files_json FROM books WHERE id = ? AND owner = ?').get(Number(m[1]), ctx.owner);
-      if (!row) throw jsonError('本子不存在', 404, 'BOOK_NOT_FOUND');
+      if (!row || !row.extract_dir) throw jsonError('本子不存在或尚未解压', 404, 'BOOK_NOT_FOUND');
       const pages = tagsFromJson(row.page_files_json);
       const index = Number(m[2]) - 1;
       if (index < 0 || index >= pages.length) throw jsonError('页码不存在', 404, 'PAGE_NOT_FOUND');
+      const dirs = mediaDirs();
       const file = path.resolve(row.extract_dir, pages[index]);
-      if (!file.startsWith(path.resolve(row.extract_dir) + path.sep)) throw jsonError('非法路径', 400, 'BAD_PATH');
-      return sendFile(res, file);
+      return safeSendFile(req, res, file, [row.extract_dir, dirs.extract]);
     }
     m = p.match(/^\/api\/books\/(\d+)\/download$/);
     if (req.method === 'POST' && m) {
       const owned = db.prepare('SELECT id FROM books WHERE id = ? AND owner = ?').get(Number(m[1]), ctx.owner);
       if (!owned) throw jsonError('本子不存在', 404, 'BOOK_NOT_FOUND');
       const result = await downloadBook(Number(m[1]), ctx.owner);
-      return sendJson(res, 200, result);
+      return sendJson(req, res, 200, result);
     }
-    return sendJson(res, 404, { error: 'Not found' });
+    return sendJson(req, res, 404, { error: 'Not found' });
   } catch (err) {
-    return sendJson(res, err.status || 500, { error: err.message || '服务器错误', code: err.code || 'BOOK_ERROR' });
+    return sendJson(req, res, err.status || 500, { error: err.message || '服务器错误', code: err.code || 'BOOK_ERROR' });
   }
 }
 
