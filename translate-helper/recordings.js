@@ -10,18 +10,31 @@ const crypto = require('crypto');
 const { pipeline } = require('stream');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
-const { verifyRequestContext, sendJson, safeSendFile } = require('./http-common');
+const { verifyRequestContext, sendJson, safeSendFile, httpError } = require('./http-common');
 
 const execFileAsync = promisify(execFile);
 const BASE = __dirname;
 const appConfig = JSON.parse(fs.readFileSync(path.join(BASE, 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
 const dataDir = path.dirname(appConfig.dbPath || path.join(BASE, 'kikoeru.sqlite'));
 const coverRoot = appConfig.recordingCoverRoot || path.join(dataDir, 'recordings-covers');
+const audioCacheRoot = appConfig.recordingAudioCacheRoot || path.join(BASE, '..', 'books', 'temp', 'recordings-audio-cache');
+const AUDIO_CACHE_MAX_BYTES = Number(appConfig.recordingAudioCacheMaxBytes) || (3 * 1024 * 1024 * 1024);
+const AUDIO_CACHE_MAX_FILES = Number(appConfig.recordingAudioCacheMaxFiles) || 40;
+const AUDIO_EXTRACT_CONCURRENCY = 2;
+const M4A_COPY_CODECS = new Set(['aac', 'mp3', 'alac']);
 const proxySecret = String(appConfig.helperProxySecret || '');
 
 const VIDEO_EXTS = ['mp4', 'mkv', 'webm', 'mov', 'm4v'];
 const AUDIO_EXTS = ['m4a', 'mp3', 'aac', 'wav', 'flac', 'ogg', 'opus', 'wma'];
 const MEDIA_EXTS = new Set(VIDEO_EXTS.concat(AUDIO_EXTS));
+const IGNORED_TEMP_RE = /(?:\.(?:tmp|temp|merging)\.[^.]+$|\.(?:tmp|temp|part|ytdl|download)$|\.part-frag\d+|\.f\d{2,4}\.[^.]+$)/i;
+const SAFE_STEM_TRUNC_RE = /_[0-9a-f]{6}$/;
+
+function isIgnoredTempFile(fileName) {
+  const name = String(fileName || '');
+  if (!name || name.startsWith('.') || name.startsWith('~')) return true;
+  return IGNORED_TEMP_RE.test(name);
+}
 const MIME = {
   mp4: 'video/mp4', mkv: 'video/x-matroska', webm: 'video/webm', mov: 'video/quicktime', m4v: 'video/mp4',
   m4a: 'audio/mp4', mp3: 'audio/mpeg', aac: 'audio/aac', wav: 'audio/wav', flac: 'audio/flac',
@@ -37,6 +50,11 @@ const failedThumbs = new Map();
 let thumbActive = 0;
 const thumbQueue = [];
 const THUMB_CONCURRENCY = 2;
+
+const audioExtractPromises = new Map();
+let audioExtractActive = 0;
+const audioExtractQueue = [];
+let audioPruneTimer = 0;
 
 function normalizeTitle(text) {
   return String(text || '').replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
@@ -101,12 +119,18 @@ function getRoots() {
   }).filter(function(root) { return root && root.path && fs.existsSync(root.path); });
 }
 
+const STREAMER_ALIAS_ENTRIES = Object.entries(STREAMER_ALIASES).sort((a, b) => b[0].length - a[0].length);
+
 function canonicalStreamerName(raw) {
   const s = normalizeTitle(raw);
   if (!s || s === '.') return '';
   const lower = s.toLowerCase();
   if (lower === 'manual') return '';
-  return STREAMER_ALIASES[lower] || s;
+  if (STREAMER_ALIASES[lower]) return STREAMER_ALIASES[lower];
+  for (let i = 0; i < STREAMER_ALIAS_ENTRIES.length; i++) {
+    if (lower.indexOf(STREAMER_ALIAS_ENTRIES[i][0]) >= 0) return STREAMER_ALIAS_ENTRIES[i][1];
+  }
+  return s;
 }
 
 function classifyDiet(root, relFolder, title) {
@@ -159,6 +183,7 @@ async function buildIndexAsync(force) {
             continue;
           }
           if (!ent.isFile()) continue;
+          if (isIgnoredTempFile(ent.name)) continue;
           const ext = extOf(ent.name);
           if (!MEDIA_EXTS.has(ext)) continue;
           const base = ent.name.slice(0, -(ext.length + 1));
@@ -171,7 +196,13 @@ async function buildIndexAsync(force) {
             ? (canonicalStreamerName(topSub) || root.name)
             : (canonicalStreamerName(root.name) || root.name);
           const canonicalKey = sourceName + '\u0000' + normalized;
-          if (root.dedupe && seenCanonical.has(canonicalKey)) continue;
+          const truncPrefixKey = (normalized.length > 115)
+            ? ('p:' + sourceName + '\u0000' + normalized.slice(0, 120).trim())
+            : '';
+          const archivedPrefixKey = (normalized.length > 110 && SAFE_STEM_TRUNC_RE.test(normalized))
+            ? ('p:' + sourceName + '\u0000' + normalized.slice(0, -7).trim())
+            : '';
+          if (root.dedupe && (seenCanonical.has(canonicalKey) || (truncPrefixKey && seenCanonical.has(truncPrefixKey)))) continue;
           const diet = classifyDiet(root, relFolder, cleanTitle);
           const baseKey = rootIndex + '\u0000' + normalized;
           const existingBase = groups.get(baseKey);
@@ -201,7 +232,11 @@ async function buildIndexAsync(force) {
             kind: VIDEO_EXTS.indexOf(ext) >= 0 ? 'video' : 'audio',
             folder: relFolder,
           });
-          if (!root.dedupe) seenCanonical.add(canonicalKey);
+          if (!root.dedupe) {
+            seenCanonical.add(canonicalKey);
+            if (archivedPrefixKey) seenCanonical.add(archivedPrefixKey);
+            if (truncPrefixKey) seenCanonical.add(truncPrefixKey);
+          }
         }
       };
       await walk(root.path);
@@ -517,6 +552,152 @@ async function ensureThumb(item) {
   return promise;
 }
 
+function runWithAudioSlot(fn) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      audioExtractActive++;
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => {
+        audioExtractActive = Math.max(0, audioExtractActive - 1);
+        if (audioExtractQueue.length) audioExtractQueue.shift()();
+      });
+    };
+    if (audioExtractActive < AUDIO_EXTRACT_CONCURRENCY) run();
+    else audioExtractQueue.push(run);
+  });
+}
+
+async function pruneAudioCache() {
+  let entries;
+  try { entries = await fsp.readdir(audioCacheRoot, { withFileTypes: true }); } catch (e) { return; }
+  const now = Date.now();
+  const files = [];
+  for (const ent of entries) {
+    if (!ent.isFile()) continue;
+    const full = path.join(audioCacheRoot, ent.name);
+    let st;
+    try { st = await fsp.stat(full); } catch (e) { continue; }
+    if (ent.name.includes('.tmp.')) {
+      if (now - st.mtimeMs > 30 * 60 * 1000) {
+        await fsp.rm(full, { force: true }).catch(() => {});
+      }
+      continue;
+    }
+    if (!ent.name.endsWith('.m4a')) continue;
+    files.push({ full, size: st.size, mtimeMs: st.mtimeMs });
+  }
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let totalBytes = 0;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    const overCount = i >= AUDIO_CACHE_MAX_FILES;
+    const overSize = totalBytes + f.size > AUDIO_CACHE_MAX_BYTES && i > 0;
+    if (overCount || overSize) {
+      await fsp.rm(f.full, { force: true }).catch(() => {});
+    } else {
+      totalBytes += f.size;
+    }
+  }
+}
+
+function pruneAudioCacheSoon() {
+  if (audioPruneTimer) return;
+  audioPruneTimer = setTimeout(function() {
+    audioPruneTimer = 0;
+    pruneAudioCache().catch(err => console.warn('[recordings] audio cache prune failed:', err.message));
+  }, 5000);
+  if (audioPruneTimer.unref) audioPruneTimer.unref();
+}
+
+async function probeAudioCodec(file) {
+  try {
+    const result = await execFileAsync(ffprobePath(), [
+      '-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name', '-of', 'default=nw=1:nk=1', file,
+    ], { windowsHide: true, timeout: 10000, maxBuffer: 1024 * 1024 });
+    return String(result.stdout || '').trim().toLowerCase();
+  } catch (e) {
+    return '';
+  }
+}
+
+async function ensureAudioTrack(item, filePath, srcStat) {
+  const sigHash = crypto.createHash('sha1')
+    .update(filePath + '|' + srcStat.size + '|' + Math.round(Number(srcStat.mtimeMs) || 0))
+    .digest('hex')
+    .slice(0, 12);
+  const cacheName = item.id + '-' + sigHash + '.m4a';
+  const target = path.join(audioCacheRoot, cacheName);
+
+  try {
+    const st = await fsp.stat(target);
+    if (st.size > 0) {
+      const now = new Date();
+      fsp.utimes(target, now, now).catch(() => {});
+      return target;
+    }
+  } catch (e) {}
+
+  if (audioExtractPromises.has(cacheName)) return audioExtractPromises.get(cacheName);
+
+  const promise = runWithAudioSlot(async function() {
+    try {
+      const st = await fsp.stat(target);
+      if (st.size > 0) return target;
+    } catch (e) {}
+
+    const codec = await probeAudioCodec(filePath);
+    if (!codec) {
+      throw httpError(404, 'NO_AUDIO_STREAM', '该录播视频没有音轨');
+    }
+
+    await fsp.mkdir(audioCacheRoot, { recursive: true });
+    const tmp = path.join(audioCacheRoot, cacheName + '.' + process.pid + '.' + Date.now() + '.tmp.m4a');
+    const baseArgs = ['-hide_banner', '-loglevel', 'error', '-y', '-i', filePath, '-map', '0:a:0', '-vn', '-sn', '-dn'];
+
+    const attempts = [];
+    if (M4A_COPY_CODECS.has(codec)) {
+      attempts.push({
+        args: baseArgs.concat(['-c:a', 'copy', '-movflags', '+faststart', tmp]),
+        timeout: 180000,
+      });
+    }
+    attempts.push({
+      args: baseArgs.concat(['-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tmp]),
+      timeout: 300000,
+    });
+
+    let lastErr = null;
+    for (const attempt of attempts) {
+      try {
+        await execFileAsync(ffmpegPath(), attempt.args, {
+          windowsHide: true, timeout: attempt.timeout, maxBuffer: 4 * 1024 * 1024,
+        });
+        const st = await fsp.stat(tmp).catch(() => null);
+        if (st && st.size > 0) {
+          try {
+            await fsp.rename(tmp, target);
+          } catch (renameErr) {
+            const existing = await fsp.stat(target).catch(() => null);
+            await fsp.rm(tmp, { force: true }).catch(() => {});
+            if (existing && existing.size > 0) return target;
+            throw renameErr;
+          }
+          pruneAudioCacheSoon();
+          return target;
+        }
+      } catch (e) {
+        lastErr = e;
+        await fsp.rm(tmp, { force: true }).catch(() => {});
+      }
+    }
+    throw httpError(500, 'AUDIO_EXTRACT_FAILED', '提取音轨失败：' + ((lastErr && lastErr.message) || 'ffmpeg 错误'));
+  }).finally(function() {
+    audioExtractPromises.delete(cacheName);
+  });
+
+  audioExtractPromises.set(cacheName, promise);
+  return promise;
+}
+
 function parseRange(header, size) {
   if (!header) return null;
   const raw = String(header).trim();
@@ -596,9 +777,10 @@ async function handle(req, res, url) {
       const item = idx.byId.get(String(url.searchParams.get('id') || ''));
       if (!item) return sendJson(req, res, 404, { error: '录播不存在' });
       const ext = String(url.searchParams.get('ext') || item.primaryExt).toLowerCase();
+      const audioOnly = url.searchParams.get('audio') === '1';
       const variant = item.variants.find(function(v) { return v.ext === ext; });
       if (!variant || !variant.path) return sendJson(req, res, 404, { error: '没有这个格式的录播文件' });
-      const filePath = variant.path;
+      let filePath = variant.path;
       let stat;
       try {
         stat = await fsp.stat(filePath);
@@ -607,8 +789,15 @@ async function handle(req, res, url) {
         ensureIndexReady(true).catch(() => {});
         return sendJson(req, res, 404, { error: '录播文件不存在' });
       }
+      let contentType = MIME[ext] || 'application/octet-stream';
+      let servedAudioTrack = false;
+      if (audioOnly && variant.kind === 'video') {
+        filePath = await ensureAudioTrack(item, filePath, stat);
+        stat = await fsp.stat(filePath);
+        contentType = 'audio/mp4';
+        servedAudioTrack = true;
+      }
       const size = stat.size;
-      const contentType = MIME[ext] || 'application/octet-stream';
       const lastModified = stat.mtime.toUTCString();
 
       // Safe empty-file handling: never call fs.createReadStream with end = -1
@@ -641,6 +830,7 @@ async function handle(req, res, url) {
         'Last-Modified': lastModified,
         'Cache-Control': 'private, max-age=3600',
       };
+      if (servedAudioTrack) headers['X-Recording-Audio-Only'] = '1';
       if (range) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + size;
       res.writeHead(range ? 206 : 200, headers);
       if (req.method === 'HEAD') return res.end();

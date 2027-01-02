@@ -187,7 +187,8 @@ const Player = (() => {
       workId: track.workId,
       workTitle: track.workTitle,
       coverUrl: track.coverUrl,
-      lyricHash: track.lyricHash
+      lyricHash: track.lyricHash,
+      lyricHashes: Array.isArray(track.lyricHashes) ? track.lyricHashes.slice(0, 4) : undefined
     };
   }
 

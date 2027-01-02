@@ -109,12 +109,13 @@ Kikoeru 本身也把 AI 歌词等派生数据放在 sqlite（lyricFolderDir）�
 
 行为
 ----
-- 递归检查当前目录；已有 .srt/.lrc/.vtt/.ass/.ssa 时直接报错，不启动翻译。
+- 递归检查当前目录；已有完整字幕（.srt/.lrc/.vtt/.ass/.ssa）时直接提示无需翻译，不覆盖。
 - 没有字幕且有音频时，启动 GPU 翻译模式。
-- 字幕翻译任务串行执行；已有任务时再点“翻译本目录”会加入队列。
-- 不同浏览器会话共享一条 FIFO 队列；状态只返回自己的任务，取消只作用于自己的任务。
+- 字幕翻译任务串行执行；已有任务（或检测到本机有其他外部 Faster-Whisper 进程运行中）时再点“翻译本目录”会自动加入队列等待，不再误报 409 BUSY。
+- 不同浏览器会话共享一条 FIFO 队列；状态默认返回当前会话自己的任务与队列位置，取消只作用于自己的任务。
 - 翻译进程通过隐藏的 PowerShell/cmd 控制台运行，不会弹出 cmd 窗口。
-- 进度来自 Faster-Whisper 的 latest.log：当前文件、已转录到的时间点、已探到的音频总时长。
+- 进度来自 Faster-Whisper v1.10 的 latest.log（兼容当前文件、智能 VAD 分段、时间戳进度与写入阶段）；自动识别日志清空与外部进程覆写串台，并结合目录内已生成的字幕文件做周期性磁盘进度兜底。
+- 运行中任务会持久化到本地 .active-translate-job.json（不入库）；helper 意外重启后若对应翻译子进程仍在运行，会自动重新接管并恢复前端进度显示。
 - 预估剩余时间会随进度更新；开始阶段显示“预计剩余计算中…”。
 - 翻译完成后，详情页会自动重新加载并关联新字幕。
 
@@ -167,6 +168,11 @@ POST /api/admin/user-storage/refresh
 - 只读读取数据库，异步增量扫描音声、本子、TG 本子与录播磁盘占用；
 - 缓存写入 ./sqlite/storage-cache.sqlite3，启动后自动预热；
 - books / tg_books 按 owner 统计，共享音声库与录播目录归属主管理员。
+
+录播纯音轨按需提取与扫描优化（recordings.js）
+---------------------------------------------
+- GET /api/recordings/media?id=...&ext=...&audio=1：当视频录播无独立音频版本时，按需通过 ffmpeg 提取 .m4a 纯音轨（AAC/MP3/ALAC 无损流复制，其余转 AAC 192k + faststart）并缓存到本地 LRU 缓存目录（默认上限 3GB / 40 个文件，可通过 recordingAudioCacheRoot / recordingAudioCacheMaxBytes / recordingAudioCacheMaxFiles 配置）；
+- 扫描自动忽略 .tmp/.part/.ytdl/.f*.ext/.merging.* 等下载或合并中的临时文件，支持 recordingAliases 最长前缀子串匹配与长文件名安全截断去重。
 
 凭据静态加密与多线路自动无感切换
 --------------------------------

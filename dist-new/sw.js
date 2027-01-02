@@ -1,18 +1,18 @@
 // Kikoeru App Shell Service Worker (HTTPS / localhost)
 // Caches the frontend shell & static assets so the app boots immediately even during
 // network transitions and runs automatic endpoint probing/failover cleanly.
-var CACHE_VERSION = 'kikoeru-shell-v260';
+var CACHE_VERSION = 'kikoeru-shell-v263';
 var SHELL_ASSETS = [
   '/',
   '/index.html',
-  '/css/app.css?v=260',
-  '/js/net-switch.js?v=260',
-  '/js/status.js?v=260',
-  '/js/socket.io.min.js?v=260',
-  '/js/api.js?v=260',
-  '/js/player.js?v=260',
-  '/js/app.js?v=260',
-  '/statics/fonts/material-symbols-rounded.woff2?v=260',
+  '/css/app.css?v=263',
+  '/js/net-switch.js?v=263',
+  '/js/status.js?v=263',
+  '/js/socket.io.min.js?v=263',
+  '/js/api.js?v=263',
+  '/js/player.js?v=263',
+  '/js/app.js?v=263',
+  '/statics/fonts/material-symbols-rounded.woff2?v=263',
   '/statics/app-logo-128x128.png'
 ];
 

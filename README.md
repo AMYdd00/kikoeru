@@ -5,7 +5,7 @@
 > 所有翻译都在你自己的电脑上完成，不上传音声、字幕或文本到在线翻译服务。
 
 - 仓库：<https://github.com/AMYdd00/kikoeru>
-- 前端静态资源版本：`v260`（发布时同步更新 `dist/app-version.json` 与 `dist-new/app-version.json` 的 `version`；需要提前显示更新中时把 `updating.json` 的 `updating` 设为 `true`，完成后设回 `false`）
+- 前端静态资源版本：`v263`（发布时同步更新 `dist/app-version.json` 与 `dist-new/app-version.json` 的 `version`；需要提前显示更新中时把 `updating.json` 的 `updating` 设为 `true`，完成后设回 `false`）
 - 许可证：GPL-3.0
 
 ---
@@ -358,7 +358,7 @@ Copy-Item config.example.json config.json
 | `bookRoot` | nhentai 本子仓库目录（下载的 zip / 解压页保存位置） |
 | `coverRoot` | 本子封面目录 |
 | `recordingRoots` | 录播根目录数组，可写字符串路径，或 `{ "name": "显示名称", "path": "目录" }`；支持可选分类/别名/去重配置（`recordingAliases` 等） |
-| `recordingCoverRoot` | 录播视频缩略图缓存目录（可选，默认在 sqlite 目录下的 `recordings-covers`） |
+| `recordingCoverRoot` | 录播视频缩略图缓存目录（可选，默认在 sqlite 目录下的 `recordings-covers`）；另可选 `recordingAudioCacheRoot` / `recordingAudioCacheMaxBytes` / `recordingAudioCacheMaxFiles` 控制视频「仅播放音频」提取缓存 |
 | `lanOrigin` / `wanOrigin` / `lanHttpsOrigin` | 可选，默认留空；配置后支持全自动识别家庭网络切换内网直连、出门请求/流媒体超时秒切公网及 iOS 桌面 WebApp 无刷新热切换 |
 
 > `dbPath` 和 `zhCachePath` 必须是 Windows 宿主机路径，不是 Docker 容器内路径。
@@ -644,7 +644,9 @@ helper 会：
 - 已有完整字幕时直接提示，不覆盖；
 - 只对缺少字幕的目录启动 Faster-Whisper；
 - 一次只跑一个 Whisper 任务；
-- 后续点击加入队列，串行执行；
+- 后续点击加入队列，串行执行；若检测到本机已有其他外部 Faster-Whisper 进程在运行，同样自动排队等待，不会直接报错；
+- 完整解析 Faster-Whisper v1.10 日志（含智能 VAD 分段与写入阶段），并隔离外部进程覆写日志，支持按磁盘产物兜底估算进度；
+- 运行中任务会持久化到本地 `.active-translate-job.json`，helper 重启后可自动重新接管仍在运行的翻译子进程并恢复进度；
 - 每个浏览器会话只看到自己的任务进度；
 - 取消只作用于自己的任务。
 
@@ -913,6 +915,12 @@ https://t.me/c/<内部频道ID>/<消息ID>
   - **账号密码长度规则统一**：注册与后台新增用户统一为用户名 `2~32` 位、密码 `3~64` 位，登录兼容已有短用户名账号，完整透传 `422` 校验提示；
   - **辅助服务隔离与凭据静态加密**：`server.js`（`28900`）、`books-service.js`（`28902`）、`zh-service.js`（`28904`）彻底解耦为独立进程（新增 `http-common.js` 与 `zh.js`），全部仅绑定 `127.0.0.1` 并强制校验 `x-kikoeru-proxy-secret`；`watchdog.js` 增加 `translate-helper/logs/` 5MB 日志自动轮转；SQLite 中保存的 nhentai API Key/Token、Telegram Session/API Hash、`asmr.one` Token 基于本机 `.credentials.key` 自动进行 AES-256-GCM 静态加密；
   - **数据库与前端稳定性修复**：自动迁移 `tg_books` 多用户 `UNIQUE(owner, source_url)` 与 `tg_link_tags` 账号隔离主键，补齐复合索引与 `PRAGMA busy_timeout = 5000`；修复封面 `type` 参数路径限制、SSRF 协议限制、压缩包软链接清理、前端 DOM XSS 转义、播放列表跨曲目同名字幕错配、「关闭字幕」设置生效以及本子详情百页预览懒加载。
+- **录播纯音轨提取、翻译进度修复、全作品字幕匹配与底部 Dock 滑动手势（`v261`–`v263`）**：
+  - **录播纯音轨按需提取与全屏播放器模式**：在录播视频选择「仅播放音频」且无现成音频版本时，服务端通过 `ffmpeg` 按需提取 `.m4a` 纯音轨（AAC/MP3/ALAC 无损流复制，其余转 AAC 192k + `+faststart`）并进行 LRU 缓存（默认上限 3GB / 40 个文件），大幅降低移动网络流量消耗；支持录播全屏播放器模式（`recording-mode`）与拖动定位；录播索引自动忽略 `.tmp`/`.part`/`.ytdl`/`.f*.ext`/`.merging.*` 等下载合并临时文件，并支持来源别名子串匹配与长文件名安全截断去重；
+  - **字幕翻译进度可靠性与队列体验修复**：完整适配 Faster-Whisper v1.10 输出格式（含 `Smart VAD` 分段与写入阶段），修复 `latest.log` 清空竞态和外部进程覆写同一日志导致的串台（结合磁盘已生成字幕文件兜底估算进度）；新增 `.active-translate-job.json` 状态持久化，helper 重启后自动重连仍在运行的子进程；本机存在其他外部 Whisper 进程时自动入队等待而非误报 `409 BUSY`；修复同作品重复提交/已完成任务误判为排队中、队列项进度展示以及切换线路后的轮询自动重试；
+  - **全作品字幕匹配与多编码/多格式解析**：新增前端文本编码自动检测（BOM → 严格 UTF-8 → HTTP charset → GB18030 / Shift_JIS / Big5 启发式评分），解决 GBK 等非 UTF-8 字幕乱码；新增作品级跨目录字幕解析器（同目录 → 字幕子目录 → 兄弟目录，兼容 NFKC、SE 变体词与汉化字幕包安全音轨号兜底）、多候选字幕回退加载与会话恢复懒加载，并增强对带编号 LRC、空白结束标记、3 位分钟时间戳、无小时 VTT 与 ASS 字幕的解析；
+  - **弹窗与浮层动画升级**：为确认对话框、Toast（修复并保留液态玻璃样式）、排序浮层、翻译进度面板/气泡（含拖拽贴边 FLIP 弹性吸附）、侧边菜单与网速徽标加入统一弹簧进出场过渡动画，对话框支持按 `Escape` 键关闭；
+  - **Apple Music 风格底部 Dock 滑动切页手势**：有 mini 播放器且底部 Dock 折叠为左侧圆球时，按住左侧圆球直接向右滑动即可展开导航栏并丝滑滑动选择任意页面，松手自动跳转并复原；展开状态下同样支持在底部 Dock 上横向拖拽液态玻璃胶囊选页，带速度拉伸、边缘橡皮筋回弹、悬停放大、竖向滑离取消与微震动反馈。
 
 ---
 
@@ -923,7 +931,8 @@ https://t.me/c/<内部频道ID>/<消息ID>
 - 录播目录按日期倒序显示，可按来源筛选和搜索标题；视频缩略图由 ffmpeg 从视频中截取并缓存到 `recordingCoverRoot`，音频或取帧失败时显示占位图；
 - 录播列表采用与音声、本子一致的多列瀑布流布局（按最短列排布，不强制同排卡片等高，实时响应列数滑块与窗口宽度变化）；封面显示「无音频」提示、素/荤分类角标与总时长，正文显示清洗日期前缀后的标题以及来源与日期；时长/音轨/视频编码由后台异步 ffprobe 探测并缓存到 Kikoeru 数据目录的 `recordings-meta-cache.json`，首次加载后自动刷新补齐；
 - 播放页使用浏览器原生视频/音频播放器，支持拖动进度（管理员通过同源代理流式播放，支持 Range 请求）；文件缺失或损坏时会提示无法播放；
-- 视频播放页提供「仅播放音频」按钮：切换到 `<audio>` 播放（优先使用同名 M4A 等音频版本，没有音频版本时直接从 MP4 播放音轨），用于手机锁屏后继续播放；切换时保留当前播放时间和播放/暂停状态，音频模式中也可点「显示视频」切回；
+- 视频播放页提供「仅播放音频」按钮：切换到 `<audio>` 播放（优先使用同名 M4A 等音频版本；没有音频版本时由服务端经 `?audio=1` 按需提取纯音轨 `.m4a` 并做本地 LRU 缓存，AAC/MP3/ALAC 无损流复制，无需每次传输整条视频流），用于手机锁屏后继续播放与节省流量；切换时保留当前播放时间和播放/暂停状态，音频模式中也可点「显示视频」切回；
+- 录播扫描自动忽略 `.tmp` / `.part` / `.ytdl` / `.f*.ext` / `.merging.*` 等下载或合并中的临时文件，并支持来源别名最长前缀子串匹配与长文件名安全截断去重；
 - 视频播放/切音频/切换格式/返回录播时都会保留当前播放时间和播放状态；播放器显示「正在加载」「缓冲中」「网络较慢」等状态，不再无提示卡住；
 - 录播视频/音频直接通过 `/api/recordings/media` 流式读取原文件（支持 Range），视频解码全部在手机/电脑浏览器本地完成。服务器不进行兼容转码，也不使用服务器 CPU/GPU 播放视频；
 - 浏览器是否支持某种视频编码由手机系统和浏览器决定（浏览器可自行使用硬解或软解）；网页无法强制浏览器切到软件解码。若浏览器无法解码某个 HEVC/AV1 视频，会提示播放失败；可点「仅播放音频」或换支持该编码的浏览器/系统播放器；
@@ -1155,11 +1164,13 @@ sqlite\zh-cache.sqlite3
 ## 15. 开发与检查
 
 ```powershell
+node --check dist/js/api.js
 node --check dist/js/app.js
 node --check dist/js/net-switch.js
 node --check dist/js/player.js
 node --check translate-helper/http-common.js
 node --check translate-helper/server.js
+node --check translate-helper/recordings.js
 node --check translate-helper/zh.js
 node --check translate-helper/zh-service.js
 node --check translate-helper/books-service.js
@@ -1171,7 +1182,7 @@ node --check translate-helper/user-storage.js
 资源版本：
 
 ```text
-dist/index.html 当前 ?v=260
+dist/index.html 当前 ?v=263
 ```
 
 修改前端后同时更新 `?v=` 与 `app-version.json`，避免浏览器继续使用旧缓存。
@@ -1190,7 +1201,7 @@ Invoke-WebRequest http://127.0.0.1:28904/health
 ## 16. 安全与隐私
 
 - 音声、字幕、封面和数据库不要提交到 GitHub；
-- `translate-helper/config.json` 与 `translate-helper/.credentials.key` 不要提交，里面包含本机路径与本地静态加密密钥；
+- `translate-helper/config.json`、`translate-helper/.credentials.key` 与 `translate-helper/.active-translate-job.json` 不要提交，里面包含本机路径、运行态任务记录或本地静态加密密钥；
 - `28900` / `28902` / `28904` 端口默认仅监听 `127.0.0.1`，不要直接暴露到局域网或公网；
 - 本子同步需要 nhentai API Key/Token，Telegram 与 `asmr.one` 仅保存登录态凭据，这些凭据在本机 SQLite 中均已通过 `.credentials.key` 进行 AES-256-GCM 静态加密，不要提交到仓库或发到聊天；
 - 本子下载内容只保存在本机仓库目录；

@@ -1187,6 +1187,8 @@ var allWorks = [];
   var bottomDockPillTimer = 0;
   var bottomDockPillRaf = 0;
   var bottomDockTransitioning = false;
+  var bottomDockScrubbing = false;
+  var cancelBottomDockScrubFn = null;
   function stopBottomDockPillTrack() {
     if (bottomDockPillRaf) { cancelAnimationFrame(bottomDockPillRaf); bottomDockPillRaf = 0; }
   }
@@ -1195,7 +1197,7 @@ var allWorks = [];
     var endAt = Date.now() + (durationMs || 460);
     function step() {
       bottomDockPillRaf = 0;
-      if (bottomDockCompact) return;
+      if (bottomDockCompact || bottomDockScrubbing) return;
       syncBottomTabPill(false);
       if (Date.now() < endAt) bottomDockPillRaf = requestAnimationFrame(step);
     }
@@ -1215,19 +1217,19 @@ var allWorks = [];
     var appEl = document.getElementById('app');
     if (!appEl) return;
     compact = !!compact;
-    if (compact && (miniDragged || miniSeekActive || miniExpandGesture)) return;
+    if (compact && (miniDragged || miniSeekActive || miniExpandGesture || bottomDockScrubbing)) return;
     if (bottomDockCompact === compact) return;
     bottomDockCompact = compact;
     bottomDockTransitioning = true;
     appEl.classList.toggle('bottom-dock-compact', compact);
     if (bottomDockPillTimer) { clearTimeout(bottomDockPillTimer); bottomDockPillTimer = 0; }
     if (!compact) {
-      trackBottomDockPill(480);
+      if (!bottomDockScrubbing) trackBottomDockPill(480);
       bottomDockPillTimer = setTimeout(function() {
         bottomDockPillTimer = 0;
         bottomDockTransitioning = false;
         stopBottomDockPillTrack();
-        syncBottomTabPill(false);
+        if (!bottomDockScrubbing) syncBottomTabPill(false);
         scheduleGlassLensRefresh();
       }, 480);
     } else {
@@ -1493,6 +1495,7 @@ var allWorks = [];
   var bottomTabJellyTimer = 0;
 
   function syncBottomTabPill(animate) {
+    if (bottomDockScrubbing) return;
     var bar = document.getElementById('bottomTabBar');
     var pill = document.getElementById('bottomTabPill');
     if (!bar || !pill || bar.classList.contains('hidden')) return;
@@ -1503,6 +1506,8 @@ var allWorks = [];
     }
     var x = activeBtn.offsetLeft;
     var w = activeBtn.offsetWidth;
+    pill.style.removeProperty('--pill-scale-x');
+    pill.style.removeProperty('--pill-scale-y');
     if (animate && pill.classList.contains('visible')) {
       pill.classList.add('animate');
       pill.style.width = w + 'px';
@@ -1562,12 +1567,311 @@ var allWorks = [];
 
   var BOTTOM_TAB_ORDER = ['books', 'telegram', 'audio', 'collection', 'recordings'];
 
-  // In iOS 26 compact playing mode, tapping the collapsed circular tab bubble expands the full dock.
-  (function bindCompactBottomDockExpand() {
+  // Apple Music (iOS 26 Liquid Glass) Bottom Dock interaction:
+  // 1. In compact playing mode, tapping the left circular tab bubble expands the dock;
+  //    pressing & sliding right seamlessly expands the dock and tracks the Liquid Glass pill
+  //    across every tab so releasing selects any page in one fluid gesture.
+  // 2. In expanded mode, sliding horizontally across the dock also scrubs the Liquid Glass pill
+  //    across tabs and releases directly onto the target page.
+  (function bindBottomDockGestures() {
     var bar = document.getElementById('bottomTabBar');
     if (!bar || bar.dataset.compactExpandBound) return;
     bar.dataset.compactExpandBound = '1';
+
+    var scrubState = null;
+    var scrubRaf = 0;
+    var pendingMoveX = 0;
+    var pendingMoveY = 0;
+    var suppressNextBarClick = false;
+    var suppressClickTimer = 0;
+
+    function getVisibleTabs() {
+      var all = bar.querySelectorAll('.bottom-tab');
+      var out = [];
+      for (var i = 0; i < all.length; i++) {
+        var el = all[i];
+        if (el.style.display === 'none') continue;
+        if (window.getComputedStyle && getComputedStyle(el).display === 'none') continue;
+        out.push(el);
+      }
+      return out;
+    }
+
+    function computeFullDockGeometry(fromCompactWithMini) {
+      var barRect = bar.getBoundingClientRect();
+      var fullLeft = barRect.left;
+      var fullWidth = barRect.width;
+      if (fromCompactWithMini) {
+        var mini = document.getElementById('miniPlayer');
+        var miniRect = (mini && !mini.classList.contains('hidden')) ? mini.getBoundingClientRect() : null;
+        if (miniRect && miniRect.right > barRect.left + barRect.width + 20) {
+          fullWidth = miniRect.right - barRect.left;
+        } else {
+          var vw = window.innerWidth || 390;
+          fullWidth = vw <= 480 ? Math.max(240, vw - 20) : Math.min(560, Math.max(260, vw - 28));
+        }
+      }
+      return { left: fullLeft, top: barRect.top, width: fullWidth, height: barRect.height };
+    }
+
+    function clearTabHoverClasses() {
+      var tabs = bar.querySelectorAll('.bottom-tab.scrub-hover');
+      for (var i = 0; i < tabs.length; i++) tabs[i].classList.remove('scrub-hover');
+    }
+
+    function rubberBand(overshoot, limit) {
+      if (!overshoot) return 0;
+      var sign = overshoot < 0 ? -1 : 1;
+      var abs = Math.abs(overshoot);
+      var cap = limit || 16;
+      return sign * (cap * (1 - Math.exp(-abs / (cap * 2.2))));
+    }
+
+    function renderScrubFrame(clientX, clientY) {
+      var st = scrubState;
+      if (!st || !st.active) return;
+      var pill = document.getElementById('bottomTabPill');
+      if (!pill || !st.tabs.length) return;
+
+      var cancelled = clientY < st.geom.top - 96;
+      st.cancelled = cancelled;
+      bar.classList.toggle('dock-scrub-cancelled', cancelled);
+
+      var pad = st.pad;
+      var innerW = Math.max(1, st.geom.width - pad * 2);
+      var count = st.tabs.length;
+      var slotW = innerW / count;
+      var relX = clientX - (st.geom.left + pad);
+
+      var idx = Math.floor(relX / slotW);
+      if (idx < 0) idx = 0;
+      if (idx >= count) idx = count - 1;
+
+      if (cancelled) {
+        clearTabHoverClasses();
+        st.hoveredIndex = -1;
+        var origIdx = st.startIndex >= 0 ? st.startIndex : 0;
+        var origX = pad + origIdx * slotW;
+        pill.style.width = slotW.toFixed(1) + 'px';
+        pill.style.transform = 'translate3d(' + origX.toFixed(1) + 'px, 0, 0)';
+        pill.style.setProperty('--pill-scale-x', '0.96');
+        pill.style.setProperty('--pill-scale-y', '0.96');
+        return;
+      }
+
+      if (idx !== st.hoveredIndex) {
+        st.hoveredIndex = idx;
+        clearTabHoverClasses();
+        st.tabs[idx].classList.add('scrub-hover');
+        if (st.lastVibeIndex !== idx && navigator.vibrate) {
+          st.lastVibeIndex = idx;
+          try { navigator.vibrate(6); } catch (e) {}
+        }
+      }
+
+      // Smoothly blend direct finger tracking with gentle magnetic pull toward the hovered slot center
+      var maxPillX = innerW - slotW;
+      var rawPillX = relX - slotW / 2;
+      var slotX = idx * slotW;
+      var blendedX;
+      if (rawPillX < 0) {
+        blendedX = rubberBand(rawPillX, 10);
+      } else if (rawPillX > maxPillX) {
+        blendedX = maxPillX + rubberBand(rawPillX - maxPillX, 10);
+      } else {
+        blendedX = rawPillX * 0.72 + slotX * 0.28;
+      }
+      var finalX = pad + blendedX;
+
+      // Subtle velocity-responsive Liquid Glass stretch
+      var now = performance.now();
+      var dt = Math.max(8, now - (st.lastTime || now));
+      var vx = (clientX - (st.lastX != null ? st.lastX : clientX)) / dt;
+      st.lastX = clientX;
+      st.lastTime = now;
+      var speed = Math.min(1.6, Math.abs(vx));
+      var stretchX = 1.05 + speed * 0.085;
+      var stretchY = 1.07 - speed * 0.04;
+
+      pill.classList.remove('animate', 'jelly');
+      pill.classList.add('visible', 'scrubbing');
+      pill.style.width = slotW.toFixed(1) + 'px';
+      pill.style.transform = 'translate3d(' + finalX.toFixed(1) + 'px, 0, 0)';
+      pill.style.setProperty('--pill-scale-x', stretchX.toFixed(3));
+      pill.style.setProperty('--pill-scale-y', stretchY.toFixed(3));
+    }
+
+    function activateScrub(st, clientX, clientY) {
+      var appEl = document.getElementById('app');
+      var pill = document.getElementById('bottomTabPill');
+      st.active = true;
+      bottomDockScrubbing = true;
+      stopBottomDockPillTrack();
+      if (bottomDockPillTimer) { clearTimeout(bottomDockPillTimer); bottomDockPillTimer = 0; }
+      if (appEl) appEl.classList.add('dock-scrubbing');
+      bar.classList.add('dock-scrubbing');
+      if (st.fromCompactWithMini && bottomDockCompact) {
+        bottomDockCompact = false;
+        bottomDockTransitioning = true;
+        if (appEl) appEl.classList.remove('bottom-dock-compact');
+      }
+      if (pill) {
+        pill.classList.remove('animate', 'jelly');
+        pill.classList.add('visible', 'scrubbing');
+      }
+      st.lastX = clientX;
+      st.lastTime = performance.now();
+      renderScrubFrame(clientX, clientY);
+    }
+
+    function cleanupScrubDom(commit) {
+      var st = scrubState;
+      scrubState = null;
+      if (scrubRaf) { cancelAnimationFrame(scrubRaf); scrubRaf = 0; }
+      document.removeEventListener('pointermove', onBarPointerMove);
+      document.removeEventListener('pointerup', onBarPointerUp);
+      document.removeEventListener('pointercancel', onBarPointerCancel);
+
+      var appEl = document.getElementById('app');
+      var pill = document.getElementById('bottomTabPill');
+      clearTabHoverClasses();
+      if (appEl) appEl.classList.remove('dock-scrubbing');
+      bar.classList.remove('dock-scrubbing', 'dock-scrub-cancelled');
+      if (pill) {
+        pill.classList.remove('scrubbing');
+        pill.style.removeProperty('--pill-scale-x');
+        pill.style.removeProperty('--pill-scale-y');
+      }
+      var wasActive = !!(st && st.active);
+      bottomDockScrubbing = false;
+
+      if (!st) return;
+
+      if (wasActive) {
+        suppressNextBarClick = true;
+        clearTimeout(suppressClickTimer);
+        suppressClickTimer = setTimeout(function() { suppressNextBarClick = false; }, 350);
+
+        var targetTab = (commit && !st.cancelled && st.hoveredIndex >= 0 && st.tabs[st.hoveredIndex])
+          ? st.tabs[st.hoveredIndex].getAttribute('data-tab')
+          : '';
+        var currentKey = lastBottomTabKey || bottomTabKeyForPath(location.pathname);
+
+        if (targetTab && targetTab !== currentKey) {
+          self.switchBottomTab(targetTab);
+        } else {
+          // Settle pill smoothly back onto the active tab slot
+          requestAnimationFrame(function() {
+            if (!bottomDockCompact && !bottomDockScrubbing) syncBottomTabPill(true);
+          });
+        }
+        bottomDockPillTimer = setTimeout(function() {
+          bottomDockPillTimer = 0;
+          bottomDockTransitioning = false;
+          if (!bottomDockCompact && !bottomDockScrubbing) syncBottomTabPill(false);
+          scheduleGlassLensRefresh();
+        }, 420);
+      } else if (commit && st.fromCompactWithMini && bottomDockCompact) {
+        // Simple tap on compact circular bubble -> expand full dock
+        suppressNextBarClick = true;
+        clearTimeout(suppressClickTimer);
+        suppressClickTimer = setTimeout(function() { suppressNextBarClick = false; }, 350);
+        setBottomDockCompact(false);
+      }
+    }
+
+    cancelBottomDockScrubFn = function() {
+      if (scrubState) cleanupScrubDom(false);
+    };
+
+    function onBarPointerMove(e) {
+      var st = scrubState;
+      if (!st || e.pointerId !== st.pointerId) return;
+      var dx = e.clientX - st.startX;
+      var dy = e.clientY - st.startY;
+      if (!st.active) {
+        if (st.fromCompactWithMini) {
+          // In compact left-bubble mode, sliding right (or deliberate horizontal drag) opens and scrubs immediately
+          if (dx >= 7 || (Math.abs(dx) >= 10 && Math.abs(dx) > Math.abs(dy))) {
+            activateScrub(st, e.clientX, e.clientY);
+          } else if (Math.abs(dy) > 18 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+            cleanupScrubDom(false);
+            return;
+          } else {
+            return;
+          }
+        } else {
+          // In expanded dock mode, horizontal drag scrubs across tabs
+          if (Math.abs(dx) >= 8 && Math.abs(dx) > Math.abs(dy) * 1.1) {
+            activateScrub(st, e.clientX, e.clientY);
+          } else if (Math.abs(dy) > 16 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+            cleanupScrubDom(false);
+            return;
+          } else {
+            return;
+          }
+        }
+      }
+      e.preventDefault();
+      pendingMoveX = e.clientX;
+      pendingMoveY = e.clientY;
+      if (!scrubRaf) {
+        scrubRaf = requestAnimationFrame(function() {
+          scrubRaf = 0;
+          renderScrubFrame(pendingMoveX, pendingMoveY);
+        });
+      }
+    }
+
+    function onBarPointerUp(e) {
+      if (!scrubState || e.pointerId !== scrubState.pointerId) return;
+      cleanupScrubDom(true);
+    }
+
+    function onBarPointerCancel(e) {
+      if (!scrubState || e.pointerId !== scrubState.pointerId) return;
+      cleanupScrubDom(false);
+    }
+
+    bar.addEventListener('pointerdown', function(e) {
+      if (e.button !== 0 || bar.classList.contains('hidden')) return;
+      var mini = document.getElementById('miniPlayer');
+      var fromCompactWithMini = !!(bottomDockCompact && mini && !mini.classList.contains('hidden'));
+      var visibleTabs = getVisibleTabs();
+      if (!visibleTabs.length) return;
+      var activeKey = lastBottomTabKey || bottomTabKeyForPath(location.pathname);
+      var startIdx = -1;
+      for (var i = 0; i < visibleTabs.length; i++) {
+        if (visibleTabs[i].getAttribute('data-tab') === activeKey) { startIdx = i; break; }
+      }
+      scrubState = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        fromCompactWithMini: fromCompactWithMini,
+        geom: computeFullDockGeometry(fromCompactWithMini),
+        pad: 4,
+        tabs: visibleTabs,
+        startIndex: startIdx,
+        hoveredIndex: -1,
+        lastVibeIndex: startIdx,
+        active: false,
+        cancelled: false,
+        lastX: e.clientX,
+        lastTime: performance.now(),
+      };
+      document.addEventListener('pointermove', onBarPointerMove, { passive: false });
+      document.addEventListener('pointerup', onBarPointerUp);
+      document.addEventListener('pointercancel', onBarPointerCancel);
+    });
+
     bar.addEventListener('click', function(e) {
+      if (suppressNextBarClick) {
+        suppressNextBarClick = false;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (!bottomDockCompact) return;
       var mini = document.getElementById('miniPlayer');
       if (!mini || mini.classList.contains('hidden')) return;
@@ -1575,11 +1879,12 @@ var allWorks = [];
       e.stopPropagation();
       setBottomDockCompact(false);
     }, true);
+
     bar.addEventListener('transitionend', function(e) {
       if (e.target !== bar || (e.propertyName !== 'width' && e.propertyName !== 'height')) return;
       bottomDockTransitioning = false;
       stopBottomDockPillTrack();
-      if (!bottomDockCompact) syncBottomTabPill(false);
+      if (!bottomDockCompact && !bottomDockScrubbing) syncBottomTabPill(false);
       scheduleGlassLensRefresh();
     });
   })();
@@ -2730,7 +3035,7 @@ self.setCols = function(n) {
       renderFolderList(folderBrowserEl, id, currentNode, subpath || '');
 
       var list = document.getElementById('trackList');
-      renderNodeList(list, currentNode.children || [], work, cover, id, subpath || '');
+      renderNodeList(list, currentNode.children || [], work, cover, id, subpath || '', tree);
 
       // Restore previously saved progress: 1) API response (backend LEFT JOIN t_review), 2) localStorage cache
       var savedProgress = work.progress || localStorage.getItem('kikoeru-progress-' + id) || '';
@@ -2841,6 +3146,8 @@ self.setCols = function(n) {
     var translateBtn = document.createElement('button');
     translateBtn.type = 'button';
     translateBtn.className = 'path-translate';
+    translateBtn.dataset.workId = String(workId);
+    translateBtn.dataset.subpath = String(subpath || '');
     translateBtn.title = '使用 Faster-Whisper 翻译当前目录';
     translateBtn.innerHTML = '<span class="material-symbols-rounded">translate</span><span>翻译本目录</span>';
     translateBtn.addEventListener('click', function() {
@@ -2952,6 +3259,7 @@ self.setCols = function(n) {
 
   // ==================== 字幕翻译 ====================
   var translatePollTimer = 0;
+  var translatePollToken = 0;
   var translateJobRunning = false;
   var translateClientId = (function() {
     try {
@@ -2982,6 +3290,13 @@ self.setCols = function(n) {
 
   function translateEndpoint() {
     return API.resolveUrl('/api/helper');
+  }
+
+  function translateUnwrapJob(data) {
+    if (!data || typeof data !== 'object') return null;
+    if (data.job && typeof data.job === 'object' && data.job.state) return data.job;
+    if (data.state) return data;
+    return null;
   }
 
   function translateEls() {
@@ -3015,18 +3330,19 @@ self.setCols = function(n) {
   function translateUpdateBubble(job) {
     var els = translateEls();
     if (!els.bubble || !els.ring) return;
-    var pct = translatePct(job);
+    var isQueued = job && job.state === 'queued';
+    var pct = isQueued ? 0 : translatePct(job);
     var circumference = 2 * Math.PI * 20;
     els.ring.style.strokeDashoffset = (circumference * (1 - pct / 100)).toFixed(2);
-    if (els.bubblePercent) els.bubblePercent.textContent = pct + '%';
+    if (els.bubblePercent) els.bubblePercent.textContent = isQueued ? '排队' : (pct + '%');
   }
 
   function translateShowBubble(job) {
     var els = translateEls();
     if (!els.bubble) return;
-    els.bubble.classList.remove('hidden');
     translateApplyBubblePosition();
     translateUpdateBubble(job);
+    els.bubble.classList.remove('hidden');
   }
 
   function translateHideBubble() {
@@ -3073,12 +3389,23 @@ self.setCols = function(n) {
     }
   }
 
-  function translateApplyDock(dock) {
+  function translateApplyDock(dock, flipFromTop) {
     translateDock = dock === 'top' ? 'top' : 'bottom';
     var els = translateEls();
     if (els.panel) {
       els.panel.classList.toggle('dock-top', translateDock === 'top');
       els.panel.classList.toggle('dock-bottom', translateDock === 'bottom');
+      if (typeof flipFromTop === 'number' && !els.panel.classList.contains('hidden')) {
+        var nextRect = els.panel.getBoundingClientRect();
+        var deltaY = flipFromTop - nextRect.top;
+        if (Math.abs(deltaY) > 1) {
+          els.panel.style.transition = 'none';
+          els.panel.style.transform = 'translate3d(0,' + deltaY.toFixed(1) + 'px,0)';
+          void els.panel.offsetHeight;
+          els.panel.style.transition = '';
+          els.panel.style.transform = '';
+        }
+      }
     }
     translateApplyBubblePosition();
     localStorage.setItem('kikoeru-translate-dock', translateDock);
@@ -3089,6 +3416,7 @@ self.setCols = function(n) {
     translateStopPolling();
     translateJobRunning = false;
     translatePanelMinimized = false;
+    translateLastJob = null;
     var els = translateEls();
     if (els.panel) {
       els.panel.classList.add('hidden');
@@ -3098,6 +3426,8 @@ self.setCols = function(n) {
       els.panel.style.width = '';
       els.panel.style.top = '';
       els.panel.style.bottom = '';
+      els.panel.style.transform = '';
+      els.panel.style.transition = '';
     }
     translateHideBubble();
     translateApplyDock(translateDock);
@@ -3138,7 +3468,8 @@ self.setCols = function(n) {
       panel.style.top = '';
       panel.style.bottom = '';
     }
-    translateApplyDock(rect && rect.top + rect.height / 2 < window.innerHeight / 2 ? 'top' : 'bottom');
+    var targetDock = rect && rect.top + rect.height / 2 < window.innerHeight / 2 ? 'top' : 'bottom';
+    translateApplyDock(targetDock, rect ? rect.top : undefined);
   }
 
   function translateBindDrag() {
@@ -3248,11 +3579,18 @@ self.setCols = function(n) {
   function translateUpdatePanel(job) {
     var els = translateEls();
     if (!els.panel) return;
-    if (!job || job.state === 'idle') {
+    if (!job || job.state === 'idle' || job.state === 'cancelled') {
       translateHideAll();
       return;
     }
     if (translateDoneTimer) { clearTimeout(translateDoneTimer); translateDoneTimer = 0; }
+    var prevJob = translateLastJob;
+    if (prevJob && prevJob.id && job.id && prevJob.id !== job.id &&
+        (prevJob.state === 'running' || prevJob.state === 'starting') &&
+        (job.state === 'running' || job.state === 'starting')) {
+      toast('上一个目录字幕翻译完成，已开始翻译下一个');
+      setTimeout(function() { translateRefreshWork(prevJob); }, 800);
+    }
     translateLastJob = job;
     var isError = job.state === 'error';
     var isQueued = job.state === 'queued';
@@ -3262,17 +3600,20 @@ self.setCols = function(n) {
     var message = job.message || '';
     if (isRunning && job.currentFile) message += ' · ' + job.currentFile;
     if (isError && job.error) message = job.error;
-    els.fill.style.width = percent + '%';
-    els.percent.textContent = isQueued ? '排队中' : (job.state === 'starting' ? '准备中' : percent + '%');
+    els.fill.style.width = (isQueued ? 0 : percent) + '%';
+    els.percent.textContent = isQueued ? '排队中' : (job.state === 'starting' && percent === 0 ? '准备中' : percent + '%');
     els.message.textContent = message;
+    var qLen = Number(job.queueLength) || 0;
     if (isQueued) {
       els.eta.textContent = job.queuePosition ? '前面还有 ' + job.queuePosition + ' 个任务' : '等待开始';
     } else if (isRunning) {
-      els.eta.textContent = job.etaSeconds != null && job.etaSeconds > 0
+      var etaText = job.etaSeconds != null && job.etaSeconds > 0
         ? '预计剩余 ' + translateFmtEta(job.etaSeconds)
         : '预计剩余计算中…';
+      if (qLen > 0) etaText += ' · 排队 +' + qLen;
+      els.eta.textContent = etaText;
     } else if (job.state === 'done') {
-      els.eta.textContent = '已完成';
+      els.eta.textContent = qLen > 0 ? ('队列中还有 ' + qLen + ' 个任务') : '已完成';
     } else {
       els.eta.textContent = '';
     }
@@ -3280,17 +3621,27 @@ self.setCols = function(n) {
 
     if (isQueued) {
       translateJobRunning = true;
-      els.panel.classList.remove('hidden', 'is-error');
+      if (wasMinimized) {
+        els.panel.classList.add('hidden');
+        translateShowBubble(job);
+      } else {
+        translateHideBubble();
+        els.panel.classList.remove('hidden', 'is-error');
+      }
       translateSetButton(job);
       return;
     }
 
-    if (job.state === 'done' && job.queueLength > 0) {
+    if (job.state === 'done' && qLen > 0) {
       translateJobRunning = true;
-      els.eta.textContent = '队列中还有 ' + job.queueLength + ' 个任务';
-      els.panel.classList.remove('hidden');
+      if (wasMinimized) {
+        els.panel.classList.add('hidden');
+        translateShowBubble(job);
+      } else {
+        translateHideBubble();
+        els.panel.classList.remove('hidden');
+      }
       translateSetButton(job);
-      translateUpdateBubble(job);
       return;
     }
 
@@ -3300,7 +3651,6 @@ self.setCols = function(n) {
       translateSetButton(job);
       translateUpdateBubble(job);
       if (wasMinimized) {
-        // Keep the completed ring briefly, then disappear without popping the panel back up.
         els.panel.classList.add('hidden');
         translateShowBubble(job);
         translateScheduleHide(900);
@@ -3336,16 +3686,41 @@ self.setCols = function(n) {
     var btn = document.querySelector('.path-translate');
     if (!btn) return;
     var label = btn.querySelector('span:last-child');
-    var isRunning = job && (job.state === 'starting' || job.state === 'running');
+    var active = !!(job && (job.state === 'starting' || job.state === 'running' || job.state === 'queued'));
     btn.disabled = false;
-    btn.classList.toggle('running', !!isRunning);
-    if (isRunning) {
-      var pct = Math.max(0, Math.min(99, Number(job.percent) || 0));
-      if (label) label.textContent = '翻译中 ' + pct + '%';
-      btn.title = '翻译任务进行中，点击查看进度';
-    } else {
+    if (!active) {
+      btn.classList.remove('running');
       if (label) label.textContent = '翻译本目录';
       btn.title = '使用 Faster-Whisper 翻译当前目录';
+      return;
+    }
+    var curWorkId = Number(btn.dataset.workId) || 0;
+    var jobWorkId = Number(job.workId) || 0;
+    var isCurrentWorkRunning = curWorkId > 0 && curWorkId === jobWorkId && (job.state === 'starting' || job.state === 'running');
+    var queuedEntry = null;
+    if (curWorkId > 0 && Array.isArray(job.queueItems)) {
+      for (var qi = 0; qi < job.queueItems.length; qi++) {
+        if (Number(job.queueItems[qi].workId) === curWorkId) { queuedEntry = job.queueItems[qi]; break; }
+      }
+    }
+    if (!queuedEntry && curWorkId > 0 && curWorkId === jobWorkId && job.state === 'queued') {
+      queuedEntry = { queuePosition: job.queuePosition || 1 };
+    }
+
+    if (isCurrentWorkRunning) {
+      btn.classList.add('running');
+      var pct = Math.max(0, Math.min(99, Number(job.percent) || 0));
+      if (label) label.textContent = (job.state === 'starting' && pct === 0) ? '准备翻译…' : ('翻译中 ' + pct + '%');
+      btn.title = '当前作品正在翻译中，点击查看进度';
+    } else if (queuedEntry) {
+      btn.classList.add('running');
+      var pos = Number(queuedEntry.queuePosition) || 0;
+      if (label) label.textContent = pos ? ('排队中 #' + pos) : '排队中';
+      btn.title = '该作品已在翻译队列中';
+    } else {
+      btn.classList.remove('running');
+      if (label) label.textContent = '加入翻译队列';
+      btn.title = '已有其他作品正在翻译，点击将本目录加入队列';
     }
   }
 
@@ -3361,15 +3736,17 @@ self.setCols = function(n) {
     els.message.textContent = message;
     els.fill.style.width = '0%';
     els.percent.textContent = '—';
-    els.eta.textContent = '';
+    els.eta.textContent = '点击右上角收起';
     translateSetButton(null);
   }
 
   function translateStopPolling() {
+    translatePollToken++;
     if (translatePollTimer) { clearTimeout(translatePollTimer); translatePollTimer = 0; }
   }
 
   function translateRefreshWork(job) {
+    if (!job || !job.workId) return;
     var m = location.pathname.match(/^\/work\/(\d+)/);
     if (!m || Number(m[1]) !== Number(job.workId)) return;
     self.render(location.pathname, { preserveScroll: true });
@@ -3377,16 +3754,24 @@ self.setCols = function(n) {
 
   function translatePoll() {
     translateStopPolling();
-    var endpoint = translateEndpoint();
+    var myToken = translatePollToken;
     var failures = 0;
     function tick() {
-      fetch(endpoint + '/api/translate/status', { headers: helperAuthHeaders(), cache: 'no-store' }).then(function(res) {
+      if (myToken !== translatePollToken) return;
+      helperFetchWithRetry(function() {
+        return translateEndpoint() + '/api/translate/status';
+      }, {
+        headers: helperAuthHeaders(),
+        cache: 'no-store',
+      }, 12000).then(function(res) {
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.json();
-      }).then(function(job) {
+      }).then(function(data) {
+        if (myToken !== translatePollToken) return;
         failures = 0;
+        var job = translateUnwrapJob(data) || { state: 'idle' };
         translateUpdatePanel(job);
-        if (job.state === 'starting' || job.state === 'running' || job.queueLength > 0) {
+        if (job.state === 'starting' || job.state === 'running' || job.state === 'queued' || (Number(job.queueLength) || 0) > 0) {
           translatePollTimer = setTimeout(tick, 1000);
         } else {
           if (job.state === 'done') {
@@ -3397,30 +3782,41 @@ self.setCols = function(n) {
           }
         }
       }).catch(function() {
+        if (myToken !== translatePollToken) return;
         failures++;
-        if (failures >= 3) {
-          translateSetError('无法连接翻译服务（' + endpoint + '）。请确认 translate-helper 正在运行，并允许端口 28900。');
+        if (failures >= 6) {
+          translateSetError('暂时无法连接翻译服务，恢复网络后将自动重连。');
+          // Keep gentle background retry instead of abandoning an active GPU job forever
+          translatePollTimer = setTimeout(tick, 5000);
         } else {
-          translatePollTimer = setTimeout(tick, 1500);
+          translatePollTimer = setTimeout(tick, Math.min(4000, 1200 * failures));
         }
       });
     }
     tick();
   }
 
-  // Show a translation already running in the background when the detail page is
-  // (re)opened, instead of waiting for the user to click translate again.
+  // Show a translation already running in the background when the app boots,
+  // a detail page is opened, or the tab returns from background.
   self.checkTranslateStatus = function() {
-    if (translateJobRunning) return;
-    var endpoint = translateEndpoint();
-    fetch(endpoint + '/api/translate/status?clientId=' + encodeURIComponent(translateClientId), { headers: helperAuthHeaders(), cache: 'no-store' }).then(function(res) {
+    if (!API.getToken()) return;
+    if (translateJobRunning && translatePollTimer) return;
+    helperFetchWithRetry(function() {
+      return translateEndpoint() + '/api/translate/status?clientId=' + encodeURIComponent(translateClientId);
+    }, {
+      headers: helperAuthHeaders(),
+      cache: 'no-store',
+    }, 10000).then(function(res) {
       if (!res.ok) throw new Error('HTTP ' + res.status);
       return res.json();
-    }).then(function(job) {
-      if (job && (job.state === 'starting' || job.state === 'running' || job.state === 'queued')) {
+    }).then(function(data) {
+      var job = translateUnwrapJob(data);
+      if (job && (job.state === 'starting' || job.state === 'running' || job.state === 'queued' || (Number(job.queueLength) || 0) > 0)) {
         translateUpdatePanel(job);
         translateJobRunning = true;
         translatePoll();
+      } else if (translateJobRunning) {
+        translateHideAll();
       }
     }).catch(function() { /* helper offline is reported when the button is used */ });
   };
@@ -3454,6 +3850,11 @@ self.setCols = function(n) {
     window.addEventListener('resize', function() {
       translateApplyBubblePosition();
     });
+    if (window.NetSwitch && window.NetSwitch.onBaseChange) {
+      window.NetSwitch.onBaseChange(function() {
+        if (translateJobRunning) translatePoll();
+      });
+    }
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', translateInitUI);
   else translateInitUI();
@@ -3464,104 +3865,324 @@ self.setCols = function(n) {
     if (btn) btn.disabled = true;
     if (!wasRunning) {
       translateJobRunning = true;
-      translateUpdatePanel({ state: 'starting', message: '正在检查目录字幕…', percent: 0 });
+      translatePanelMinimized = false;
+      translateUpdatePanel({ state: 'starting', workId: Number(workId), message: '正在检查目录字幕…', percent: 0 });
     }
-    var endpoint = translateEndpoint();
     try {
       var folders = String(subpath || '').split('/').filter(Boolean).map(decodePathPart);
-      var res = await fetch(endpoint + '/api/translate', {
+      var res = await helperFetchWithRetry(function() {
+        return translateEndpoint() + '/api/translate';
+      }, {
         method: 'POST',
         headers: helperAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ workId: Number(workId), folders: folders }),
-      });
+      }, 20000);
       var data = await res.json().catch(function() { return {}; });
       if (!res.ok) {
+        if (btn) btn.disabled = false;
         if (res.status === 409 && data.code === 'BUSY') {
-          if (data.job) {
-            translateUpdatePanel(data.job);
+          var busyJob = translateUnwrapJob(data);
+          if (busyJob) {
+            translatePanelMinimized = false;
+            translateUpdatePanel(busyJob);
             translatePoll();
           } else if (!wasRunning) {
-            translateSetError(data.error || '后台已有翻译进程正在运行，请等待完成');
+            translateHideAll();
           }
-          if (wasRunning) toast(data.error || '后台已有翻译进程正在运行，请等待完成', 'error');
-          if (btn) btn.disabled = false;
+          toast(data.error || '后台已有翻译进程正在运行，请等待完成', 'error');
           return;
         }
         if (res.status === 409 && data.code === 'HAS_SUBTITLE') {
           var names = (data.files || []).slice(0, 5).join('、');
           var suffix = (data.total || 0) > 5 ? ' 等' : '';
           var msg = '该目录已有字幕文件，无需翻译' + (names ? '：' + names + suffix : '');
-          if (!wasRunning) translateSetError(msg);
-          toast(msg, 'error');
-          if (btn) btn.disabled = false;
+          if (!wasRunning) translateHideAll();
+          toast(msg);
           return;
         }
         if (res.status === 409 && data.code === 'ALREADY_QUEUED') {
+          var existingJob = translateUnwrapJob(data);
+          translatePanelMinimized = false;
+          if (existingJob) {
+            translateUpdatePanel(existingJob);
+            translatePoll();
+          } else if (!wasRunning) {
+            translateJobRunning = false;
+            self.checkTranslateStatus();
+          } else if (translateLastJob) {
+            translateUpdatePanel(translateLastJob);
+          }
           toast('这个目录已经在翻译队列中');
-          if (btn) btn.disabled = false;
           return;
         }
         if (res.status === 429 && data.code === 'QUEUE_FULL') {
+          if (!wasRunning) translateHideAll();
           toast(data.error || '翻译队列已满，请等待前面的任务完成', 'error');
-          if (btn) btn.disabled = false;
           return;
         }
         if (data.code === 'NO_AUDIO') {
           var noAudio = '该目录没有可翻译的音频文件';
-          if (!wasRunning) translateSetError(noAudio);
+          if (!wasRunning) translateHideAll();
           toast(noAudio, 'error');
-          if (btn) btn.disabled = false;
           return;
         }
-        throw new Error(data.error || ('HTTP ' + res.status));
+        var serverErr = new Error(data.error || ('HTTP ' + res.status));
+        serverErr.serverMessage = data.error || '';
+        throw serverErr;
       }
-      var job = data.job || { state: 'starting', message: '翻译已启动' };
+      var job = translateUnwrapJob(data) || { state: 'starting', workId: Number(workId), message: '翻译已启动' };
       if (btn) btn.disabled = false;
       if (job.state === 'queued') {
         var pos = Number(job.queuePosition) || Number(job.queueLength) || 0;
-        toast(pos ? '已加入翻译队列，前面还有 ' + pos + ' 个任务' : '已加入翻译队列');
+        toast(pos ? '已加入翻译队列（第 ' + pos + ' 位）' : '已加入翻译队列');
         if (!wasRunning) {
           translateJobRunning = true;
+          translatePanelMinimized = false;
           translateUpdatePanel(job);
+          translatePoll();
+        } else {
+          // Immediately refresh the active job status so the panel shows the updated queue count
           translatePoll();
         }
         return;
       }
+      translatePanelMinimized = false;
       translateUpdatePanel(job);
       translatePoll();
     } catch (err) {
       if (btn) btn.disabled = false;
-      var msg2 = '无法连接翻译服务（' + endpoint + '）。请确认本机 translate-helper 服务已启动。';
+      if (err && err.serverMessage) {
+        if (!wasRunning) translateHideAll();
+        toast(err.serverMessage, 'error');
+        return;
+      }
+      var msg2 = '无法连接翻译服务，请确认 translate-helper 正在运行。';
       if (err && err.message && err.message.indexOf('HTTP ') !== 0) {
-        msg2 += '\n' + err.message;
+        msg2 += '（' + err.message + '）';
       }
       if (!wasRunning) translateSetError(msg2);
       toast('翻译服务连接失败', 'error');
     }
   };
 
-  function buildSubFileMapForItems(items) {
-    var map = {};
-    (items || []).forEach(function(item) {
-      if (!item || item.type === 'audio' || item.type === 'folder') return;
-      var m = String(item.title || '').match(/^(.+)\.(lrc|vtt|srt)$/i);
-      if (m) map[m[1].toLowerCase()] = item.hash;
+  var SUBTITLE_EXT_PRIORITY = { vtt: 4, srt: 3, lrc: 2, ass: 1, ssa: 1 };
+  var AUDIO_EXT_SUFFIX_RE = /\.(wav|flac|mp3|aac|m4a|ogg|wma|opus)$/i;
+  var SUB_EXT_SUFFIX_RE = /^(.+)\.(vtt|srt|lrc|ass|ssa)$/i;
+  var SUB_FOLDER_HINT_RE = /sub|lyric|字幕|lrc|srt|vtt|caption|中字|汉化|中文|\bzh\b|\bcn\b/i;
+  var BONUS_FOLDER_HINT_RE = /闹钟|目覚まし|alarm|おまけ|特典|bonus|extra|ng集?|フリートーク|カウントダウン|体験|サンプル|trial|demo/i;
+  var SE_NEG_RE = /secut|se\s*なし|se\s*無し|se\s*無|se\s*无|无\s*se|無\s*se|non[\s_-]*se|効果音なし|効果音無し|効果音無|效果音消除|效果音剪辑|seカット/i;
+  var SE_POS_RE = /se\s*あり|se\s*有|有\s*se|with\s*se|効果音あり|効果音有|有效果音/i;
+
+  function normalizeMediaName(str) {
+    var s = String(str || '');
+    if (s.normalize) s = s.normalize('NFKC');
+    return s.toLowerCase()
+      .replace(/[\s\u3000_\-‐‑–—·・.。,，、!！?？:：;；'"“”‘’()（）\[\]【】{}「」『』《》〈〉~～…♪♡♥★☆]+/g, '')
+      .trim();
+  }
+
+  function stripSeVariantTokens(str) {
+    var s = String(str || '');
+    if (s.normalize) s = s.normalize('NFKC');
+    return s.toLowerCase()
+      .replace(/[(\[（【_\s-]*(?:se\s*cut|se\s*なし|se\s*無し|se\s*無|se\s*无|无\s*se|無\s*se|non[\s_-]*se|se\s*あり|se\s*有|有\s*se|with\s*se|効果音なし|効果音あり|效果音消除|效果音剪辑|有效果音|无效果音)[)\]）】_\s-]*/gi, '')
+      .trim();
+  }
+
+  function detectSeVariant(text) {
+    var s = String(text || '');
+    if (s.normalize) s = s.normalize('NFKC');
+    if (SE_NEG_RE.test(s)) return 'no-se';
+    if (SE_POS_RE.test(s)) return 'se';
+    return '';
+  }
+
+  function extractLeadingTrackNumber(title) {
+    var s = String(title || '');
+    if (s.normalize) s = s.normalize('NFKC');
+    s = s.trim();
+    var m = /^(?:track|tr|トラック|#|no\.?|disc\s*\d+[\s_-]*track|chapter|ch|ep)?[\s._-]*0*(\d{1,3})(?=[\s._\-:：()（）\[\]【】]|$|[^\d])/i.exec(s);
+    if (!m) return null;
+    // Ignore sub-numbered tracks like "1-2H" to avoid colliding with track 1
+    var after = s.slice(m[0].length);
+    if (/^[-_.]\d/.test(after)) return null;
+    return parseInt(m[1], 10);
+  }
+
+  function digitsDifferOnly(a, b) {
+    if (!a || !b) return false;
+    var da = a.replace(/\d/g, '');
+    var db = b.replace(/\d/g, '');
+    return /\d/.test(a) && /\d/.test(b) && da === db && a !== b;
+  }
+
+  function buildWorkSubtitleResolver(tree) {
+    var subs = [];
+    var audios = [];
+
+    function walk(nodes, dirParts) {
+      (nodes || []).forEach(function(item) {
+        if (!item) return;
+        if (item.type === 'folder') {
+          walk(item.children || [], dirParts.concat([String(item.title || '')]));
+          return;
+        }
+        var title = String(item.title || '');
+        var folderKey = dirParts.join('/');
+        var dirLower = folderKey.toLowerCase();
+        if (item.type === 'audio') {
+          var baseRaw = title.replace(AUDIO_EXT_SUFFIX_RE, '');
+          var ext = getAudioExt(title);
+          audios.push({
+            hash: item.hash,
+            title: title,
+            ext: ext,
+            folderKey: folderKey,
+            dirLower: dirLower,
+            isBonusDir: BONUS_FOLDER_HINT_RE.test(dirLower),
+            baseLower: baseRaw.toLowerCase(),
+            norm: normalizeMediaName(baseRaw),
+            normNoVariant: normalizeMediaName(stripSeVariantTokens(baseRaw)),
+            seVariant: detectSeVariant(baseRaw + ' ' + folderKey),
+            trackNum: extractLeadingTrackNumber(baseRaw),
+          });
+          return;
+        }
+        var m = SUB_EXT_SUFFIX_RE.exec(title);
+        if (!m) return;
+        var stem = m[1].toLowerCase();
+        var subExt = m[2].toLowerCase();
+        var audioExtMatch = AUDIO_EXT_SUFFIX_RE.exec(stem);
+        var audioExtHint = audioExtMatch ? audioExtMatch[1].toLowerCase() : '';
+        var stemNoAudioExt = audioExtHint ? stem.slice(0, -audioExtHint.length - 1) : stem;
+        subs.push({
+          hash: item.hash,
+          title: title,
+          ext: subExt,
+          extPriority: SUBTITLE_EXT_PRIORITY[subExt] || 1,
+          folderKey: folderKey,
+          dirLower: dirLower,
+          isSubFolder: SUB_FOLDER_HINT_RE.test(dirLower),
+          stem: stem,
+          stemNoAudioExt: stemNoAudioExt,
+          audioExtHint: audioExtHint,
+          norm: normalizeMediaName(stemNoAudioExt),
+          normNoVariant: normalizeMediaName(stripSeVariantTokens(stemNoAudioExt)),
+          seVariant: detectSeVariant(stemNoAudioExt + ' ' + folderKey),
+          trackNum: extractLeadingTrackNumber(stemNoAudioExt),
+        });
+      });
+    }
+    walk(tree, []);
+
+    function scoreNameMatch(audio, sub) {
+      var tier = 0;
+      if (sub.stem === audio.baseLower + '.' + audio.ext) tier = 1000;
+      else if (sub.stemNoAudioExt === audio.baseLower) tier = 950;
+      else if (audio.norm && sub.norm === audio.norm) tier = 850;
+      else if (audio.normNoVariant && sub.normNoVariant && sub.normNoVariant === audio.normNoVariant) tier = 750;
+      else if (audio.normNoVariant && sub.normNoVariant &&
+               audio.normNoVariant.length >= 4 && sub.normNoVariant.length >= 4 &&
+               !digitsDifferOnly(audio.normNoVariant, sub.normNoVariant) &&
+               (audio.normNoVariant.indexOf(sub.normNoVariant) !== -1 || sub.normNoVariant.indexOf(audio.normNoVariant) !== -1)) {
+        if (audio.trackNum != null && sub.trackNum != null && audio.trackNum !== sub.trackNum) return -1;
+        tier = 600;
+      } else {
+        return -1;
+      }
+
+      var score = tier;
+      if (sub.folderKey === audio.folderKey) score += 220;
+      else if (sub.isSubFolder) score += 140;
+      else score += 60;
+
+      if (audio.seVariant && sub.seVariant) {
+        if (audio.seVariant === sub.seVariant) score += 90;
+        else score -= 45;
+      } else if (!audio.seVariant && !sub.seVariant) {
+        score += 30;
+      }
+      if (sub.audioExtHint && sub.audioExtHint === audio.ext) score += 20;
+      score += sub.extPriority * 5;
+      return score;
+    }
+
+    var nameMatchedByHash = Object.create(null);
+    var claimedSubStems = new Set();
+
+    audios.forEach(function(audio) {
+      var scored = [];
+      for (var i = 0; i < subs.length; i++) {
+        var sc = scoreNameMatch(audio, subs[i]);
+        if (sc > 0) scored.push({ sub: subs[i], score: sc });
+      }
+      if (scored.length) {
+        scored.sort(function(a, b) { return b.score - a.score; });
+        var bestTierFloor = scored[0].score - 180;
+        var hashes = [];
+        for (var j = 0; j < scored.length && hashes.length < 4; j++) {
+          if (scored[j].score < bestTierFloor && hashes.length > 0) break;
+          if (hashes.indexOf(scored[j].sub.hash) === -1) hashes.push(scored[j].sub.hash);
+        }
+        nameMatchedByHash[String(audio.hash)] = hashes;
+        claimedSubStems.add(scored[0].sub.stemNoAudioExt);
+      }
     });
-    return map;
+
+    // Safe track-number fallback for translated-title subtitle packs (e.g. Japanese audio + Chinese subs in Subtitles/zh/)
+    var unclaimedSubs = subs.filter(function(s) {
+      return !claimedSubStems.has(s.stemNoAudioExt) && s.trackNum != null;
+    });
+    var hasNonBonusUnmatched = audios.some(function(a) {
+      return !nameMatchedByHash[String(a.hash)] && !a.isBonusDir && a.trackNum != null;
+    });
+
+    if (unclaimedSubs.length) {
+      audios.forEach(function(audio) {
+        if (nameMatchedByHash[String(audio.hash)] || audio.trackNum == null) return;
+        if (audio.isBonusDir && hasNonBonusUnmatched) return;
+        var cands = unclaimedSubs.filter(function(s) {
+          return s.trackNum === audio.trackNum && (s.folderKey === audio.folderKey || s.isSubFolder);
+        });
+        if (!cands.length) return;
+        cands.sort(function(a, b) {
+          var sa = (a.folderKey === audio.folderKey ? 200 : 100) +
+            (audio.seVariant && a.seVariant === audio.seVariant ? 80 : (!a.seVariant ? 20 : 0)) +
+            a.extPriority * 5;
+          var sb = (b.folderKey === audio.folderKey ? 200 : 100) +
+            (audio.seVariant && b.seVariant === audio.seVariant ? 80 : (!b.seVariant ? 20 : 0)) +
+            b.extPriority * 5;
+          return sb - sa;
+        });
+        // Avoid ambiguous track numbers when multiple distinct stems share the same track number in one pool
+        var topSub = cands[0];
+        var distinctStems = new Set(cands.filter(function(c) { return c.seVariant === topSub.seVariant; }).map(function(c) { return c.normNoVariant || c.stemNoAudioExt; }));
+        if (distinctStems.size > 1) return;
+        var hashes = [];
+        for (var k = 0; k < cands.length && hashes.length < 4; k++) {
+          if (hashes.indexOf(cands[k].hash) === -1) hashes.push(cands[k].hash);
+        }
+        nameMatchedByHash[String(audio.hash)] = hashes;
+      });
+    }
+
+    return {
+      resolveHashes: function(track) {
+        if (!track || track.hash == null) return [];
+        return nameMatchedByHash[String(track.hash)] || [];
+      },
+      resolvePrimary: function(track) {
+        var list = this.resolveHashes(track);
+        return list.length ? list[0] : null;
+      },
+    };
   }
 
-  function resolveLyricHashForTrack(track, subMap) {
-    if (!track || !track.title || !subMap) return null;
-    var baseName = track.title.replace(/\.\w+$/, '').toLowerCase();
-    var trackExt = getAudioExt(track.title);
-    return subMap[baseName + '.' + trackExt] || subMap[baseName] || null;
-  }
-
-  function renderNodeList(list, nodes, work, cover, workId, baseSubpath) {
+  function renderNodeList(list, nodes, work, cover, workId, baseSubpath, fullTree) {
     var formatOrder = getFormatPrefs();
+    var subResolver = buildWorkSubtitleResolver(fullTree || nodes || []);
     var playAllAudio = [];
     function collectPreferredAudio(items) {
-      var localSubs = buildSubFileMapForItems(items);
       var localAudio = [];
       var childFolders = [];
       (items || []).forEach(function(n) {
@@ -3584,11 +4205,13 @@ self.setCols = function(n) {
         }
         if (!chosen) chosen = localAudio;
         chosen.forEach(function(t) {
+          var subHashes = subResolver.resolveHashes(t);
           playAllAudio.push(Object.assign({}, t, {
             workTitle: work.title,
             coverUrl: cover,
             workId: workId,
-            lyricHash: resolveLyricHashForTrack(t, localSubs)
+            lyricHash: subHashes[0] || null,
+            lyricHashes: subHashes
           }));
         });
       }
@@ -3610,18 +4233,16 @@ self.setCols = function(n) {
       formatGroups[ext].push(t);
     });
 
-    var subFileMap = buildSubFileMapForItems(files);
-
     var renderedFormats = [];
     formatOrder.forEach(function(ext) {
       if (formatGroups[ext]) {
         renderedFormats.push(ext);
-        renderAudioGroup(list, formatGroups[ext], ext, formatGroups[ext], work, cover, workId, subFileMap);
+        renderAudioGroup(list, formatGroups[ext], ext, formatGroups[ext], work, cover, workId, subResolver);
       }
     });
     Object.keys(formatGroups).forEach(function(ext) {
       if (renderedFormats.indexOf(ext) === -1) {
-        renderAudioGroup(list, formatGroups[ext], ext, formatGroups[ext], work, cover, workId, subFileMap);
+        renderAudioGroup(list, formatGroups[ext], ext, formatGroups[ext], work, cover, workId, subResolver);
       }
     });
 
@@ -3640,7 +4261,7 @@ self.setCols = function(n) {
     syncTrackPlayingState();
   }
 
-  function renderAudioGroup(list, tracks, ext, groupQueue, work, cover, workId, subFileMap) {
+  function renderAudioGroup(list, tracks, ext, groupQueue, work, cover, workId, subResolver) {
     if (!tracks.length) return;
     var labelMap = { wav:'WAV', flac:'FLAC', mp3:'MP3', aac:'AAC', m4a:'M4A', ogg:'OGG', wma:'WMA', opus:'OPUS', other:'其他' };
     var extLabel = document.createElement('div');
@@ -3648,13 +4269,15 @@ self.setCols = function(n) {
     extLabel.textContent = labelMap[ext] || ext.toUpperCase();
     list.appendChild(extLabel);
 
-    // Precompute each track's own lyricHash so auto-advancing never reuses Track 1's subtitle!
+    // Precompute each track's own subtitle candidates so auto-advancing never reuses Track 1's subtitle
     var preparedQueue = (groupQueue || tracks).map(function(t) {
+      var subHashes = subResolver ? subResolver.resolveHashes(t) : [];
       return Object.assign({}, t, {
         workTitle: work.title,
         coverUrl: cover,
         workId: workId,
-        lyricHash: resolveLyricHashForTrack(t, subFileMap)
+        lyricHash: subHashes[0] || null,
+        lyricHashes: subHashes
       });
     });
 
@@ -3683,7 +4306,8 @@ self.setCols = function(n) {
           workTitle: t.workTitle || '',
           coverUrl: t.coverUrl || '',
           workId: t.workId || '',
-          lyricHash: t.lyricHash || null
+          lyricHash: t.lyricHash || null,
+          lyricHashes: Array.isArray(t.lyricHashes) ? t.lyricHashes.slice() : (t.lyricHash ? [t.lyricHash] : [])
         });
       }), 0);
     }
@@ -7238,7 +7862,7 @@ self.setCols = function(n) {
     if (state.audioOnly) {
       var target = state.selectedVariant;
       if (target.kind !== 'video') target = (state.item.variants || []).find(function(v) { return v.kind === 'video'; }) || target;
-      navigate('/recordings/' + encodeURIComponent(state.id) + '?variant=' + encodeURIComponent(target.ext));
+      navigate('/recordings/' + encodeURIComponent(state.id) + '?variant=' + encodeURIComponent(target.ext) + '&audio=0');
     } else {
       navigate('/recordings/' + encodeURIComponent(state.id) + '?variant=' + encodeURIComponent(state.selectedVariant.ext) + '&audio=1');
     }
@@ -7272,8 +7896,14 @@ self.setCols = function(n) {
     if (content && content.contains(session.media)) recordingGetHome().appendChild(session.media);
   }
 
+  function recordingMediaUrl(id, ext, audioOnly, playKind) {
+    var audioParam = (audioOnly && playKind === 'video') ? '&audio=1' : '';
+    return withHelperToken(recordingsEndpoint('/media?id=' + encodeURIComponent(id) + '&ext=' + encodeURIComponent(ext) + audioParam));
+  }
+
   function recordingLoadingText(session) {
     if (session.invalidSourceVideo) return '这个录播文件尚未处理完或已损坏，正在检查…';
+    if (session.extractingAudioTrack) return '正在提取纯音轨…';
     return session.audioElementMode ? '正在加载音频…' : '正在加载视频…';
   }
 
@@ -7294,6 +7924,56 @@ self.setCols = function(n) {
     }
   }
 
+  function recordingClearStatusTimers(session) {
+    if (!session) return;
+    if (session.waitingTimer) { clearTimeout(session.waitingTimer); session.waitingTimer = 0; }
+    if (session.stalledTimer) { clearTimeout(session.stalledTimer); session.stalledTimer = 0; }
+  }
+
+  function recordingMediaDuration(session) {
+    if (!session || !session.media) return 0;
+    var d = session.media.duration;
+    if (isFinite(d) && d > 0) return d;
+    var metaDur = Number(session.item && session.item.duration) || 0;
+    return isFinite(metaDur) && metaDur > 0 ? metaDur : 0;
+  }
+
+  function recordingMediaTime(session) {
+    if (!session || !session.media) return 0;
+    var t = Number(session.media.currentTime) || 0;
+    return isFinite(t) && t >= 0 ? t : 0;
+  }
+
+  function recordingBufferedRanges(session) {
+    var out = [];
+    try {
+      var ranges = session && session.media && session.media.buffered;
+      if (!ranges) return out;
+      for (var i = 0; i < ranges.length; i++) {
+        out.push({ start: ranges.start(i), end: ranges.end(i) });
+      }
+    } catch (e) {}
+    return out;
+  }
+
+  function recordingSeekToTime(seconds) {
+    var session = recordingSession;
+    if (!session || !session.media) return;
+    var dur = recordingMediaDuration(session);
+    if (!isFinite(seconds) || dur <= 0) return;
+    var target = Math.max(0, Math.min(seconds, Math.max(0, dur - 0.1)));
+    try { session.media.currentTime = target; } catch (e) {}
+    recordingMiniUpdateProgress(true, target, dur);
+  }
+
+  function recordingSeekPercent(pct) {
+    var session = recordingSession;
+    if (!session || !session.media) return;
+    var dur = recordingMediaDuration(session);
+    if (dur <= 0) return;
+    recordingSeekToTime((Math.max(0, Math.min(100, Number(pct) || 0)) / 100) * dur);
+  }
+
   function recordingTimeoutText(session) {
     if (session.invalidSourceVideo) return '这个录播文件尚未处理完或已损坏，暂时无法播放；请稍后刷新';
     if (session.audioElementMode) return '音频加载超时，请检查网络或切换其他格式';
@@ -7303,7 +7983,7 @@ self.setCols = function(n) {
   function recordingStartLoadGuard(session) {
     recordingClearLoadGuard(session);
     var onLan = !!(window.NetSwitch && window.NetSwitch.isUsingLanLine && window.NetSwitch.isUsingLanLine());
-    var timeoutMs = session.invalidSourceVideo ? 2500 : (onLan && !session._netRetried ? 2500 : (session.audioElementMode ? 10000 : 8000));
+    var timeoutMs = session.invalidSourceVideo ? 2500 : (session.extractingAudioTrack ? 45000 : (onLan && !session._netRetried ? 2500 : (session.audioElementMode ? 10000 : 8000)));
     session.loadGuard = setTimeout(function() {
       session.loadGuard = 0;
       if (session !== recordingSession || session.errorShown) return;
@@ -7317,7 +7997,7 @@ self.setCols = function(n) {
         window.NetSwitch.failoverOnRequestError().then(function(recovered) {
           if (session !== recordingSession) return;
           if (recovered) {
-            var nextUrl = withHelperToken(recordingsEndpoint('/media?id=' + encodeURIComponent(session.id) + '&ext=' + encodeURIComponent(session.playVariant.ext)));
+            var nextUrl = recordingMediaUrl(session.id, session.playVariant.ext, session.audioOnly, session.playVariant.kind);
             session.mediaUrl = nextUrl;
             session.startTime = resumeAt;
             session.shouldPlay = wasPlaying;
@@ -7348,7 +8028,7 @@ self.setCols = function(n) {
       window.NetSwitch.failoverOnRequestError().then(function(recovered) {
         if (session !== recordingSession) return;
         if (recovered) {
-          var nextUrl = withHelperToken(recordingsEndpoint('/media?id=' + encodeURIComponent(session.id) + '&ext=' + encodeURIComponent(session.playVariant.ext)));
+          var nextUrl = recordingMediaUrl(session.id, session.playVariant.ext, session.audioOnly, session.playVariant.kind);
           session.mediaUrl = nextUrl;
           session.startTime = resumeAt;
           session.shouldPlay = wasPlaying;
@@ -7380,42 +8060,134 @@ self.setCols = function(n) {
   function recordingMiniSetIcon() {
     var session = recordingSession;
     if (!session || !session.media) return;
+    var icon = (!session.media.paused && !session.media.ended) ? 'pause' : 'play_arrow';
     var btn = document.getElementById('miniPlay');
-    if (!btn) return;
-    var span = btn.querySelector('span');
-    if (span) span.textContent = (!session.media.paused && !session.media.ended) ? 'pause' : 'play_arrow';
-  }
-
-  function recordingMiniUpdateProgress() {
-    var session = recordingSession;
-    if (!session || !session.media) return;
-    var media = session.media;
-    var dur = (isFinite(media.duration) && media.duration > 0) ? media.duration : (Number(session.item.duration) || 0);
-    var cur = Number(media.currentTime) || 0;
-    var pct = dur > 0 ? Math.max(0, Math.min(100, cur / dur * 100)) : 0;
-    var fill = document.getElementById('miniProgressFill');
-    if (fill) fill.style.width = pct + '%';
-    var buf = document.getElementById('miniBufferFill');
-    if (buf) {
-      buf.style.setProperty('--mini-progress-pct', pct + '%');
-      buf.style.setProperty('--mini-buffer-gradient', 'linear-gradient(to right, transparent, transparent)');
+    if (btn) {
+      var span = btn.querySelector('span');
+      if (span) span.textContent = icon;
+    }
+    var fullBtn = document.getElementById('playerPlay');
+    if (fullBtn) {
+      var fullSpan = fullBtn.querySelector('span');
+      if (fullSpan) fullSpan.textContent = icon;
     }
   }
 
-  function recordingMiniUpdateUi() {
+  function recordingMiniUpdateProgress(force, overrideCur, overrideDur) {
+    var session = recordingSession;
+    if (!session || !session.media) return;
+    if (!force && (miniDragged || seekDragging || Date.now() < seekHoldUntil)) return;
+    var dur = (typeof overrideDur === 'number' && isFinite(overrideDur) && overrideDur > 0)
+      ? overrideDur : recordingMediaDuration(session);
+    var cur = (typeof overrideCur === 'number' && isFinite(overrideCur) && overrideCur >= 0)
+      ? overrideCur : recordingMediaTime(session);
+    var pct = dur > 0 ? Math.max(0, Math.min(100, (cur / dur) * 100)) : 0;
+    var fill = document.getElementById('miniProgressFill');
+    if (fill) fill.style.width = pct + '%';
+    var ranges = recordingBufferedRanges(session);
+    var buf = document.getElementById('miniBufferFill');
+    if (buf) {
+      buf.style.setProperty('--mini-progress-pct', pct + '%');
+      buf.style.setProperty('--mini-buffer-gradient', bufferGradient('var(--mini-track-buffer)', ranges, dur));
+    }
+    var seekEl = document.getElementById('playerSeek');
+    if (seekEl) {
+      seekEl.value = pct;
+      seekEl.style.setProperty('--progress-pct', pct + '%');
+      seekEl.style.setProperty('--buffer-gradient', bufferGradient('var(--buffer-color)', ranges, dur));
+    }
+    var ct = document.getElementById('playerCurTime');
+    if (ct) ct.textContent = formatTime(cur);
+    var dt = document.getElementById('playerDurTime');
+    if (dt) dt.textContent = formatTime(dur > 0 ? -(Math.max(0, dur - cur)) : 0);
+  }
+
+  function recordingSyncFullPlayerCover(session) {
+    if (!session) return;
+    var coverEl = document.getElementById('playerCover');
+    var bgEl = document.getElementById('playerBg');
+    if (!coverEl) return;
+    var coverCss = session.thumbUrl ? ('url("' + session.thumbUrl + '")') : '';
+    if (coverEl.dataset.recThumb !== (session.thumbUrl || '')) {
+      coverEl.dataset.recThumb = session.thumbUrl || '';
+      coverEl.style.backgroundImage = coverCss;
+      if (bgEl) bgEl.style.backgroundImage = coverCss;
+      var vw = window.innerWidth || 800;
+      var vh = window.innerHeight || 800;
+      var maxW = Math.min(vw * 0.88, 420);
+      var maxH = Math.min(vh * 0.44, 420, Math.max(160, vh - 300));
+      var defaultAr = 16 / 9;
+      var defW = defaultAr * maxH <= maxW ? (maxH * defaultAr) : maxW;
+      var defH = defW / defaultAr;
+      coverEl.style.width = Math.round(defW) + 'px';
+      coverEl.style.height = Math.round(defH) + 'px';
+      coverEl.style.aspectRatio = String(defaultAr);
+      if (session.thumbUrl) {
+        var thumbSrc = session.thumbUrl;
+        var probe = new Image();
+        probe.onload = function() {
+          if (recordingSession !== session) return;
+          var curCover = document.getElementById('playerCover');
+          if (!curCover || curCover.dataset.recThumb !== thumbSrc) return;
+          var pvw = window.innerWidth || 800;
+          var pvh = window.innerHeight || 800;
+          var pMaxW = Math.min(pvw * 0.88, 420);
+          var pMaxH = Math.min(pvh * 0.44, 420, Math.max(160, pvh - 300));
+          var ar = (this.naturalWidth && this.naturalHeight) ? (this.naturalWidth / this.naturalHeight) : defaultAr;
+          var w, h;
+          if (ar * pMaxH <= pMaxW) { h = pMaxH; w = h * ar; }
+          else { w = pMaxW; h = w / ar; }
+          curCover.style.width = Math.round(w) + 'px';
+          curCover.style.height = Math.round(h) + 'px';
+          curCover.style.aspectRatio = String(ar);
+          savedFullCoverRect = null;
+        };
+        probe.src = thumbSrc;
+      }
+    }
+  }
+
+  function recordingSyncFullPlayerUi() {
+    var session = recordingSession;
+    if (!session || !session.media) return;
+    var fp = document.getElementById('fullPlayer');
+    if (fp) fp.classList.add('recording-mode');
+    var titleText = session.item.title || '录播';
+    var topText = [session.item.source || '录播', session.item.date || ''].filter(Boolean).join(' · ') + (session.audioOnly ? ' · 仅音频' : '');
+    var trackTitleEl = document.getElementById('playerTrackTitle');
+    if (trackTitleEl && trackTitleEl.dataset.title !== titleText) setTitleText(trackTitleEl, titleText);
+    var topTitleEl = document.getElementById('playerTopTitle');
+    if (topTitleEl && topTitleEl.dataset.title !== topText) setTitleText(topTitleEl, topText);
+    var subEl = document.getElementById('playerSubtitle');
+    if (subEl) { subEl.classList.remove('show'); subEl.textContent = ''; }
+    var miniSubEl = document.getElementById('miniSubtitle');
+    if (miniSubEl) { miniSubEl.classList.remove('show'); miniSubEl.textContent = ''; }
+    recordingSyncFullPlayerCover(session);
+    recordingMiniSetIcon();
+    recordingMiniUpdateProgress(true);
+    requestAnimationFrame(refreshTitleScrollers);
+  }
+
+  function recordingMiniUpdateUi(closeNonRecordingFull) {
     var session = recordingSession;
     if (!session || !session.media) return;
     var mini = document.getElementById('miniPlayer');
     if (!mini) return;
-    mini.classList.remove('hidden');
+    var fp = document.getElementById('fullPlayer');
+    if (fp) {
+      if (closeNonRecordingFull && !fp.classList.contains('recording-mode') && !fp.classList.contains('hidden')) {
+        fp.classList.add('hidden');
+      }
+      fp.classList.add('recording-mode');
+    }
+    var fullOpen = !!(fp && !fp.classList.contains('hidden'));
     mini.classList.add('recording-mode');
+    if (!fullOpen) mini.classList.remove('hidden');
     mini.style.transition = '';
     mini.style.opacity = '';
     mini.style.transform = '';
     mini.style.zIndex = '';
     if (mini._origBg !== undefined) mini.style.background = mini._origBg;
-    var fp = document.getElementById('fullPlayer');
-    if (fp && !fp.classList.contains('hidden')) fp.classList.add('hidden');
     var titleText = session.item.title || '录播';
     var title = document.getElementById('miniTitle');
     if (title) {
@@ -7443,9 +8215,7 @@ self.setCols = function(n) {
       if (textEl._origTop !== undefined) textEl.style.top = textEl._origTop;
       if (textEl._origWidth !== undefined) textEl.style.width = textEl._origWidth;
     }
-    recordingMiniSetIcon();
-    recordingMiniUpdateProgress();
-    requestAnimationFrame(refreshTitleScrollers);
+    recordingSyncFullPlayerUi();
   }
 
   function recordingTogglePlayback() {
@@ -7517,60 +8287,115 @@ self.setCols = function(n) {
 
   function recordingBindMedia(session) {
     var media = session.media;
+    var lastAdvTime = -1;
+    function clearTransientStatus() {
+      recordingClearStatusTimers(session);
+      if (!session.errorShown && session.statusText) recordingSetPageStatus(session, '');
+    }
     media.addEventListener('play', function() {
       if (session !== recordingSession) return;
       recordingPauseOtherAudio();
       recordingMiniSetIcon();
       try { if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'; } catch (e) {}
+      var fp = document.getElementById('fullPlayer');
       var mini = document.getElementById('miniPlayer');
-      if (mini) mini.classList.remove('hidden');
+      if (mini && (!fp || fp.classList.contains('hidden'))) mini.classList.remove('hidden');
     });
     media.addEventListener('pause', function() {
       if (session !== recordingSession) return;
       recordingMiniSetIcon();
+      if (media.readyState >= 2) clearTransientStatus();
       try { if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'; } catch (e) {}
     });
     media.addEventListener('ended', function() {
       if (session !== recordingSession) return;
+      clearTransientStatus();
       recordingMiniSetIcon();
       try { if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'none'; } catch (e) {}
     });
-    ['timeupdate', 'seeking', 'seeked', 'durationchange', 'progress'].forEach(function(ev) {
+    media.addEventListener('timeupdate', function() {
+      if (session !== recordingSession) return;
+      var cur = recordingMediaTime(session);
+      var dur = recordingMediaDuration(session);
+      if ((lastAdvTime >= 0 && cur !== lastAdvTime) || media.readyState >= 3) {
+        recordingClearLoadGuard(session);
+        clearTransientStatus();
+      }
+      lastAdvTime = cur;
+      recordingMiniUpdateProgress();
+      if ('mediaSession' in navigator && isFinite(dur) && dur > 0) {
+        try {
+          navigator.mediaSession.setPositionState({
+            duration: dur,
+            playbackRate: media.playbackRate || 1,
+            position: Math.min(Math.max(0, cur), dur),
+          });
+        } catch (e) {}
+      }
+    });
+    ['seeking', 'seeked', 'durationchange', 'progress'].forEach(function(ev) {
       media.addEventListener(ev, function() {
         if (session !== recordingSession) return;
+        if ((ev === 'seeked' || ev === 'progress') && media.readyState >= 3) {
+          clearTransientStatus();
+        }
         recordingMiniUpdateProgress();
       });
     });
     media.addEventListener('loadstart', function() {
       if (session !== recordingSession || session.errorShown) return;
+      recordingClearStatusTimers(session);
       recordingSetPageStatus(session, recordingLoadingText(session));
     });
     media.addEventListener('waiting', function() {
       if (session !== recordingSession || session.errorShown) return;
-      recordingSetPageStatus(session, '缓冲中…');
+      if (media.paused || media.ended || media.readyState >= 3) return;
+      if (session.waitingTimer) clearTimeout(session.waitingTimer);
+      session.waitingTimer = setTimeout(function() {
+        session.waitingTimer = 0;
+        if (session !== recordingSession || session.errorShown) return;
+        if (!media.paused && !media.ended && media.readyState < 3) {
+          recordingSetPageStatus(session, '缓冲中…');
+        }
+      }, 600);
     });
     media.addEventListener('stalled', function() {
       if (session !== recordingSession || session.errorShown) return;
-      recordingSetPageStatus(session, '网络较慢，正在等待数据…');
+      // Browsers routinely fire `stalled` when their internal read-ahead buffer is
+      // full or between HTTP range chunks even while playback continues smoothly.
+      // Only show a slow-network notice if playback is genuinely starved.
+      if (media.paused || media.ended || media.readyState >= 3) return;
+      if (session.stalledTimer) clearTimeout(session.stalledTimer);
+      var snapTime = recordingMediaTime(session);
+      session.stalledTimer = setTimeout(function() {
+        session.stalledTimer = 0;
+        if (session !== recordingSession || session.errorShown) return;
+        if (!media.paused && !media.ended && media.readyState < 3 && Math.abs(recordingMediaTime(session) - snapTime) < 0.05) {
+          recordingSetPageStatus(session, '网络较慢，正在等待数据…');
+        }
+      }, 1800);
     });
     media.addEventListener('loadedmetadata', function() {
       if (session !== recordingSession) return;
       recordingClearLoadGuard(session);
       recordingStartPlayback(session);
-      recordingMiniUpdateProgress();
+      recordingMiniUpdateProgress(true);
     });
-    ['loadeddata', 'canplay', 'playing'].forEach(function(ev) {
+    ['loadeddata', 'canplay', 'canplaythrough', 'playing'].forEach(function(ev) {
       media.addEventListener(ev, function() {
         if (session !== recordingSession) return;
         recordingClearLoadGuard(session);
-        if (!session.errorShown) recordingSetPageStatus(session, '');
+        clearTransientStatus();
       });
     });
-    media.addEventListener('error', function() { recordingHandleMediaError(session); });
+    media.addEventListener('error', function() {
+      recordingClearStatusTimers(session);
+      recordingHandleMediaError(session);
+    });
   }
 
   function recordingCreateSession(info) {
-    var key = String(info.id) + '|' + String(info.playVariant.ext || '') + '|' + (info.audioElementMode ? 'a' : 'v');
+    var key = String(info.id) + '|' + String(info.playVariant.ext || '') + '|' + (info.audioElementMode ? 'a' : 'v') + '|' + (info.audioOnly ? '1' : '0');
     var media = document.createElement(info.audioElementMode ? 'audio' : 'video');
     media.id = 'recordingMedia';
     media.className = 'recording-media' + (info.audioElementMode ? ' recording-audio' : '');
@@ -7582,6 +8407,7 @@ self.setCols = function(n) {
     var session = {
       key: key, id: info.id, item: info.item, selectedExt: info.selectedVariant.ext,
       playVariant: info.playVariant, audioOnly: !!info.audioOnly, audioElementMode: !!info.audioElementMode,
+      extractingAudioTrack: !!(info.audioOnly && info.playVariant && info.playVariant.kind === 'video'),
       invalidSourceVideo: !!info.invalidSourceVideo, thumbUrl: info.thumbUrl, mediaUrl: info.mediaUrl,
       media: media, started: false, startTime: Number(info.startTime) || 0, shouldPlay: info.shouldPlay !== false,
       statusText: '', errorShown: false, loadGuard: 0
@@ -7594,7 +8420,7 @@ self.setCols = function(n) {
   }
 
   function activateRecordingSession(info) {
-    var key = String(info.id) + '|' + String(info.playVariant.ext || '') + '|' + (info.audioElementMode ? 'a' : 'v');
+    var key = String(info.id) + '|' + String(info.playVariant.ext || '') + '|' + (info.audioElementMode ? 'a' : 'v') + '|' + (info.audioOnly ? '1' : '0');
     var session = recordingSession;
     var reuse = !!(session && session.media && session.key === key);
     var slot;
@@ -7628,7 +8454,7 @@ self.setCols = function(n) {
       else if (session.media.readyState >= 2) recordingSetPageStatus(session, '');
       else recordingSetPageStatus(session, session.statusText || recordingLoadingText(session));
     }
-    recordingMiniUpdateUi();
+    recordingMiniUpdateUi(!reuse);
     return session;
   }
 
@@ -7637,11 +8463,22 @@ self.setCols = function(n) {
     if (!session) return;
     recordingSession = null;
     recordingClearLoadGuard(session);
+    recordingClearStatusTimers(session);
     try { session.media.pause(); } catch (e) {}
     try { session.media.removeAttribute('src'); session.media.load(); } catch (e) {}
     if (session.media.parentNode) session.media.parentNode.removeChild(session.media);
     var mini = document.getElementById('miniPlayer');
-    if (mini) mini.classList.remove('recording-mode');
+    if (mini) {
+      mini.classList.remove('recording-mode');
+      if (!Player.currentTrack) mini.classList.add('hidden');
+    }
+    var fp = document.getElementById('fullPlayer');
+    if (fp && fp.classList.contains('recording-mode')) {
+      fp.classList.remove('recording-mode');
+      if (!Player.currentTrack) fp.classList.add('hidden');
+    }
+    var coverEl = document.getElementById('playerCover');
+    if (coverEl) delete coverEl.dataset.recThumb;
     if (window.NetSwitch && window.NetSwitch.onMediaIdle) window.NetSwitch.onMediaIdle();
   }
 
@@ -7652,19 +8489,40 @@ self.setCols = function(n) {
     try {
       var item = await recordingsApi('/item?id=' + encodeURIComponent(id));
       var params = new URLSearchParams(location.search);
+      var hasExplicitVariant = params.has('variant');
+      var hasExplicitAudio = params.has('audio');
       var wanted = String(params.get('variant') || '').toLowerCase();
       var variants = item.variants || [];
+      var activeSameSession = (recordingSession && recordingSession.media && String(recordingSession.id) === String(item.id))
+        ? recordingSession : null;
+      if (activeSameSession && !hasExplicitVariant && !hasExplicitAudio && activeSameSession.selectedExt) {
+        wanted = String(activeSameSession.selectedExt).toLowerCase();
+      }
       var variant = variants.find(function(v) { return v.ext === wanted; }) ||
         variants.find(function(v) { return v.ext === item.primaryExt; }) || variants[0];
       if (!variant) throw new Error('没有可播放的格式');
       var hasVideo = variants.some(function(v) { return v.kind === 'video'; });
-      var audioOnly = params.get('audio') === '1' && hasVideo;
+      var audioOnly;
+      if (hasExplicitAudio) {
+        audioOnly = params.get('audio') === '1' && hasVideo;
+      } else if (activeSameSession && (!hasExplicitVariant || variant.ext === activeSameSession.selectedExt)) {
+        audioOnly = !!(activeSameSession.audioOnly && hasVideo);
+        if (audioOnly) {
+          try {
+            var keepUrl = '/recordings/' + encodeURIComponent(item.id) + '?variant=' + encodeURIComponent(variant.ext) + '&audio=1';
+            if (location.pathname + location.search !== keepUrl) history.replaceState(history.state, '', keepUrl);
+          } catch (e) {}
+        }
+      } else {
+        audioOnly = false;
+      }
       var videoCodec = String(item.videoCodec || '').toLowerCase();
       var invalidSourceVideo = variant.kind === 'video' && !audioOnly && videoCodec === 'invalid';
       var audioVariant = variants.find(function(v) { return v.kind === 'audio'; });
       var playVariant = audioOnly ? (variant.kind === 'audio' ? variant : (audioVariant || variant)) : variant;
       var audioElementMode = audioOnly || playVariant.kind === 'audio';
-      var mediaUrl = withHelperToken(recordingsEndpoint('/media?id=' + encodeURIComponent(item.id) + '&ext=' + encodeURIComponent(playVariant.ext)));
+      var extractingAudioTrack = !!(audioOnly && playVariant.kind === 'video');
+      var mediaUrl = recordingMediaUrl(item.id, playVariant.ext, audioOnly, playVariant.kind);
       var thumbUrl = withHelperToken(recordingsEndpoint('/thumb?id=' + encodeURIComponent(item.id)));
       var mediaHtml = '<div id="recordingMediaSlot"></div>';
       var variantsHtml = variants.map(function(v) {
@@ -7674,7 +8532,7 @@ self.setCols = function(n) {
       var audioToggleHtml = '';
       if (audioOnly) {
         audioToggleHtml = '<button type="button" class="recording-audio-only-btn" onclick="window.app.recordingToggleAudioOnly()"><span class="material-symbols-rounded">videocam</span>显示视频</button>';
-      } else if (variant.kind === 'video') {
+      } else if (variant.kind === 'video' && item.hasAudio !== false) {
         audioToggleHtml = '<button type="button" class="recording-audio-only-btn" onclick="window.app.recordingToggleAudioOnly()"><span class="material-symbols-rounded">headphones</span>仅播放音频</button>';
       }
       recordingPlayerState = { id: item.id, item: item, selectedVariant: variant, playVariant: playVariant, audioOnly: audioOnly };
@@ -7684,7 +8542,7 @@ self.setCols = function(n) {
       var actionsHtml = audioToggleHtml ? '<div class="recording-player-actions">' + audioToggleHtml + '</div>' : '';
       var variantsRowHtml = variants.length > 1 ? '<div class="recording-variant-row">' + variantsHtml + '</div>' : '';
       var mediaBlockHtml = '<div class="recording-player-media">' + mediaHtml + '<div id="recordingMediaStatus" class="recording-media-status show">' +
-        (invalidSourceVideo ? '这个录播文件尚未处理完或已损坏，正在检查…' : (audioElementMode ? '正在加载音频…' : '正在加载视频…')) + '</div></div>';
+        (invalidSourceVideo ? '这个录播文件尚未处理完或已损坏，正在检查…' : (extractingAudioTrack ? '正在提取纯音轨…' : (audioElementMode ? '正在加载音频…' : '正在加载视频…'))) + '</div></div>';
       if (audioElementMode) {
         content.innerHTML = '<div class="recording-player-page recording-player-audio fade-in">' +
           '<div class="recording-audio-hero">' +
@@ -8065,7 +8923,15 @@ self.setCols = function(n) {
     if (Object.keys(changes).length===0) { toast('没有需要保存的更改'); return; }
     try { await API.saveConfig(changes); Object.keys(changes).forEach(function(k) { adminConfig[k] = changes[k]; }); toast('配置已保存'); } catch(e) { toast('保存失败: ' + e.message,'error'); }
   };
+  var dialogCloseTimer = 0;
+  function onDialogKeyDown(e) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      self.closeDialog();
+    }
+  }
   function showDialog(html) {
+    if (dialogCloseTimer) { clearTimeout(dialogCloseTimer); dialogCloseTimer = 0; }
     var old = document.getElementById('dialogContainer');
     if (old) old.remove();
     var div = document.createElement('div');
@@ -8076,76 +8942,217 @@ self.setCols = function(n) {
       if (!dlg.getAttribute('data-glass-variant')) dlg.setAttribute('data-glass-variant', 'sheet');
     });
     document.body.appendChild(div);
+    document.addEventListener('keydown', onDialogKeyDown);
+    var overlay = div.querySelector('.dialog-overlay');
+    if (overlay) {
+      void overlay.offsetHeight;
+      requestAnimationFrame(function() {
+        if (overlay.isConnected) overlay.classList.add('dialog-open');
+      });
+    }
   }
-  self.closeDialog = function() { var old = document.getElementById('dialogContainer'); if (old) old.remove(); };
+  self.closeDialog = function() {
+    document.removeEventListener('keydown', onDialogKeyDown);
+    var old = document.getElementById('dialogContainer');
+    if (!old) return;
+    var overlay = old.querySelector('.dialog-overlay');
+    if (!overlay || overlay.classList.contains('dialog-closing')) {
+      old.remove();
+      return;
+    }
+    overlay.classList.remove('dialog-open');
+    overlay.classList.add('dialog-closing');
+    if (dialogCloseTimer) clearTimeout(dialogCloseTimer);
+    dialogCloseTimer = setTimeout(function() {
+      dialogCloseTimer = 0;
+      if (old.isConnected) old.remove();
+    }, 220);
+  };
 
   // ==================== 播放器 (Apple Music style) ====================
-  var currentLyric = [], lyricActiveIndex = -1;
+  var currentLyric = [], lyricActiveIndex = -1, subtitleLoadSeq = 0;
   var playerTransitionActive = false;
   var seekDragging = false, seekDragRaf = 0, seekDragLastPct = 0;
   var globalPageAudio = [];
 
   function parseLyric(text) {
-    if (!text || !text.trim()) return [];
-    var t = text.trim(), lines = [];
+    if (!text) return [];
+    var t = String(text).replace(/^\uFEFF+/, '').replace(/\r\n?/g, '\n').trim();
+    if (!t) return [];
+    var hasArrow = /(?:^|\n)\s*(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?\s*-->\s*(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?/.test(t);
+    var lines = [];
     if (/^WEBVTT/i.test(t)) lines = parseVTT(t);
-    else if (/^\d+\s*[\r\n]/.test(t) || /-->/ .test(t.replace(/\r\n/g,'\n').split('\n')[0] || '')) lines = parseSRT(t);
+    else if (hasArrow) lines = parseSRT(t);
+    else if (/(?:^|\n)\s*Dialogue\s*:/i.test(t)) lines = parseASS(t);
     else lines = parseLRC(t);
-    lines.sort(function(a,b) { return a.start - b.start; });
+
+    // Fallback across formats if primary detector yielded nothing (e.g. numbered LRC or non-standard headers)
+    if (!lines.length) lines = parseLRC(t);
+    if (!lines.length) lines = parseSRT(t);
+    if (!lines.length) lines = parseVTT(t);
+    if (!lines.length) lines = parseASS(t);
+
+    lines.sort(function(a, b) { return a.start - b.start; });
     return lines;
   }
+  function parseFracSeconds(raw) {
+    if (!raw) return 0;
+    var s = String(raw);
+    if (s.length === 1) return parseInt(s, 10) / 10;
+    if (s.length === 2) return parseInt(s, 10) / 100;
+    return parseInt(s.slice(0, 3), 10) / 1000;
+  }
+  function cleanSubtitleLine(raw) {
+    return String(raw || '')
+      .replace(/\{\\[^}]*\}/g, '')
+      .replace(/<[^>]+>/g, '')
+      .replace(/\\N|\\n/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
   function parseLRC(text) {
-    var result = [], re = /\[(\d{2}):(\d{2})(?:[.:](\d{2,3}))?\]\s*(.*)/g, match;
-    while ((match = re.exec(text)) !== null) { var min = parseInt(match[1],10), sec = parseInt(match[2],10), ms = match[3] ? parseInt(match[3],10) : 0; if (ms < 100) ms *= 10; var time = min*60+sec+ms/1000, txt = (match[4]||'').trim(); if (txt) result.push({start:time,text:txt}); }
-    for (var i = 0; i < result.length; i++) result[i].end = (i+1<result.length) ? result[i+1].start : result[i].start+5;
+    var offsetSec = 0;
+    var offMatch = /\[offset:\s*([+-]?\d+)\s*\]/i.exec(text);
+    if (offMatch) offsetSec = (parseInt(offMatch[1], 10) || 0) / 1000;
+
+    var events = [];
+    var tagRe = /\[(?:(\d+):)?(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+    var rawLines = text.split('\n');
+    for (var li = 0; li < rawLines.length; li++) {
+      var line = rawLines[li];
+      tagRe.lastIndex = 0;
+      var stamps = [];
+      var m;
+      while ((m = tagRe.exec(line)) !== null) {
+        var hr = m[1] ? parseInt(m[1], 10) : 0;
+        var min = parseInt(m[2], 10);
+        var sec = parseInt(m[3], 10);
+        var frac = parseFracSeconds(m[4]);
+        var t = Math.max(0, hr * 3600 + min * 60 + sec + frac + offsetSec);
+        stamps.push(t);
+      }
+      if (!stamps.length) continue;
+      var txt = cleanSubtitleLine(line.replace(tagRe, ''));
+      for (var si = 0; si < stamps.length; si++) {
+        events.push({ start: stamps[si], text: txt });
+      }
+    }
+    events.sort(function(a, b) { return a.start - b.start; });
+    var result = [];
+    for (var i = 0; i < events.length; i++) {
+      var ev = events[i];
+      if (!ev.text) continue; // Blank timestamp line acts purely as an end marker for the previous line
+      var nextStart = (i + 1 < events.length) ? events[i + 1].start : (ev.start + 6);
+      if (nextStart <= ev.start) nextStart = ev.start + 5;
+      result.push({ start: ev.start, end: nextStart, text: ev.text });
+    }
     return result;
   }
+  function parseCueTimestamp(h, m, s, frac) {
+    var hr = h ? parseInt(h, 10) : 0;
+    return hr * 3600 + parseInt(m, 10) * 60 + parseInt(s, 10) + parseFracSeconds(frac);
+  }
   function cueText(block) {
-    var lines = block.replace(/\r\n/g, '\n').split('\n');
+    var lines = block.replace(/\r\n?/g, '\n').split('\n');
     var arrow = -1;
     for (var i = 0; i < lines.length; i++) {
       if (lines[i].indexOf('-->') !== -1) { arrow = i; break; }
     }
     if (arrow === -1) return '';
-    return lines.slice(arrow + 1).map(function(l) {
-      return l.replace(/<[^>]+>/g, '').trim();
-    }).filter(Boolean).join(' ');
+    return lines.slice(arrow + 1).map(cleanSubtitleLine).filter(Boolean).join(' ');
   }
   function parseVTT(text) {
-    var result = [], blocks = text.replace(/\r\n/g,'\n').split(/\n\n+/), timeRe = /(\d{2}):(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[.,](\d{3})/;
-    for (var i=0;i<blocks.length;i++) { var block=blocks[i].trim(), m=block.match(timeRe); if (!m) continue; var sh=parseInt(m[1],10),sm=parseInt(m[2],10),ss=parseInt(m[3],10),sms=parseInt(m[4],10),eh=parseInt(m[5],10),em=parseInt(m[6],10),es=parseInt(m[7],10),ems=parseInt(m[8],10); var start=sh*3600+sm*60+ss+sms/1000, end=eh*3600+em*60+es+ems/1000; var txt = cueText(block); if (txt) result.push({start:start,end:end,text:txt}); }
+    var result = [];
+    var blocks = text.replace(/\r\n?/g, '\n').split(/\n{2,}/);
+    var timeRe = /(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?/;
+    for (var i = 0; i < blocks.length; i++) {
+      var block = blocks[i].trim();
+      var m = block.match(timeRe);
+      if (!m) continue;
+      var start = parseCueTimestamp(m[1], m[2], m[3], m[4]);
+      var end = parseCueTimestamp(m[5], m[6], m[7], m[8]);
+      if (end <= start) end = start + 3;
+      var txt = cueText(block);
+      if (txt) result.push({ start: start, end: end, text: txt });
+    }
     return result;
   }
   function parseSRT(text) {
-    var result = [], blocks = text.replace(/\r\n/g,'\n').split(/\n\n+/), timeRe = /(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})/;
-    for (var i=0;i<blocks.length;i++) { var block=blocks[i].trim(), m=block.match(timeRe); if (!m) continue; var sh=parseInt(m[1],10),sm=parseInt(m[2],10),ss=parseInt(m[3],10),sms=parseInt(m[4],10),eh=parseInt(m[5],10),em=parseInt(m[6],10),es=parseInt(m[7],10),ems=parseInt(m[8],10); var start=sh*3600+sm*60+ss+sms/1000, end=eh*3600+em*60+es+ems/1000; var txt = cueText(block); if (txt) result.push({start:start,end:end,text:txt}); }
+    return parseVTT(text);
+  }
+  function parseASS(text) {
+    var result = [];
+    var rawLines = text.split('\n');
+    var re = /^Dialogue\s*:\s*[^,]*,\s*(\d+):(\d{2}):(\d{2})[.,](\d{1,3})\s*,\s*(\d+):(\d{2}):(\d{2})[.,](\d{1,3})\s*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,(.*)$/i;
+    for (var i = 0; i < rawLines.length; i++) {
+      var m = re.exec(rawLines[i].trim());
+      if (!m) continue;
+      var start = parseCueTimestamp(m[1], m[2], m[3], m[4]);
+      var end = parseCueTimestamp(m[5], m[6], m[7], m[8]);
+      if (end <= start) end = start + 3;
+      var txt = cleanSubtitleLine(m[9]);
+      if (txt) result.push({ start: start, end: end, text: txt });
+    }
     return result;
   }
-  function formatTime(sec) { if (!sec||isNaN(sec)) return '0:00'; var n=sec<0; sec=Math.abs(sec); return (n?'-':'') + Math.floor(sec/60)+':'+String(Math.floor(sec%60)).padStart(2,'0'); }
-  function loadSubtitle(subHash) {
-    if (!subHash || (self.getSubtitleOff && self.getSubtitleOff())) return;
-    API.fetchText(subHash).then(function(text) {
-      currentLyric = parseLyric(text);
-      if (fullChinese) {
-        zhSubtitlePrefetchCursor = 0;
-        prefetchSubtitleWindow(0);
+  function formatTime(sec) {
+    if (!sec || isNaN(sec)) return '0:00';
+    var n = sec < 0;
+    sec = Math.floor(Math.abs(sec));
+    var h = Math.floor(sec / 3600);
+    var m = Math.floor((sec % 3600) / 60);
+    var s = sec % 60;
+    if (h > 0) return (n ? '-' : '') + h + ':' + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+    return (n ? '-' : '') + m + ':' + String(s).padStart(2, '0');
+  }
+  function loadSubtitle(subHashOrList) {
+    var list = Array.isArray(subHashOrList)
+      ? subHashOrList.filter(Boolean)
+      : (subHashOrList ? [subHashOrList] : []);
+    if (!list.length || (self.getSubtitleOff && self.getSubtitleOff())) return;
+    var mySeq = ++subtitleLoadSeq;
+    function tryNext(idx) {
+      if (mySeq !== subtitleLoadSeq) return;
+      if (idx >= list.length) {
+        currentLyric = [];
+        syncLyric(Player.currentTime);
+        return;
       }
-      syncLyric(Player.currentTime);
-      // Force mini subtitle visible immediately if syncLyric already set text
-      if (currentLyric.length) {
-        var miniSubEl = document.getElementById('miniSubtitle');
-        if (miniSubEl && miniSubEl.textContent.trim() && !miniSubEl.classList.contains('show')) {
-          miniSubEl.classList.add('show');
+      API.fetchText(list[idx]).then(function(text) {
+        if (mySeq !== subtitleLoadSeq) return;
+        var parsed = parseLyric(text);
+        if (!parsed.length && idx + 1 < list.length) {
+          tryNext(idx + 1);
+          return;
         }
-      }
-    }).catch(function() { currentLyric = []; });
+        currentLyric = parsed;
+        if (fullChinese && currentLyric.length) {
+          zhSubtitlePrefetchCursor = 0;
+          prefetchSubtitleWindow(0);
+        }
+        syncLyric(Player.currentTime);
+        if (currentLyric.length) {
+          var miniSubEl = document.getElementById('miniSubtitle');
+          if (miniSubEl && miniSubEl.textContent.trim() && !miniSubEl.classList.contains('show')) {
+            miniSubEl.classList.add('show');
+          }
+        }
+      }).catch(function() {
+        if (mySeq !== subtitleLoadSeq) return;
+        tryNext(idx + 1);
+      });
+    }
+    tryNext(0);
   }
   function syncLyric(curTime) {
     var subEl=document.getElementById('playerSubtitle'), miniSubEl=document.getElementById('miniSubtitle');
     if (!currentLyric.length) { if (subEl) subEl.classList.remove('show'); if (miniSubEl) miniSubEl.classList.remove('show'); return; }
     var active=-1;
     for (var i=0;i<currentLyric.length;i++) { if (curTime>=currentLyric[i].start && curTime<(currentLyric[i].end||currentLyric[i].start+10)) { active=i; break; } }
-    if (active===-1 && currentLyric.length>0 && curTime>=currentLyric[currentLyric.length-1].start) active=currentLyric.length-1;
+    if (active===-1 && currentLyric.length>0) {
+      var lastCue = currentLyric[currentLyric.length-1];
+      if (curTime>=lastCue.start && (!lastCue.end || curTime<lastCue.end)) active=currentLyric.length-1;
+    }
     if (fullChinese && active>=0 && active + 4 >= zhSubtitlePrefetchCursor) {
       prefetchSubtitleWindow(Math.max(active, zhSubtitlePrefetchCursor));
     }
@@ -8869,7 +9876,7 @@ self.setCols = function(n) {
     document.getElementById('playerSubtitle').classList.remove('show');
     document.getElementById('miniSubtitle').classList.remove('show');
     // Ensure mini is visible without animation (callers handle the entrance)
-    if (Player.currentTrack) {
+    if (Player.currentTrack || recordingUiActive()) {
       var mini = document.getElementById('miniPlayer');
       mini.classList.remove('hidden');
       mini.style.transform = '';
@@ -9031,6 +10038,10 @@ self.setCols = function(n) {
 
   self.onTrackChange = function(t) {
     if (recordingUiActive()) stopRecordingSession();
+    var fp = document.getElementById('fullPlayer');
+    if (fp) fp.classList.remove('recording-mode');
+    var coverReset = document.getElementById('playerCover');
+    if (coverReset) delete coverReset.dataset.recThumb;
     netAudioTrackChanged();
     endCoverFlight();
     setTitleText(document.getElementById('playerTrackTitle'), t.title || '');
@@ -9081,10 +10092,27 @@ self.setCols = function(n) {
     document.getElementById('playerPlay').querySelector('span').textContent = icon;
     document.getElementById('miniPlay').querySelector('span').textContent = icon;
     requestAnimationFrame(refreshTitleScrollers);
-    currentLyric = []; lyricActiveIndex = -1;
+    currentLyric = []; lyricActiveIndex = -1; subtitleLoadSeq++;
     document.getElementById('playerSubtitle').classList.remove('show');
     document.getElementById('miniSubtitle').classList.remove('show');
-    if (t.lyricHash) { loadSubtitle(t.lyricHash); }
+    if (t.lyricHashes && t.lyricHashes.length) {
+      loadSubtitle(t.lyricHashes);
+    } else if (t.lyricHash) {
+      loadSubtitle(t.lyricHash);
+    } else if (t.workId && !t._lyricResolved && !(self.getSubtitleOff && self.getSubtitleOff())) {
+      t._lyricResolved = true;
+      var trackRef = t;
+      API.getTracks(t.workId).then(function(tree) {
+        if (!tree || !Array.isArray(tree)) return;
+        var resolver = buildWorkSubtitleResolver(tree);
+        var hashes = resolver.resolveHashes(trackRef);
+        if (hashes.length) {
+          trackRef.lyricHash = hashes[0];
+          trackRef.lyricHashes = hashes;
+          if (Player.currentTrack === trackRef) loadSubtitle(hashes);
+        }
+      }).catch(function() {});
+    }
     // Reset progress bar to 0 for the new track
     self.updateProgress(0, 0, 0);
     syncTrackPlayingState();
@@ -9235,6 +10263,16 @@ self.setCols = function(n) {
       seekDragRaf = requestAnimationFrame(function() {
         seekEl.value = pct;
         seekEl.style.setProperty('--progress-pct', pct + '%');
+        var dur = recordingUiActive()
+          ? recordingMediaDuration(recordingSession)
+          : (Player.duration || (Player.currentTrack && Player.currentTrack.duration) || 0);
+        if (dur > 0) {
+          var cur = (pct / 100) * dur;
+          var ct = document.getElementById('playerCurTime');
+          if (ct) ct.textContent = formatTime(cur);
+          var dt = document.getElementById('playerDurTime');
+          if (dt) dt.textContent = formatTime(-(Math.max(0, dur - cur)));
+        }
       });
     }
     seekEl.addEventListener('pointerdown', function(e) {
@@ -9338,10 +10376,21 @@ self.setCols = function(n) {
   self.nextTrack = function() { Player.nextTrack(); };
   self.seek = function(v) {
     seekHoldUntil = Date.now() + 1200;
+    if (recordingUiActive()) { recordingSeekPercent(v); return; }
     Player.seek(v);
   };
-  self.skipBackward = function() { var sec = self.getRewindSeek(); seekHoldUntil = Date.now() + 500; Player.seekToTime(Player.currentTime - sec); };
-  self.skipForward = function() { var sec = self.getForwardSeek(); seekHoldUntil = Date.now() + 500; Player.seekToTime(Player.currentTime + sec); };
+  self.skipBackward = function() {
+    var sec = self.getRewindSeek();
+    seekHoldUntil = Date.now() + 500;
+    if (recordingUiActive()) { recordingSeekToTime(recordingMediaTime(recordingSession) - sec); return; }
+    Player.seekToTime(Player.currentTime - sec);
+  };
+  self.skipForward = function() {
+    var sec = self.getForwardSeek();
+    seekHoldUntil = Date.now() + 500;
+    if (recordingUiActive()) { recordingSeekToTime(recordingMediaTime(recordingSession) + sec); return; }
+    Player.seekToTime(Player.currentTime + sec);
+  };
   self.togglePlayerMoreMenu = function() {
     var menu = document.getElementById('playerMoreMenu');
     if (!menu) return;
@@ -9375,6 +10424,15 @@ self.setCols = function(n) {
     toast('已隐藏歌词');
   };
   self.goToCurrentWork = function() {
+    if (recordingUiActive()) {
+      var rs = recordingSession;
+      self.collapsePlayer();
+      var target = '/recordings/' + encodeURIComponent(String(rs.id)) +
+        '?variant=' + encodeURIComponent(String(rs.selectedExt || (rs.playVariant && rs.playVariant.ext) || '')) +
+        (rs.audioOnly ? '&audio=1' : '&audio=0');
+      if (location.pathname + location.search !== target) navigate(target);
+      return;
+    }
     if (Player.currentTrack && Player.currentTrack.workId) {
       self.collapsePlayer();
       navigate('/work/' + Player.currentTrack.workId);
@@ -9685,7 +10743,7 @@ self.setCols = function(n) {
       els.tabBar.style.transition = animate ? ('opacity ' + fastTrans) : 'none';
       els.tabBar.style.opacity = String(dockFade);
     }
-    if (els.mini && Player.currentTrack) {
+    if (els.mini && (Player.currentTrack || recordingUiActive())) {
       els.mini.classList.remove('hidden');
       els.mini.style.transition = animate ? ('transform ' + trans + ', opacity ' + fastTrans) : 'none';
       els.mini.style.transform = p <= 0.001 ? '' : ('translate3d(0,' + miniLift.toFixed(1) + 'px,0) scale(' + (1 + p * 0.025).toFixed(4) + ')');
@@ -9712,7 +10770,7 @@ self.setCols = function(n) {
     clearPlayerTransitionTimer();
     endCoverFlight();
     var els = playerSheetElements();
-    if (els.mini && Player.currentTrack) {
+    if (els.mini && (Player.currentTrack || recordingUiActive())) {
       els.mini.classList.add('hidden');
       els.mini.style.transition = '';
       els.mini.style.opacity = '';
@@ -9756,7 +10814,7 @@ self.setCols = function(n) {
     if (els.content) { els.content.style.transition = ''; els.content.style.transform = ''; els.content.style.transformOrigin = ''; els.content.style.borderRadius = ''; }
     if (els.topbar) { els.topbar.style.transition = ''; els.topbar.style.opacity = ''; }
     if (els.tabBar) { els.tabBar.style.transition = ''; els.tabBar.style.opacity = ''; }
-    if (els.mini && Player.currentTrack) {
+    if (els.mini && (Player.currentTrack || recordingUiActive())) {
       els.mini.classList.remove('hidden');
       els.mini.style.transition = '';
       els.mini.style.opacity = '';
@@ -9842,12 +10900,7 @@ self.setCols = function(n) {
 
   self.expandPlayer = function(fromDrag) {
     if (recordingUiActive()) {
-      var rs = recordingSession;
-      var target = '/recordings/' + encodeURIComponent(String(rs.id)) +
-        '?variant=' + encodeURIComponent(String(rs.selectedExt || (rs.playVariant && rs.playVariant.ext) || '')) +
-        (rs.audioOnly ? '&audio=1' : '');
-      if (location.pathname + location.search !== target) navigate(target);
-      return;
+      recordingSyncFullPlayerUi();
     }
     return expandPlayer(fromDrag);
   };
@@ -9860,7 +10913,6 @@ self.setCols = function(n) {
   var MINI_GESTURE_DEAD_ZONE = 10;
   self.miniSeekDown = function(e) {
     if (e.target.closest('#miniPlay, #miniNext')) return;
-    if (recordingUiActive()) return;
     var miniEl = document.getElementById('miniPlayer');
     if (!miniEl) return;
     var rect = miniEl.getBoundingClientRect();
@@ -9873,12 +10925,15 @@ self.setCols = function(n) {
     miniRectCache = rect;
     miniStartX = e.clientX;
     miniStartY = e.clientY;
-    miniStartSeconds = Player.currentTime || 0;
+    var isRec = recordingUiActive();
+    miniStartSeconds = isRec ? recordingMediaTime(recordingSession) : (Player.currentTime || 0);
     miniExpandDy = 0;
     miniExpandPendingDy = 0;
     if (miniExpandRaf) { cancelAnimationFrame(miniExpandRaf); miniExpandRaf = 0; }
-    miniStartPct = (Player.currentTrack && Player.currentTrack.duration)
-      ? (Player.currentTime / Player.currentTrack.duration) * 100 : 0;
+    var activeDur = isRec
+      ? recordingMediaDuration(recordingSession)
+      : ((Player.currentTrack && Player.currentTrack.duration) || Player.duration || 0);
+    miniStartPct = activeDur ? (miniStartSeconds / activeDur) * 100 : 0;
     miniLastPct = miniStartPct;
     // Save original (untransformed) mini cover & title rects for expandPlayer to use
     var mc = document.getElementById('miniCover');
@@ -9906,6 +10961,7 @@ self.setCols = function(n) {
     // Detect expand gesture: mainly vertical, upward > 12px, and not already seeking
     if (!miniDragged && !miniExpandGesture && dy > 12 && dy > absX * 1.1) {
       miniExpandGesture = true; miniGestureEverActive = true;
+      if (recordingUiActive()) recordingSyncFullPlayerUi();
       // Keep the gesture GPU-only: the whole mini and full player crossfade.
       var fpSetup = document.getElementById('fullPlayer');
       if (fpSetup) { fpSetup.style.transition = 'none'; fpSetup.style.pointerEvents = 'none'; }
@@ -9946,7 +11002,9 @@ self.setCols = function(n) {
     if (miniDragged) {
       cancelAnimationFrame(miniSeekRaf);
       var deltaX = dx;
-      var dur = Player.currentTrack ? Player.currentTrack.duration : 0;
+      var dur = recordingUiActive()
+        ? recordingMediaDuration(recordingSession)
+        : ((Player.currentTrack && Player.currentTrack.duration) || Player.duration || 0);
       var deltaPct = dur && miniRectCache.width ? (deltaX / miniRectCache.width) * 100 : 0;
       miniLastPct = Math.max(0, Math.min(100, miniStartPct + deltaPct));
       var p = miniLastPct;
@@ -9991,7 +11049,7 @@ self.setCols = function(n) {
     if (miniExpandGesture) {
       var miniEl = document.getElementById('miniPlayer');
       if (miniExpandDy > 80) {
-        expandPlayer(true);
+        self.expandPlayer(true);
       } else {
         playerTransitionActive = true;
         requestAnimationFrame(function() {
@@ -10009,7 +11067,7 @@ self.setCols = function(n) {
       document.addEventListener('click', function(e) { e.stopPropagation(); e.preventDefault(); }, { once: true, capture: true });
     } else if (!miniGestureEverActive) {
       // Only expand if no gesture was ever active (simple tap, no drag at all)
-      expandPlayer();
+      self.expandPlayer();
     }
     miniDragged = false;
   }
@@ -10166,8 +11224,26 @@ self.setCols = function(n) {
   document.addEventListener('mouseup', finishMenuSliderAdjust, true);
   window.addEventListener('blur', finishMenuSliderAdjust);
 
-  var toastTimer;
-  function toast(msg, type) { clearTimeout(toastTimer); var el = $('#toast'); el.textContent = msg; el.className = 'show ' + (type || ''); toastTimer = setTimeout(function() { el.className = ''; }, 3000); }
+  var toastTimer, toastBumpTimer;
+  function toast(msg, type) {
+    clearTimeout(toastTimer);
+    clearTimeout(toastBumpTimer);
+    var el = $('#toast');
+    if (!el) return;
+    var alreadyShown = el.classList.contains('show');
+    el.textContent = msg;
+    el.classList.add('liquid-glass', 'show');
+    el.classList.toggle('error', type === 'error');
+    if (alreadyShown) {
+      el.classList.remove('toast-bump');
+      void el.offsetWidth;
+      el.classList.add('toast-bump');
+      toastBumpTimer = setTimeout(function() { el.classList.remove('toast-bump'); }, 320);
+    }
+    toastTimer = setTimeout(function() {
+      el.classList.remove('show', 'toast-bump');
+    }, 3000);
+  }
   self.toast = toast;
 
   function idNumberToCode(num) {
@@ -10283,6 +11359,7 @@ self.setCols = function(n) {
       dismissActive = false;
       dismissMoved = false;
       seekDragging = false;
+      if (cancelBottomDockScrubFn) cancelBottomDockScrubFn();
       unbindWindowDismissMouse();
       cancelAnimationFrame(seekDragRaf);
       if (dismissRaf) { cancelAnimationFrame(dismissRaf); dismissRaf = 0; }
@@ -10338,6 +11415,9 @@ self.setCols = function(n) {
       return;
     }
     // Visible again: show exactly one player surface and sync the UI with the audio element.
+    if (typeof self.checkTranslateStatus === 'function') {
+      setTimeout(function() { self.checkTranslateStatus(); }, 250);
+    }
     if (!Player.currentTrack && !recordingUiActive()) {
       if (fp) fp.classList.add('hidden');
       if (miniEl) miniEl.classList.add('hidden');
@@ -10365,9 +11445,14 @@ self.setCols = function(n) {
     var mTtlV = document.getElementById('miniTitle');
     if (mTtlV) mTtlV.style.transition = '';
     if (recordingUiActive()) {
-      if (fp) fp.classList.add('hidden');
-      if (miniEl) miniEl.classList.remove('hidden');
-      recordingMiniUpdateUi();
+      if (fullOpen) {
+        if (miniEl) miniEl.classList.add('hidden');
+        if (fp) fp.classList.remove('hidden');
+      } else {
+        if (fp) fp.classList.add('hidden');
+        if (miniEl) miniEl.classList.remove('hidden');
+      }
+      recordingMiniUpdateUi(false);
       return;
     }
     if (fullOpen) {
@@ -10689,7 +11774,7 @@ self.setCols = function(n) {
       var h = el.clientHeight || Math.round(rect.height);
       if (w < 14 || h < 14) continue;
       alive.add(el);
-      if (bottomDockTransitioning && (el.id === 'bottomTabBar' || el.id === 'miniPlayer')) continue;
+      if ((bottomDockTransitioning || bottomDockScrubbing) && (el.id === 'bottomTabBar' || el.id === 'miniPlayer')) continue;
       var rec = ensureGlassLensRecord(el);
       if (!rec) continue;
       var radius = glassLensRadiusPx(el, w, h);
@@ -10866,5 +11951,8 @@ window.app = App;
     if (msg) setTimeout(function() { if (window.app && window.app.toast) window.app.toast(msg); }, 180);
     if (location.pathname === '/login' || location.pathname === '/register') return;
     if (typeof Player.restoreSession === 'function') Player.restoreSession();
+    if (typeof App.checkTranslateStatus === 'function') {
+      setTimeout(function() { App.checkTranslateStatus(); }, 400);
+    }
   }, function() {});
 });

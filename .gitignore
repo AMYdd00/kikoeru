@@ -162,6 +162,7 @@ translate-helper/package-lock.json
 .credentials.key
 backups/
 translate-helper/.credentials.key
+translate-helper/.active-translate-job.json
 translate-helper/logs/
 translate-helper/*.log
 translate-helper/latest.log

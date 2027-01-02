@@ -51,6 +51,10 @@ const RUNNING_STATES = new Set(['starting', 'running', 'cancelling']);
 let currentJob = null;
 const jobQueue = [];
 const MAX_QUEUED_JOBS = 20;
+const ACTIVE_JOB_STATE_FILE = path.join(BASE, '.active-translate-job.json');
+let externalInferWaitTimer = null;
+let lastOrphanAttachProbeAt = 0;
+let orphanAttachInFlight = null;
 
 function extOf(file) {
   return path.extname(file).slice(1).toLowerCase();
@@ -176,6 +180,94 @@ function parseTimestamp(text) {
   return Number.isFinite(end) ? end : null;
 }
 
+function parseVadChunkLine(text) {
+  const m = /Smart VAD chunk\s+(\d+)\/(\d+)\s*:\s*(?:(\d+):)?(\d+):(\d+(?:[.,]\d+)?)\s*-->\s*(?:(\d+):)?(\d+):(\d+(?:[.,]\d+)?)/i.exec(text);
+  if (!m) return null;
+  const idx = Number(m[1]);
+  const total = Number(m[2]);
+  const start = (+(m[3] || 0)) * 3600 + (+m[4]) * 60 + (+String(m[5]).replace(',', '.'));
+  const end = (+(m[6] || 0)) * 3600 + (+m[7]) * 60 + (+String(m[8]).replace(',', '.'));
+  return {
+    index: idx,
+    total,
+    start: Number.isFinite(start) ? start : 0,
+    end: Number.isFinite(end) ? end : 0,
+  };
+}
+
+function readLogHeadSync(logPath) {
+  let fd = null;
+  try {
+    const st = fs.statSync(logPath);
+    if (!st.size) return { size: 0, head: '' };
+    const len = Math.min(256, st.size);
+    const buf = Buffer.alloc(len);
+    fd = fs.openSync(logPath, 'r');
+    const n = fs.readSync(fd, buf, 0, len, 0);
+    return { size: st.size, head: buf.slice(0, n).toString('base64') };
+  } catch (e) {
+    return { size: 0, head: '' };
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch (_) {}
+    }
+  }
+}
+
+async function readLogHeadAsync(logPath, stSize) {
+  let fh = null;
+  try {
+    if (!stSize) return '';
+    const len = Math.min(256, stSize);
+    const buf = Buffer.alloc(len);
+    fh = await fsp.open(logPath, 'r');
+    const { bytesRead } = await fh.read(buf, 0, len, 0);
+    return buf.slice(0, bytesRead).toString('base64');
+  } catch (e) {
+    return '';
+  } finally {
+    if (fh) {
+      try { await fh.close(); } catch (_) {}
+    }
+  }
+}
+
+function saveActiveJobState(job) {
+  if (!job) return;
+  try {
+    const payload = {
+      id: job.id,
+      workId: job.workId,
+      workDir: job.workDir,
+      folder: job.folder,
+      owner: job.owner,
+      startedAt: job.startedAt,
+      partialNote: job.partialNote || '',
+    };
+    fs.writeFileSync(ACTIVE_JOB_STATE_FILE, JSON.stringify(payload), 'utf8');
+  } catch (e) {}
+}
+
+function clearActiveJobState(jobId) {
+  try {
+    if (!fs.existsSync(ACTIVE_JOB_STATE_FILE)) return;
+    if (jobId) {
+      const saved = JSON.parse(fs.readFileSync(ACTIVE_JOB_STATE_FILE, 'utf8'));
+      if (saved && saved.id && saved.id !== jobId) return;
+    }
+    fs.unlinkSync(ACTIVE_JOB_STATE_FILE);
+  } catch (e) {}
+}
+
+function loadActiveJobState() {
+  try {
+    if (!fs.existsSync(ACTIVE_JOB_STATE_FILE)) return null;
+    return JSON.parse(fs.readFileSync(ACTIVE_JOB_STATE_FILE, 'utf8'));
+  } catch (e) {
+    return null;
+  }
+}
+
 function jobElapsed(job) {
   const start = job.startedAt || job.queuedAt || Date.now();
   return Math.max(0, ((job.finishedAt || Date.now()) - start) / 1000);
@@ -186,9 +278,15 @@ function refreshDurations(job) {
 }
 
 function probeAllDurations(job) {
+  if (!job || !job.files.length) {
+    if (job) job.durationsReady = true;
+    return;
+  }
   let index = 0;
+  let completed = 0;
+  const total = job.files.length;
   const worker = () => {
-    if (!job || job.state === 'cancelled' || job.finishedAt || index >= job.files.length) return;
+    if (!job || job.state === 'cancelled' || job.finishedAt || index >= total) return;
     const file = job.files[index++];
     probeDuration(file).then(seconds => {
       if (job.state === 'cancelled' || job.finishedAt) return;
@@ -196,10 +294,15 @@ function probeAllDurations(job) {
         job.durations.set(file, seconds);
         refreshDurations(job);
       }
+      completed++;
+      if (completed >= total) {
+        job.durationsReady = true;
+      }
       worker();
     });
   };
-  for (let i = 0; i < 3; i++) worker();
+  const concurrency = Math.min(3, total);
+  for (let i = 0; i < concurrency; i++) worker();
 }
 
 function subtitleCoverage(files, audioFiles) {
@@ -241,15 +344,196 @@ async function runningInferProcessesAsync() {
   }
 }
 
+async function runningInferProcessDetailsAsync() {
+  const pids = await runningInferProcessesAsync();
+  if (!pids.length) return [];
+  const psExe = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  try {
+    const { stdout } = await execFileAsync(psExe, [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+      "Get-CimInstance Win32_Process -Filter \"Name='infer.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress",
+    ], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+    const trimmed = String(stdout || '').trim();
+    if (!trimmed) return pids.map(pid => ({ pid, commandLine: '' }));
+    const parsed = JSON.parse(trimmed);
+    const arr = Array.isArray(parsed) ? parsed : [parsed];
+    return arr
+      .filter(item => item && Number(item.ProcessId) > 0)
+      .map(item => ({ pid: Number(item.ProcessId), commandLine: String(item.CommandLine || '') }));
+  } catch (e) {
+    return pids.map(pid => ({ pid, commandLine: '' }));
+  }
+}
+
+function extractFolderFromInferCommandLine(cmdLine) {
+  const s = String(cmdLine || '').trim();
+  if (!s) return '';
+  const quoted = [];
+  const re = /"([^"]+)"/g;
+  let m;
+  while ((m = re.exec(s)) !== null) quoted.push(m[1]);
+  for (let i = quoted.length - 1; i >= 0; i--) {
+    const cand = quoted[i];
+    if (!cand || /infer\.exe$/i.test(cand) || cand.includes('=')) continue;
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) return path.resolve(cand);
+    } catch (e) {}
+  }
+  return '';
+}
+
+function findWorkForLibraryFolder(folderPath) {
+  const resolvedFolder = path.resolve(String(folderPath || ''));
+  const normFolder = resolvedFolder.toLowerCase();
+  const roots = config.libraryRoots || {};
+  for (const [rootName, rootPath] of Object.entries(roots)) {
+    const resolvedRoot = path.resolve(String(rootPath || ''));
+    const rel = path.relative(resolvedRoot, resolvedFolder);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+    const topDir = rel.split(path.sep)[0];
+    if (!topDir) continue;
+    const rows = db.prepare('SELECT id, dir, root_folder FROM t_work WHERE root_folder = ?').all(rootName);
+    let best = null;
+    for (const row of rows) {
+      const workBase = path.resolve(resolvedRoot, row.dir).toLowerCase();
+      if (normFolder === workBase || normFolder.startsWith(workBase + path.sep)) {
+        if (!best || workBase.length > best.len) best = { workId: Number(row.id), workDir: row.dir, len: workBase.length };
+      }
+    }
+    if (best) return { workId: best.workId, workDir: best.workDir, rootFolder: rootName };
+  }
+  return null;
+}
+
+function clearExternalInferWatcher() {
+  if (externalInferWaitTimer) {
+    clearInterval(externalInferWaitTimer);
+    externalInferWaitTimer = null;
+  }
+}
+
+function ensureExternalInferWatcher() {
+  if (externalInferWaitTimer) return;
+  externalInferWaitTimer = setInterval(async () => {
+    if ((currentJob && RUNNING_STATES.has(currentJob.state)) || !jobQueue.length) {
+      clearExternalInferWatcher();
+      return;
+    }
+    const pids = await runningInferProcessesAsync();
+    if (!pids.length) {
+      clearExternalInferWatcher();
+      startNextQueuedJob();
+    }
+  }, 3000);
+  if (typeof externalInferWaitTimer.unref === 'function') externalInferWaitTimer.unref();
+}
+
+async function tryAttachOrphanKikoeruJob(opts) {
+  opts = opts || {};
+  if (currentJob && RUNNING_STATES.has(currentJob.state)) return currentJob;
+  const now = Date.now();
+  if (!opts.force && now - lastOrphanAttachProbeAt < 3000) return null;
+  if (orphanAttachInFlight) return orphanAttachInFlight;
+  lastOrphanAttachProbeAt = now;
+  orphanAttachInFlight = (async () => {
+    try {
+      const details = await runningInferProcessDetailsAsync();
+      if (!details.length) return null;
+      const saved = loadActiveJobState();
+      for (const proc of details) {
+        const folder = extractFolderFromInferCommandLine(proc.commandLine);
+        if (!folder) continue;
+        const matchSaved = saved && saved.folder && normalizeTrackPathKey(saved.folder) === normalizeTrackPathKey(folder) ? saved : null;
+        const workMatch = matchSaved
+          ? { workId: Number(matchSaved.workId), workDir: matchSaved.workDir }
+          : findWorkForLibraryFolder(folder);
+        if (!workMatch) continue;
+
+        let files = [];
+        try { files = await walkAsync(folder); } catch (e) { continue; }
+        const audioFiles = files.filter(f => AUDIO_EXT.has(extOf(f)));
+        if (!audioFiles.length) continue;
+
+        const logPath = path.join(config.whisperDir, config.logFile);
+        const job = {
+          id: (matchSaved && matchSaved.id) || (Date.now().toString(36) + Math.random().toString(36).slice(2, 6)),
+          workId: Number(workMatch.workId) || 0,
+          workDir: workMatch.workDir || path.basename(folder),
+          folder,
+          owner: (matchSaved && matchSaved.owner) || 'admin',
+          state: 'running',
+          startedAt: (matchSaved && matchSaved.startedAt) || Date.now(),
+          queuedAt: (matchSaved && matchSaved.startedAt) || Date.now(),
+          finishedAt: null,
+          files: audioFiles,
+          fileLookup: buildFileLookupMap(audioFiles),
+          durations: new Map(),
+          durationsReady: false,
+          totalSeconds: 0,
+          outputs: [],
+          currentIndex: 0,
+          filesTotal: audioFiles.length,
+          currentFile: '',
+          currentEnd: 0,
+          currentDuration: 0,
+          currentChunkIndex: 0,
+          currentChunkTotal: 0,
+          completedFiles: new Set(),
+          translateStartedAt: 0,
+          rateStartedAt: 0,
+          rateStartProcessed: 0,
+          progress: 0,
+          etaSeconds: null,
+          partialNote: (matchSaved && matchSaved.partialNote) || '',
+          message: '正在翻译中…',
+          error: '',
+          child: null,
+          attachedPid: proc.pid,
+          timer: null,
+          updating: false,
+          logPath,
+          logStartOffset: 0,
+          logCursorOffset: 0,
+          logPrevHead: '',
+          logResetSeen: true,
+          logRemainder: '',
+        };
+        currentJob = job;
+        saveActiveJobState(job);
+        probeAllDurations(job);
+        job.timer = setInterval(async () => {
+          await updateJob(job);
+          if (job.state === 'done' || job.state === 'cancelled' || job.state === 'cancelling' || job.finishedAt) return;
+          const livePids = await runningInferProcessesAsync();
+          if (!livePids.includes(job.attachedPid)) {
+            finishJob(job, 0);
+          }
+        }, 1200);
+        await updateJob(job);
+        console.log(`[translate-helper] re-attached live infer.exe PID ${proc.pid} for work ${job.workId} (${path.basename(folder)})`);
+        return job;
+      }
+      return null;
+    } finally {
+      orphanAttachInFlight = null;
+    }
+  })();
+  return orphanAttachInFlight;
+}
+
 async function startJob(workId, folderInfo, owner) {
+  if (!(currentJob && RUNNING_STATES.has(currentJob.state))) {
+    await tryAttachOrphanKikoeruJob({ force: true });
+  }
   const active = !!(currentJob && RUNNING_STATES.has(currentJob.state));
-  const mustQueue = active || jobQueue.length > 0;
+  let externalInferRunning = false;
   if (!active) {
     const orphanPids = await runningInferProcessesAsync();
     if (orphanPids.length) {
-      throw httpError(409, 'BUSY', '后台已有翻译进程正在运行，请等待完成');
+      externalInferRunning = true;
     }
   }
+  const mustQueue = active || externalInferRunning || jobQueue.length > 0;
   if (mustQueue && jobQueue.length >= MAX_QUEUED_JOBS) {
     throw httpError(429, 'QUEUE_FULL', '翻译队列已满，请等待前面的任务完成');
   }
@@ -262,8 +546,9 @@ async function startJob(workId, folderInfo, owner) {
       total: coverage.subtitles.length,
     });
   }
+  const activeList = active ? [currentJob, ...jobQueue] : jobQueue;
   const existing = mustQueue
-    ? [currentJob, ...jobQueue].find(j => j && j.workId === Number(workId) && j.folder === folderInfo.folder)
+    ? activeList.find(j => j && j.workId === Number(workId) && normalizeTrackPathKey(j.folder) === normalizeTrackPathKey(folderInfo.folder))
     : null;
   if (existing) {
     throw httpError(409, 'ALREADY_QUEUED', '这个目录已经在翻译队列中', publicJob(existing));
@@ -286,6 +571,7 @@ async function startJob(workId, folderInfo, owner) {
     files: audioFiles,
     fileLookup: buildFileLookupMap(audioFiles),
     durations: new Map(),
+    durationsReady: false,
     totalSeconds: 0,
     outputs: [],
     currentIndex: 0,
@@ -293,6 +579,8 @@ async function startJob(workId, folderInfo, owner) {
     currentFile: '',
     currentEnd: 0,
     currentDuration: 0,
+    currentChunkIndex: 0,
+    currentChunkTotal: 0,
     completedFiles: new Set(),
     translateStartedAt: 0,
     rateStartedAt: 0,
@@ -303,19 +591,28 @@ async function startJob(workId, folderInfo, owner) {
     message: mustQueue ? '排队中…' : '正在启动翻译进程…',
     error: '',
     child: null,
+    attachedPid: 0,
     timer: null,
     updating: false,
     logPath,
     logStartOffset: 0,
     logCursorOffset: 0,
+    logPrevHead: '',
+    logResetSeen: false,
     logRemainder: '',
   };
 
   if (mustQueue) {
     jobQueue.push(job);
     job.queuePosition = jobQueue.length;
-    job.message = '排队中，前面还有 ' + job.queuePosition + ' 个任务';
-    if (!active) setImmediate(startNextQueuedJob);
+    job.message = externalInferRunning && !active
+      ? '后台翻译任务进行中，已加入队列等待…'
+      : ('排队中，前面还有 ' + job.queuePosition + ' 个任务');
+    if (externalInferRunning && !active) {
+      ensureExternalInferWatcher();
+    } else if (!active) {
+      setImmediate(startNextQueuedJob);
+    }
     return job;
   }
 
@@ -325,12 +622,27 @@ async function startJob(workId, folderInfo, owner) {
 
 function startNextQueuedJob() {
   if (currentJob && RUNNING_STATES.has(currentJob.state)) return;
-  jobQueue.forEach((job, i) => { job.queuePosition = i + 1; });
-  const next = jobQueue.shift();
-  if (!next) return;
-  next.queuePosition = 0;
-  jobQueue.forEach((job, i) => { job.queuePosition = i + 1; });
-  runJob(next);
+  if (!jobQueue.length) {
+    clearExternalInferWatcher();
+    return;
+  }
+  runningInferProcessesAsync().then(pids => {
+    if (currentJob && RUNNING_STATES.has(currentJob.state)) return;
+    if (pids.length) {
+      ensureExternalInferWatcher();
+      return;
+    }
+    clearExternalInferWatcher();
+    jobQueue.forEach((job, i) => { job.queuePosition = i + 1; });
+    const next = jobQueue.shift();
+    if (!next) return;
+    next.queuePosition = 0;
+    jobQueue.forEach((job, i) => {
+      job.queuePosition = i + 1;
+      job.message = '排队中，前面还有 ' + job.queuePosition + ' 个任务';
+    });
+    runJob(next);
+  });
 }
 
 function runJob(job) {
@@ -338,16 +650,14 @@ function runJob(job) {
   job.startedAt = Date.now();
   job.finishedAt = null;
   job.message = '正在启动翻译进程…';
-  try {
-    const st = fs.existsSync(job.logPath) ? fs.statSync(job.logPath) : null;
-    job.logStartOffset = st ? st.size : 0;
-    job.logCursorOffset = job.logStartOffset;
-    job.logRemainder = '';
-  } catch (e) {
-    job.logStartOffset = 0;
-    job.logCursorOffset = 0;
-  }
+  const snap = readLogHeadSync(job.logPath);
+  job.logStartOffset = snap.size;
+  job.logCursorOffset = snap.size;
+  job.logPrevHead = snap.head;
+  job.logResetSeen = snap.size === 0;
+  job.logRemainder = '';
   currentJob = job;
+  saveActiveJobState(job);
   probeAllDurations(job);
 
   const batPath = path.join(config.whisperDir, config.batFile);
@@ -382,6 +692,7 @@ function runJob(job) {
     job.state = 'error';
     job.error = '无法启动翻译进程: ' + e.message;
     job.message = job.error;
+    clearActiveJobState(job.id);
     setImmediate(startNextQueuedJob);
     return;
   }
@@ -396,6 +707,7 @@ function runJob(job) {
       job.state = 'cancelled';
       job.finishedAt = job.finishedAt || Date.now();
       job.child = null;
+      clearActiveJobState(job.id);
       if (job === currentJob) setImmediate(startNextQueuedJob);
       return;
     }
@@ -410,10 +722,30 @@ async function readIncrementalLogChunk(job) {
   let fh = null;
   try {
     const st = await fsp.stat(job.logPath);
-    // Handle log truncation/recreation by Faster-Whisper startup
-    if (st.size < job.logCursorOffset) {
+    if (!job.logResetSeen) {
+      if (st.size < job.logCursorOffset) {
+        job.logCursorOffset = 0;
+        job.logRemainder = '';
+        job.logForeignRun = false;
+        job.logResetSeen = true;
+      } else if (st.size > 0) {
+        const curHead = await readLogHeadAsync(job.logPath, st.size);
+        if (curHead && curHead !== job.logPrevHead) {
+          job.logCursorOffset = 0;
+          job.logRemainder = '';
+          job.logForeignRun = false;
+          job.logResetSeen = true;
+        } else {
+          // Old latest.log hasn't been recreated by the new infer.exe yet
+          return '';
+        }
+      } else {
+        return '';
+      }
+    } else if (st.size < job.logCursorOffset) {
       job.logCursorOffset = 0;
       job.logRemainder = '';
+      job.logForeignRun = false;
     }
     const delta = st.size - job.logCursorOffset;
     if (delta <= 0) return '';
@@ -451,19 +783,34 @@ function processLogDelta(job, deltaText) {
 
   for (const line of completeText.split(/\r?\n/)) {
     if (!line) continue;
+    const baseDirsMatch = /'base_dirs':\s*\['([^']+)'\]/.exec(line);
+    if (baseDirsMatch && job.folder) {
+      const loggedDir = baseDirsMatch[1].replace(/\\\\/g, '\\');
+      job.logForeignRun = normalizeTrackPathKey(loggedDir) !== normalizeTrackPathKey(job.folder);
+    }
+    if (job.logForeignRun) continue;
+
     const foundMatch = /找到\s*(\d+)\s*个文件待处理/.exec(line);
     if (foundMatch) {
       job.filesTotal = Number(foundMatch[1]) || job.files.length;
     }
 
-    const transMatch = /正在翻译（(\d+)\/(\d+)）：(.+)/.exec(line);
+    // Support both Faster-Whisper v1.10 ("正在处理（translate，1/8）：...") and legacy ("正在翻译（1/8）：...")
+    const transMatch = /正在处理[（(](?:translate|transcribe)[,，]\s*(\d+)\/(\d+)[)）]\s*[:：]\s*(.+)/i.exec(line)
+      || /正在翻译[（(](\d+)\/(\d+)[)）]\s*[:：]\s*(.+)/.exec(line);
     if (transMatch) {
       const rawFile = transMatch[3].trim();
       const canonicalFile = matchCanonicalJobFile(job, rawFile);
+      if (job.folder && !job.durations.has(canonicalFile) &&
+          !normalizeTrackPathKey(canonicalFile).startsWith(normalizeTrackPathKey(job.folder))) {
+        continue;
+      }
       if (job.currentFile && canonicalFile !== job.currentFile) {
         job.completedFiles.add(job.currentFile);
-        job.currentEnd = 0;
       }
+      job.currentEnd = 0;
+      job.currentChunkIndex = 0;
+      job.currentChunkTotal = 0;
       job.currentIndex = Number(transMatch[1]);
       job.filesTotal = Number(transMatch[2]) || job.filesTotal;
       job.currentFile = canonicalFile;
@@ -471,20 +818,50 @@ function processLogDelta(job, deltaText) {
       job.state = 'running';
       job.message = `正在翻译 ${job.currentIndex}/${job.filesTotal}` + (job.partialNote ? ' · ' + job.partialNote : '');
       if (!job.translateStartedAt) job.translateStartedAt = Date.now();
-    } else if (/正在加载Whisper模型|正在初始化/.test(line) && job.currentIndex === 0) {
+      continue;
+    }
+
+    if (/正在加载Whisper模型|正在初始化|增强VAD|自动选择计算类型/.test(line) && job.currentIndex === 0) {
       job.state = 'running';
       job.message = '正在加载 Whisper 模型…';
     }
 
-    const durMatch = /时长：([^\r\n→]+)/.exec(line);
+    const planMatch = /Smart VAD split planned\s+(\d+)\s+chunk/i.exec(line);
+    if (planMatch) {
+      job.currentChunkTotal = Number(planMatch[1]) || 0;
+      job.currentChunkIndex = 0;
+    }
+
+    const vadChunk = parseVadChunkLine(line);
+    if (vadChunk) {
+      job.currentChunkIndex = vadChunk.index;
+      if (vadChunk.total > 0) job.currentChunkTotal = vadChunk.total;
+      if (vadChunk.start > job.currentEnd) job.currentEnd = vadChunk.start;
+      if (job.currentIndex > 0) job.state = 'running';
+    }
+
+    const durMatch = /时长[：:]\s*([^\r\n→]+)/.exec(line);
     if (durMatch) {
-      job.currentDuration = parseCnDuration(durMatch[1]) || job.currentDuration;
+      const parsedDur = parseCnDuration(durMatch[1]);
+      if (parsedDur) {
+        job.currentDuration = parsedDur;
+        if (job.currentFile && !job.durations.has(job.currentFile)) {
+          job.durations.set(job.currentFile, parsedDur);
+          refreshDurations(job);
+        }
+      }
+    }
+
+    if (/正在写入[：:]\s*(.+)/.test(line) && job.currentFile) {
+      const knownDur = job.currentDuration || job.durations.get(job.currentFile) || 0;
+      if (knownDur > 0) job.currentEnd = Math.max(job.currentEnd, knownDur);
+      job.completedFiles.add(job.currentFile);
     }
 
     const segMatch = /\[(?:\d+:)?\d+:\d+(?:\.\d+)?\s*-->\s*(?:\d+:)?\d+:\d+(?:\.\d+)?\]/.exec(line);
     if (segMatch) {
       const end = parseTimestamp(segMatch[0]);
-      if (end !== null) job.currentEnd = end;
+      if (end !== null && end > job.currentEnd) job.currentEnd = end;
     }
 
     if (/未找到要翻译的文件/.test(line)) job.error = job.error || '没有找到可翻译的音频文件';
@@ -501,23 +878,67 @@ async function updateJob(job) {
     const delta = await readIncrementalLogChunk(job);
     processLogDelta(job, delta);
 
+    // Periodic disk-output fallback (every 8s) so progress still advances per newly written track even if latest.log is disrupted
+    const nowTick = Date.now();
+    if (!job.lastDiskCheckAt || nowTick - job.lastDiskCheckAt >= 8000) {
+      job.lastDiskCheckAt = nowTick;
+      try {
+        const diskFiles = await walkAsync(job.folder);
+        const minMtime = (job.startedAt || 0) - 2000;
+        const freshSubBases = new Set();
+        for (const f of diskFiles) {
+          if (!SUB_EXT.has(extOf(f))) continue;
+          try {
+            const fst = await fsp.stat(f);
+            if (fst.size > 0 && (!job.startedAt || fst.mtimeMs >= minMtime)) {
+              freshSubBases.add(path.basename(f).toLowerCase().replace(/\.(srt|lrc|vtt|ass|ssa)$/i, ''));
+            }
+          } catch (_) {}
+        }
+        if (freshSubBases.size) {
+          for (const af of job.files) {
+            const aName = path.basename(af).toLowerCase();
+            const aBase = aName.replace(/\.[^.]+$/, '');
+            if (freshSubBases.has(aName) || freshSubBases.has(aBase)) {
+              job.completedFiles.add(af);
+            }
+          }
+          if (job.completedFiles.size > 0 && job.currentIndex === 0) {
+            job.state = 'running';
+            job.message = `已完成 ${job.completedFiles.size}/${job.filesTotal} 个文件` + (job.partialNote ? ' · ' + job.partialNote : '');
+          }
+        }
+      } catch (e) {}
+    }
+
     const knownDuration = job.currentDuration || (job.currentFile ? job.durations.get(job.currentFile) : 0) || 0;
-    const currentFraction = knownDuration > 0 ? Math.min(Math.max(job.currentEnd / knownDuration, 0), 1) : 0;
+    let currentFraction = 0;
+    if (job.currentFile && job.completedFiles.has(job.currentFile)) {
+      currentFraction = 1;
+    } else if (knownDuration > 0 && job.currentEnd > 0) {
+      currentFraction = Math.min(Math.max(job.currentEnd / knownDuration, 0), 1);
+    } else if (job.currentChunkTotal > 0 && job.currentChunkIndex > 0) {
+      currentFraction = Math.min(Math.max((job.currentChunkIndex - 1) / job.currentChunkTotal, 0), 0.99);
+    }
 
     let progress = 0;
-    if (job.totalSeconds > 0) {
+    if (job.durationsReady && job.totalSeconds > 0) {
       let doneSeconds = 0;
       for (const file of job.completedFiles) doneSeconds += job.durations.get(file) || 0;
-      progress = (doneSeconds + currentFraction * knownDuration) / job.totalSeconds;
+      const inFlightSec = (job.currentFile && !job.completedFiles.has(job.currentFile))
+        ? currentFraction * knownDuration
+        : 0;
+      progress = (doneSeconds + inFlightSec) / job.totalSeconds;
     } else if (job.currentIndex > 0 && job.filesTotal > 0) {
-      progress = ((job.currentIndex - 1) + currentFraction) / job.filesTotal;
+      const doneBeforeCurrent = Math.max(job.currentIndex - 1, job.completedFiles.size - (job.currentFile && job.completedFiles.has(job.currentFile) ? 1 : 0));
+      progress = (doneBeforeCurrent + currentFraction) / job.filesTotal;
     }
     progress = Math.min(Math.max(progress, 0), 0.99);
     job.progress = Math.max(job.progress || 0, progress);
 
     const now = Date.now();
     const processed = job.progress * job.totalSeconds;
-    if (job.totalSeconds > 0 && processed > 1) {
+    if (job.durationsReady && job.totalSeconds > 0 && processed > 1) {
       if (!job.rateStartedAt) {
         job.rateStartedAt = now;
         job.rateStartProcessed = processed;
@@ -525,7 +946,7 @@ async function updateJob(job) {
       const rateElapsed = (now - job.rateStartedAt) / 1000;
       if (rateElapsed >= 8 && processed > job.rateStartProcessed) {
         const rate = (processed - job.rateStartProcessed) / rateElapsed;
-        if (rate > 0.01 && job.progress >= 0.03 && job.progress < 0.99) {
+        if (rate > 0.01 && (job.progress >= 0.01 || processed >= 15) && job.progress < 0.99) {
           const rawEta = (job.totalSeconds - processed) / rate;
           if (rawEta > 0 && rawEta < 12 * 3600) {
             if (job.etaSeconds == null) {
@@ -542,7 +963,7 @@ async function updateJob(job) {
 
     if (job.error) {
       job.message = job.error;
-      if (!job.child) job.state = 'error';
+      if (!job.child && !job.attachedPid) job.state = 'error';
     } else if (job.state === 'starting' && job.currentIndex === 0) {
       job.message = job.message === '正在启动翻译进程…' ? '等待翻译进程输出…' : job.message;
     } else {
@@ -557,6 +978,8 @@ async function finishJob(job, code) {
   if (!job || job.state === 'cancelled' || job.state === 'cancelling' || job.finishedAt) return;
   const finishAndNext = () => {
     job.child = null;
+    job.attachedPid = 0;
+    clearActiveJobState(job.id);
     if (job === currentJob) setImmediate(startNextQueuedJob);
   };
   if (job.timer) { clearInterval(job.timer); job.timer = null; }
@@ -602,7 +1025,7 @@ async function finishJob(job, code) {
 }
 
 function publicJob(job) {
-  if (!job) return { state: 'idle' };
+  if (!job) return { state: 'idle', queueLength: jobQueue.length, queueItems: [] };
   const reportedState = job.state === 'cancelling' ? 'cancelled' : job.state;
   return {
     id: job.id,
@@ -628,6 +1051,12 @@ function publicJob(job) {
     finishedAt: job.finishedAt,
     queueLength: jobQueue.length,
     queuePosition: job.state === 'queued' ? (job.queuePosition || 0) : 0,
+    queueItems: jobQueue.map(j => ({
+      id: j.id,
+      workId: j.workId,
+      folder: path.basename(j.folder),
+      queuePosition: j.queuePosition || 0,
+    })),
   };
 }
 
@@ -1102,10 +1531,19 @@ const server = http.createServer(async (req, res) => {
     // Whisper GPU Subtitle Translation routes (authenticated via Kikoeru user identity)
     if (req.method === 'GET' && url.pathname === '/api/translate/status') {
       const ctx = verifyRequestContext(req, proxySecret, { unauthCode: 'TRANSLATE_UNAUTHORIZED' });
-      if (currentJob && currentJob.owner === ctx.owner) return sendJson(req, res, 200, publicJob(currentJob));
+      if (!(currentJob && RUNNING_STATES.has(currentJob.state))) {
+        await tryAttachOrphanKikoeruJob();
+      }
+      if (currentJob && (currentJob.owner === ctx.owner || ctx.admin)) {
+        return sendJson(req, res, 200, publicJob(currentJob));
+      }
       const queued = jobQueue.find(j => j.owner === ctx.owner);
       if (queued) return sendJson(req, res, 200, publicJob(queued));
-      return sendJson(req, res, 200, { state: 'idle', queueLength: jobQueue.length });
+      return sendJson(req, res, 200, {
+        state: 'idle',
+        queueLength: jobQueue.length,
+        queueItems: [],
+      });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/translate') {
@@ -1119,7 +1557,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/translate/cancel') {
       const ctx = verifyRequestContext(req, proxySecret, { unauthCode: 'TRANSLATE_UNAUTHORIZED' });
       const queuedIndex = jobQueue.findIndex(j => j.owner === ctx.owner);
-      if ((!currentJob || currentJob.owner !== ctx.owner || !RUNNING_STATES.has(currentJob.state)) && queuedIndex !== -1) {
+      if ((!currentJob || (currentJob.owner !== ctx.owner && !ctx.admin) || !RUNNING_STATES.has(currentJob.state)) && queuedIndex !== -1) {
         const cancelled = jobQueue.splice(queuedIndex, 1)[0];
         jobQueue.forEach((job, i) => {
           job.queuePosition = i + 1;
@@ -1132,27 +1570,30 @@ const server = http.createServer(async (req, res) => {
         return sendJson(req, res, 200, publicJob(cancelled));
       }
       if (!currentJob || !RUNNING_STATES.has(currentJob.state)) {
-        return sendJson(req, res, 200, publicJob(currentJob && currentJob.owner === ctx.owner ? currentJob : null));
+        return sendJson(req, res, 200, publicJob(currentJob && (currentJob.owner === ctx.owner || ctx.admin) ? currentJob : null));
       }
       if (currentJob.owner !== ctx.owner && !ctx.admin) {
-        return sendJson(req, res, 200, { state: 'idle', queueLength: jobQueue.length });
+        return sendJson(req, res, 200, { state: 'idle', queueLength: jobQueue.length, queueItems: [] });
       }
       const jobToCancel = currentJob;
       if (jobToCancel.timer) { clearInterval(jobToCancel.timer); jobToCancel.timer = null; }
       jobToCancel.state = 'cancelling';
       jobToCancel.finishedAt = Date.now();
       jobToCancel.message = '已取消翻译';
+      clearActiveJobState(jobToCancel.id);
 
       // Only terminate the active job's own process tree, and wait for child 'exit'
       // (with a 6s safety fallback) before starting the next queued GPU job!
-      if (jobToCancel.child && jobToCancel.child.pid) {
+      const killPid = (jobToCancel.child && jobToCancel.child.pid) || jobToCancel.attachedPid || 0;
+      if (killPid) {
         try {
-          spawn('taskkill', ['/pid', String(jobToCancel.child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+          spawn('taskkill', ['/pid', String(killPid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
         } catch (e) {}
         setTimeout(() => {
           if (jobToCancel.state === 'cancelling') {
             jobToCancel.state = 'cancelled';
             jobToCancel.child = null;
+            jobToCancel.attachedPid = 0;
             if (currentJob === jobToCancel) startNextQueuedJob();
           }
         }, 6000).unref();
@@ -1175,6 +1616,7 @@ const server = http.createServer(async (req, res) => {
 if (require.main === module) {
   server.listen(config.port, bindHost, () => {
     console.log(`[translate-helper] listening on http://${bindHost}:${config.port}`);
+    tryAttachOrphanKikoeruJob({ force: true }).catch(() => {});
     refreshNetInfo();
     const netTimer = setInterval(refreshNetInfo, 120000);
     if (typeof netTimer.unref === 'function') netTimer.unref();
@@ -1187,8 +1629,10 @@ module.exports = {
   updateJob,
   finishJob,
   publicJob,
+  processLogDelta,
   parseCnDuration,
   parseTimestamp,
+  parseVadChunkLine,
   subtitleCoverage,
   server,
 };

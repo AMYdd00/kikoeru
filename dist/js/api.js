@@ -43,6 +43,77 @@ const API = (() => {
     return res.json();
   }
 
+  function mapCharsetLabel(raw) {
+    const s = String(raw || '').trim().toLowerCase().replace(/^["']|["']$/g, '');
+    if (!s) return '';
+    if (s === 'gb2312' || s === 'gbk' || s === 'cp936' || s === 'gb_2312-80' || s === 'gb18030') return 'gb18030';
+    if (s === 'shift_jis' || s === 'shift-jis' || s === 'sjis' || s === 'cp932' || s === 'ms932' || s === 'windows-31j') return 'shift_jis';
+    if (s === 'big5' || s === 'big5-hkscs' || s === 'cp950') return 'big5';
+    if (s === 'utf-8' || s === 'utf8') return 'utf-8';
+    if (s === 'utf-16le' || s === 'utf16le') return 'utf-16le';
+    if (s === 'utf-16be' || s === 'utf16be') return 'utf-16be';
+    if (s === 'euc-jp') return 'euc-jp';
+    return s;
+  }
+
+  function scoreDecodedSubtitle(text) {
+    let score = 0;
+    const len = Math.min(text.length, 4000);
+    for (let i = 0; i < len; i++) {
+      const c = text.charCodeAt(i);
+      if (c === 0xFFFD) score -= 40;
+      else if (c < 0x09 || (c > 0x0D && c < 0x20)) score -= 25;
+      else if (c >= 0x4E00 && c <= 0x9FFF) score += 3;
+      else if ((c >= 0x3040 && c <= 0x30FF) || (c >= 0x3000 && c <= 0x303F)) score += 4;
+      else if (c >= 0xFF00 && c <= 0xFF5E) score += 2;
+      else if (c >= 0xFF61 && c <= 0xFF9F) score -= 2; // halfwidth katakana often appears in GBK-as-SJIS mojibake
+    }
+    return score;
+  }
+
+  function decodeTextBuffer(buf, contentType) {
+    const bytes = new Uint8Array(buf || 0);
+    if (!bytes.length) return '';
+    // Check explicit BOM first
+    if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
+      return new TextDecoder('utf-8').decode(bytes.subarray(3));
+    }
+    if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE) {
+      return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+    }
+    if (bytes.length >= 2 && bytes[0] === 0xFE && bytes[1] === 0xFF) {
+      return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+    }
+    // Valid strict UTF-8 always wins (zero risk of corrupting UTF-8 subtitles)
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch (e) {}
+
+    // Non-UTF-8 file (GBK/GB2312/GB18030, Shift-JIS, Big5, etc.)
+    const m = /charset=([^;\s]+)/i.exec(String(contentType || ''));
+    const hinted = m ? mapCharsetLabel(m[1]) : '';
+    const candidates = [];
+    if (hinted && hinted !== 'utf-8') candidates.push(hinted);
+    ['gb18030', 'shift_jis', 'big5', 'euc-jp'].forEach(enc => {
+      if (candidates.indexOf(enc) === -1) candidates.push(enc);
+    });
+    let bestText = '';
+    let bestScore = -1e9;
+    for (let i = 0; i < candidates.length; i++) {
+      const enc = candidates[i];
+      try {
+        const text = new TextDecoder(enc, { fatal: false }).decode(bytes);
+        let score = scoreDecodedSubtitle(text);
+        if (enc === hinted) score += 20;
+        if (score > bestScore) {
+          bestScore = score;
+          bestText = text;
+        }
+      } catch (e) {}
+    }
+    return bestText || new TextDecoder('utf-8').decode(bytes);
+  }
+
   return {
     getBase,
     resolveUrl,
@@ -133,7 +204,7 @@ const API = (() => {
       return request('/api/credentials/user', { method: 'DELETE', body: JSON.stringify({ users }) });
     },
 
-    // Fetch file text content (subtitles, etc.) with timeout failover
+    // Fetch file text content (subtitles, etc.) with timeout failover and smart charset decoding
     async fetchText(hash) {
       const token = getToken();
       const headers = {};
@@ -143,7 +214,8 @@ const API = (() => {
         ? await window.NetSwitch.fetchWithFailover(() => resolveUrl('/api/media/stream/' + hash), init)
         : await fetch(resolveUrl('/api/media/stream/' + hash), init);
       if (!res.ok) throw new Error('Failed to fetch file');
-      return res.text();
+      const buf = await res.arrayBuffer();
+      return decodeTextBuffer(buf, res.headers ? res.headers.get('content-type') : '');
     },
 
     setToken,
